@@ -1,76 +1,52 @@
 # voice-gateway
 
-OpenAI-compatible speech endpoints backed by **MiniMax** — ASR (`asr-1.0`)
-and TTS (`speech-2.8-turbo`) behind one tiny Rust + Tokio service.
+OpenAI-compatible speech endpoints (`/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech`) backed by **Gemini** (multi-key credit-capped pool) with automatic fallback to **MiniMax** (`asr-1.0` / `speech-2.8-turbo`) behind one Rust + Tokio service.
 
-```
-client ──POST /v1/audio/transcriptions (multipart)──▶ bridge
-bridge ──POST /v1/speech_to_text (multipart, asr-1.0)──▶ api.minimaxi.com
-bridge ◀──────────────────────── {"text": "..."} ────────┘
-client ◀──────────────────────── {"text": "..."} ────────┘
+```text
+client ──POST /v1/audio/transcriptions──▶ bridge ──▶ Gemini pool (ultra → pro, credit-capped)
+                                               └──(cap hit / error / asr-*)──▶ MiniMax asr-1.0
 
-client ──POST /v1/audio/speech {"input","voice"}────▶ bridge
-bridge ──POST /v1/t2a_v2 (speech-2.8-turbo)──────────▶ api.minimaxi.com
-bridge ◀──────────────────────── mp3 bytes ──────────────┘
-client ◀──────────────────────── mp3 bytes ──────────────┘
+client ──POST /v1/audio/speech──────────▶ bridge ──▶ Gemini pool (ultra → pro, credit-capped)
+                                               └──(cap hit / error / speech-*)──▶ MiniMax speech-2.8-turbo
 ```
 
-Any client that speaks OpenAI's `/v1/audio/transcriptions` — the OpenAI SDKs,
-[self-hosted memos](https://github.com/usememos/memos) voice transcription,
-LiteLLM's `openai/` audio provider, home-automation glue — can now use MiniMax
-ASR with zero code changes.
+## Routing & Credit-Only Guardrails
 
-## Why
-
-MiniMax's ASR is cheap and strong on Chinese, but it only exposes a private
-API shape (`POST /v1/speech_to_text`). Existing gateways (LiteLLM, one-api,
-new-api, Magpie, …) route `/v1/audio/transcriptions` to OpenAI-style STT
-upstreams only, so MiniMax ASR is unreachable from OpenAI-SDK clients. This
-bridge is the missing adapter — written in Rust + Tokio (axum), single static
-binary, ~15 MB Docker image.
+- **Default routing**: Both TTS and STT try configured `GEMINI_KEYS` in order (`ultra` first, then `pro`). When all Gemini keys reach their monthly USD cap or fail, requests automatically fall back to MiniMax.
+- **Explicit model override**:
+  - `model` starting with `speech-`, `asr-`, or `minimax` routes directly to MiniMax.
+  - `model` starting with `gemini-` uses that specific Gemini model (still falling back to MiniMax if exhausted/failing).
+- **Credit-only budget enforcement**:
+  - Each key in `GEMINI_KEYS` has a monthly USD limit (`name:limit_usd:api_key`, e.g. `ultra:38.0:...,pro:9.5:...` leaving a 5% safety margin on $40 / $10 monthly credits).
+  - Actual token spend is computed from Gemini `usageMetadata` (including `thoughtsTokenCount` and year-aware 2026 vs 2027+ pricing) and persisted atomically to `GEMINI_QUOTA_FILE`.
+  - Ledgers automatically roll over on UTC month change (`YYYY-MM`).
+  - Response header `x-voice-provider` indicates which backend served the request (`gemini:<name>` or `minimax`).
 
 ## Configuration
 
-| Env                | Default                    | Meaning                                  |
-| ------------------ | -------------------------- | ---------------------------------------- |
-| `MINIMAX_API_KEY`  | (required)                 | MiniMax platform API key                 |
-| `MINIMAX_API_BASE` | `https://api.minimaxi.com` | MiniMax API base (international host)    |
-| `MINIMAX_MODEL`    | `asr-1.0`                  | Upstream ASR model                       |
-| `MINIMAX_TTS_MODEL`| `speech-2.8-turbo`         | Upstream TTS model                       |
-| `MINIMAX_VOICE`    | `female-shaonv`            | Default TTS voice when client omits one  |
-| `GATEWAY_API_KEY`   | (unset = open)             | Require inbound `Authorization: Bearer`  |
-| `LISTEN_ADDR`      | `0.0.0.0:8090`             | Listen address                           |
+| Env                   | Default                                    | Meaning                                                       |
+| --------------------- | ------------------------------------------ | ------------------------------------------------------------- |
+| `GEMINI_KEYS`         | (optional if `MINIMAX_API_KEY` set)        | Comma-separated `name:limit_usd:api_key` priority list        |
+| `GEMINI_API_BASE`     | `https://generativelanguage.googleapis.com`| Gemini API base URL                                           |
+| `GEMINI_TTS_MODEL`    | `gemini-3.8-flash-tts`                     | Default Gemini TTS model                                      |
+| `GEMINI_STT_MODEL`    | `gemini-3.8-flash`                         | Default Gemini STT model                                      |
+| `GEMINI_TTS_VOICE`    | `Aoede`                                    | Default Gemini prebuilt voice for non-Gemini voice names      |
+| `GEMINI_QUOTA_FILE`   | (unset = in-memory only; `/data/quota.json` in Docker) | Persistent JSON ledger path                      |
+| `MINIMAX_API_KEY`     | (optional if `GEMINI_KEYS` set)            | MiniMax platform API key (fallback / explicit MiniMax target) |
+| `MINIMAX_API_BASE`    | `https://api.minimaxi.com`                 | MiniMax API base                                              |
+| `MINIMAX_MODEL`       | `asr-1.0`                                  | Upstream MiniMax ASR model                                    |
+| `MINIMAX_TTS_MODEL`   | `speech-2.8-turbo`                         | Upstream MiniMax TTS model                                    |
+| `MINIMAX_VOICE`       | `female-shaonv`                            | Default MiniMax TTS voice                                     |
+| `GATEWAY_API_KEY`     | (unset = open)                             | Require inbound `Authorization: Bearer`                       |
+| `LISTEN_ADDR`         | `0.0.0.0:8090`                             | Listen address                                                |
 
 ## Endpoints
 
-- `POST /v1/audio/transcriptions` — OpenAI multipart format (`file` required;
-  `model`, `language`, `prompt`, `response_format` accepted and ignored — the
-  upstream model is fixed by `MINIMAX_MODEL`). Returns `{"text": "..."}`;
-  `response_format`/`x-response-format: verbose_json` returns
-  `{"task", "language", "duration", "text", "segments"}`.
-- `POST /v1/audio/translations` — same handler, for SDKs that POST there.
-- `POST /v1/audio/speech` — OpenAI TTS JSON format (`input` required;
-  `voice` is normalized the same way as MiniMax's own clients, `speed`
-  clamped to 0.5–2.0, `response_format` ∈ `mp3|wav|flac|pcm`). Returns raw
-  audio bytes.
+- `POST /v1/audio/transcriptions` — OpenAI multipart format (`file` required; `model`, `language`, `prompt`, `response_format` supported). Returns `{"text": "..."}` or `verbose_json`.
+- `POST /v1/audio/translations` — same handler.
+- `POST /v1/audio/speech` — OpenAI TTS JSON format (`input` required; `model`, `voice`, `speed`, `response_format` ∈ `mp3|wav|flac|pcm|opus`). Dynamically transcodes Gemini `audio/wav` or `audio/L16` PCM (and MiniMax `mp3` for `opus`) via `ffmpeg`.
+- `GET /v1/quota` — Protected by `GATEWAY_API_KEY`; returns current UTC month, pricing year, and per-key spend/remaining budget (never exposes API keys).
 - `GET /healthz` — liveness.
-
-Upstream MiniMax errors (`base_resp.status_code != 0`) are surfaced as
-OpenAI-style `{"error": {"message", "type"}}` with HTTP 502, so client retry /
-circuit-breaker logic keeps working.
-
-## Run
-
-```bash
-export MINIMAX_API_KEY=...
-cargo run --release
-# or
-docker build -t voice-gateway . && docker run --rm -p 8090:8090 \
-  -e MINIMAX_API_KEY=... voice-gateway
-```
-
-Point your client at `http://<host>:8090/v1` as an OpenAI-compatible provider
-and use any model name (it is ignored upstream).
 
 ## Tests
 

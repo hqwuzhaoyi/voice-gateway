@@ -1,28 +1,28 @@
-//! voice-gateway — an OpenAI-compatible `/v1/audio/transcriptions`
-//! endpoint backed by MiniMax `asr-1.0` (`/v1/speech_to_text`).
-//!
-//! Lets any OpenAI-SDK-speaking client (e.g. self-hosted memos voice
-//! transcription) use MiniMax ASR without code changes:
-//!
-//! ```text
-//! client ──POST /v1/audio/transcriptions (multipart)──▶ bridge
-//! bridge ──POST /v1/speech_to_text (multipart, asr-1.0)──▶ api.minimaxi.com
-//! bridge ◀────────────────────── {"text": "..."} ─────────┘
-//! client ◀────────────────────── {"text": "..."} ─────────┘
-//! ```
+//! voice-gateway — OpenAI-compatible `/v1/audio/transcriptions` and `/v1/audio/speech`
+//! endpoints backed by Gemini (multi-key credit-capped pool) with automatic fallback
+//! to MiniMax (`asr-1.0` / `speech-2.8-turbo`).
+
+mod gemini;
+mod quota;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::SystemTime;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
+use crate::gemini::GeminiError;
+use crate::quota::{parse_gemini_keys, utc_year_month, QuotaTracker};
+
 /// Max upload accepted from clients (OpenAI caps transcriptions at 25 MB).
 const MAX_BODY_BYTES: usize = 26 * 1024 * 1024;
+const PROVIDER_HEADER: &str = "x-voice-provider";
 
 #[derive(Clone)]
 struct AppState {
@@ -31,7 +31,12 @@ struct AppState {
     upstream_model: String,
     tts_model: String,
     default_voice: String,
-    minimax_key: String,
+    minimax_key: Option<String>,
+    gemini_base: String,
+    gemini_tts_model: String,
+    gemini_stt_model: String,
+    gemini_default_voice: String,
+    quota: QuotaTracker,
     /// Optional inbound bearer; when set, clients must present it.
     bridge_key: Option<String>,
 }
@@ -45,7 +50,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let minimax_key = std::env::var("MINIMAX_API_KEY")
-        .map_err(|_| anyhow::anyhow!("MINIMAX_API_KEY is required (MiniMax platform API key)"))?;
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let upstream_base = std::env::var("MINIMAX_API_BASE")
         .unwrap_or_else(|_| "https://api.minimaxi.com".to_string())
         .trim_end_matches('/')
@@ -55,6 +62,45 @@ async fn main() -> anyhow::Result<()> {
         std::env::var("MINIMAX_TTS_MODEL").unwrap_or_else(|_| "speech-2.8-turbo".to_string());
     let default_voice =
         std::env::var("MINIMAX_VOICE").unwrap_or_else(|_| "female-shaonv".to_string());
+
+    let gemini_keys_raw = std::env::var("GEMINI_KEYS").unwrap_or_default();
+    let gemini_keys = parse_gemini_keys(&gemini_keys_raw)?;
+    if minimax_key.is_none() && gemini_keys.is_empty() {
+        anyhow::bail!("at least one of GEMINI_KEYS or MINIMAX_API_KEY must be configured");
+    }
+
+    let gemini_base = std::env::var("GEMINI_API_BASE")
+        .unwrap_or_else(|_| "https://generativelanguage.googleapis.com".to_string())
+        .trim_end_matches('/')
+        .to_string();
+    let gemini_tts_model =
+        std::env::var("GEMINI_TTS_MODEL").unwrap_or_else(|_| "gemini-3.8-flash-tts".to_string());
+    let gemini_stt_model =
+        std::env::var("GEMINI_STT_MODEL").unwrap_or_else(|_| "gemini-3.8-flash".to_string());
+    let gemini_default_voice =
+        std::env::var("GEMINI_TTS_VOICE").unwrap_or_else(|_| "Aoede".to_string());
+    let quota_file = std::env::var("GEMINI_QUOTA_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let quota = QuotaTracker::load(gemini_keys, quota_file.clone());
+    if quota.has_keys() {
+        let summary: Vec<String> = quota
+            .key_configs()
+            .iter()
+            .map(|k| format!("{} (${:.2}/mo)", k.name, k.monthly_limit_usd))
+            .collect();
+        tracing::info!(
+            keys = %summary.join(", "),
+            quota_file = ?quota_file,
+            tts_model = %gemini_tts_model,
+            stt_model = %gemini_stt_model,
+            "configured Gemini credit-capped key pool"
+        );
+    }
+
     let bridge_key = std::env::var("GATEWAY_API_KEY")
         .ok()
         .filter(|k| !k.is_empty());
@@ -71,6 +117,11 @@ async fn main() -> anyhow::Result<()> {
         tts_model,
         default_voice,
         minimax_key,
+        gemini_base,
+        gemini_tts_model,
+        gemini_stt_model,
+        gemini_default_voice,
+        quota,
         bridge_key,
     };
 
@@ -88,6 +139,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/audio/transcriptions", post(transcribe))
         .route("/v1/audio/translations", post(transcribe))
         .route("/v1/audio/speech", post(speech))
+        .route("/v1/quota", get(quota_status))
         .route("/healthz", get(health))
         .route("/", get(index))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -103,12 +155,22 @@ async fn health() -> &'static str {
     "ok"
 }
 
-async fn index() -> Json<Value> {
+async fn index(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "service": "voice-gateway",
-        "endpoints": ["/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech"],
-        "upstream_model_env": "MINIMAX_MODEL (default asr-1.0), MINIMAX_TTS_MODEL (default speech-2.8-turbo)",
+        "version": env!("CARGO_PKG_VERSION"),
+        "endpoints": ["/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech", "/v1/quota"],
+        "gemini_tts_model": state.gemini_tts_model,
+        "gemini_stt_model": state.gemini_stt_model,
+        "minimax_fallback_configured": state.minimax_key.is_some(),
     }))
+}
+
+async fn quota_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_inbound_auth(&state, &headers) {
+        return resp;
+    }
+    (StatusCode::OK, Json(state.quota.snapshot().await)).into_response()
 }
 
 #[derive(Debug)]
@@ -116,39 +178,96 @@ struct AudioUpload {
     filename: String,
     content_type: Option<String>,
     data: Bytes,
+    model: Option<String>,
+    language: Option<String>,
+    prompt: Option<String>,
+    response_format: Option<String>,
 }
 
-/// Extract the `file` part; other OpenAI fields (`model`, `language`,
-/// `prompt`, `response_format`, …) are accepted and ignored — the upstream
-/// model is fixed by `MINIMAX_MODEL`.
+/// Extract `file` plus optional OpenAI multipart fields (`model`, `language`,
+/// `prompt`, `response_format`).
 #[allow(clippy::result_large_err)]
 async fn read_upload(mut multipart: Multipart) -> Result<AudioUpload, Response> {
+    let mut file: Option<(String, Option<String>, Bytes)> = None;
+    let mut model = None;
+    let mut language = None;
+    let mut prompt = None;
+    let mut response_format = None;
+
     while let Some(field) = multipart.next_field().await.map_err(|e| {
         openai_error(
             StatusCode::BAD_REQUEST,
             format!("invalid multipart body: {e}"),
         )
     })? {
-        if field.name() == Some("file") {
-            let filename = field.file_name().unwrap_or("audio").to_string();
-            let content_type = field.content_type().map(str::to_string);
-            let data = field.bytes().await.map_err(|e| {
-                openai_error(StatusCode::BAD_REQUEST, format!("failed to read file: {e}"))
-            })?;
-            if data.is_empty() {
-                return Err(openai_error(StatusCode::BAD_REQUEST, "file part is empty"));
+        match field.name() {
+            Some("file") => {
+                let filename = field.file_name().unwrap_or("audio").to_string();
+                let content_type = field.content_type().map(str::to_string);
+                let data = field.bytes().await.map_err(|e| {
+                    openai_error(StatusCode::BAD_REQUEST, format!("failed to read file: {e}"))
+                })?;
+                if data.is_empty() {
+                    return Err(openai_error(StatusCode::BAD_REQUEST, "file part is empty"));
+                }
+                file = Some((filename, content_type, data));
             }
-            return Ok(AudioUpload {
-                filename,
-                content_type,
-                data,
-            });
+            Some("model") => model = read_optional_field(field).await,
+            Some("language") => language = read_optional_field(field).await,
+            Some("prompt") => prompt = read_optional_field(field).await,
+            Some("response_format") => response_format = read_optional_field(field).await,
+            _ => {}
         }
     }
-    Err(openai_error(
-        StatusCode::BAD_REQUEST,
-        "multipart field 'file' is required (as OpenAI's /v1/audio/transcriptions)",
-    ))
+
+    let Some((filename, content_type, data)) = file else {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "multipart field 'file' is required (as OpenAI's /v1/audio/transcriptions)",
+        ));
+    };
+
+    Ok(AudioUpload {
+        filename,
+        content_type,
+        data,
+        model,
+        language,
+        prompt,
+        response_format,
+    })
+}
+
+async fn read_optional_field(field: axum::extract::multipart::Field<'_>) -> Option<String> {
+    field
+        .text()
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_forced_minimax_model(model: Option<&str>) -> bool {
+    let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = m.to_ascii_lowercase();
+    lower.starts_with("speech-") || lower.starts_with("asr-") || lower.starts_with("minimax")
+}
+
+fn select_gemini_model(requested: Option<&str>, default_model: &str) -> String {
+    match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) if m.to_ascii_lowercase().starts_with("gemini-") => m.to_string(),
+        _ => default_model.to_string(),
+    }
+}
+
+fn with_provider_header(mut resp: Response, provider: &str) -> Response {
+    if let Ok(val) = HeaderValue::from_str(provider) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(PROVIDER_HEADER), val);
+    }
+    resp
 }
 
 async fn transcribe(
@@ -164,13 +283,119 @@ async fn transcribe(
         Ok(u) => u,
         Err(resp) => return resp,
     };
+    let verbose = wants_verbose(&headers, upload.response_format.as_deref());
     tracing::info!(
         filename = %upload.filename,
         content_type = upload.content_type.as_deref().unwrap_or("unknown"),
         bytes = upload.data.len(),
+        model = upload.model.as_deref().unwrap_or("default"),
         "transcription request"
     );
 
+    let force_minimax = is_forced_minimax_model(upload.model.as_deref());
+    let mut any_gemini_attempted = false;
+    let mut all_gemini_exhausted = false;
+    let mut last_gemini_err: Option<String> = None;
+
+    if !force_minimax && state.quota.has_keys() {
+        let model = select_gemini_model(upload.model.as_deref(), &state.gemini_stt_model);
+        let (utc_year, _) = utc_year_month(SystemTime::now());
+        let est = gemini::estimate_stt_cost_usd(upload.data.len(), &model, utc_year);
+        let candidates = state.quota.eligible_keys(est).await;
+        if candidates.is_empty() {
+            all_gemini_exhausted = true;
+            tracing::warn!("all Gemini keys reached monthly credit cap; falling back to MiniMax");
+        }
+
+        for key_cfg in candidates {
+            any_gemini_attempted = true;
+            match gemini::transcribe(
+                &state.http,
+                &state.gemini_base,
+                &key_cfg.api_key,
+                &model,
+                &upload.data,
+                &upload.filename,
+                upload.content_type.as_deref(),
+                upload.language.as_deref(),
+                upload.prompt.as_deref(),
+                utc_year,
+            )
+            .await
+            {
+                Ok(res) => {
+                    state
+                        .quota
+                        .record_spend(
+                            &key_cfg.name,
+                            res.charge.cost_usd,
+                            res.charge.input_tokens,
+                            res.charge.output_tokens,
+                        )
+                        .await;
+                    tracing::info!(
+                        key = %key_cfg.name,
+                        model = %model,
+                        cost_usd = res.charge.cost_usd,
+                        "transcription served by gemini"
+                    );
+                    let body = if verbose {
+                        json!({
+                            "task": "transcribe",
+                            "language": upload.language,
+                            "duration": 0.0,
+                            "text": res.text,
+                            "segments": [],
+                        })
+                    } else {
+                        json!({ "text": res.text })
+                    };
+                    return with_provider_header(
+                        (StatusCode::OK, Json(body)).into_response(),
+                        &format!("gemini:{}", key_cfg.name),
+                    );
+                }
+                Err(GeminiError::QuotaDepleted(msg)) => {
+                    tracing::warn!(key = %key_cfg.name, error = %msg, "Gemini key depleted, marking exhausted");
+                    state.quota.mark_exhausted(&key_cfg.name).await;
+                    last_gemini_err = Some(msg);
+                }
+                Err(GeminiError::TooLarge) => {
+                    tracing::warn!(bytes = upload.data.len(), "audio too large for Gemini inline STT; falling back to MiniMax");
+                    last_gemini_err = Some("audio too large for Gemini inline STT".to_string());
+                    break;
+                }
+                Err(GeminiError::Upstream(msg)) => {
+                    tracing::warn!(key = %key_cfg.name, error = %msg, "Gemini STT failed");
+                    last_gemini_err = Some(msg);
+                }
+            }
+        }
+        if any_gemini_attempted && state.quota.eligible_keys(est).await.is_empty() {
+            all_gemini_exhausted = true;
+        }
+    }
+
+    let Some(minimax_key) = state.minimax_key.as_deref() else {
+        let status = if all_gemini_exhausted {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        let msg = last_gemini_err
+            .unwrap_or_else(|| "Gemini monthly credit cap reached and no MiniMax fallback configured".to_string());
+        return openai_error(status, msg);
+    };
+
+    transcribe_minimax(&state, minimax_key, upload, verbose).await
+}
+
+async fn transcribe_minimax(
+    state: &AppState,
+    minimax_key: &str,
+    upload: AudioUpload,
+    verbose: bool,
+) -> Response {
     let part = reqwest::multipart::Part::bytes(upload.data.to_vec())
         .file_name(upload.filename)
         .mime_str(
@@ -188,7 +413,7 @@ async fn transcribe(
     let resp = match state
         .http
         .post(&url)
-        .bearer_auth(&state.minimax_key)
+        .bearer_auth(minimax_key)
         .multipart(form)
         .send()
         .await
@@ -214,8 +439,8 @@ async fn transcribe(
         }
     };
 
-    match map_upstream_body(status.as_u16(), &body, wants_verbose(&headers)) {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+    match map_upstream_body(status.as_u16(), &body, verbose) {
+        Ok(value) => with_provider_header((StatusCode::OK, Json(value)).into_response(), "minimax"),
         Err(err) => {
             tracing::warn!(upstream_status = status.as_u16(), error = %err, "upstream error");
             openai_error(StatusCode::BAD_GATEWAY, err)
@@ -248,10 +473,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn wants_verbose(headers: &HeaderMap) -> bool {
-    // response_format is normally a form field, but clients that pre-read it
-    // into a header are honoured too; the multipart field is parsed upstream
-    // and mapped the same way.
+fn wants_verbose(headers: &HeaderMap, form_response_format: Option<&str>) -> bool {
+    if form_response_format == Some("verbose_json") {
+        return true;
+    }
     headers
         .get("x-response-format")
         .and_then(|v| v.to_str().ok())
@@ -260,9 +485,6 @@ fn wants_verbose(headers: &HeaderMap) -> bool {
 }
 
 /// Map MiniMax `/v1/speech_to_text` response into an OpenAI-style response.
-///
-/// MiniMax success: `{"text": "...", "duration": 2.8, "trace_id": "..."}`
-/// MiniMax failure: `{"base_resp": {"status_code": 1004, "status_msg": "..."}}`
 fn map_upstream_body(status: u16, body: &str, verbose: bool) -> Result<Value, String> {
     let parsed: Value = serde_json::from_str(body)
         .map_err(|e| format!("upstream returned non-JSON body (HTTP {status}): {e}"))?;
@@ -310,13 +532,12 @@ fn openai_error(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
-// ---------------- TTS: OpenAI /v1/audio/speech -> MiniMax /v1/t2a_v2 ----------------
+// ---------------- TTS: OpenAI /v1/audio/speech -> Gemini (credit-capped) / MiniMax ----------------
 
 #[derive(Debug, serde::Deserialize)]
 struct TtsRequest {
     #[serde(default)]
-    #[allow(dead_code)]
-    model: Option<String>, // accepted and ignored; fixed by MINIMAX_TTS_MODEL
+    model: Option<String>,
     input: String,
     #[serde(default)]
     voice: Option<String>,
@@ -354,16 +575,6 @@ fn upstream_t2a_format(requested: &str) -> &str {
         "mp3"
     } else {
         requested
-    }
-}
-
-fn content_type_for(format: &str) -> &'static str {
-    match format {
-        "wav" => "audio/wav",
-        "flac" => "audio/flac",
-        "pcm" => "audio/pcm",
-        "opus" => "audio/ogg",
-        _ => "audio/mpeg",
     }
 }
 
@@ -419,24 +630,125 @@ async fn speech(
     };
     tracing::info!(
         bytes = req.input.len(),
-        voice = %normalize_voice(req.voice.as_deref(), &state.default_voice),
+        model = req.model.as_deref().unwrap_or("default"),
+        voice = req.voice.as_deref().unwrap_or("default"),
         format = %format,
         "speech request"
     );
 
+    let force_minimax = is_forced_minimax_model(req.model.as_deref());
+    let mut any_gemini_attempted = false;
+    let mut all_gemini_exhausted = false;
+    let mut last_gemini_err: Option<String> = None;
+
+    if !force_minimax && state.quota.has_keys() {
+        let model = select_gemini_model(req.model.as_deref(), &state.gemini_tts_model);
+        let voice_name =
+            gemini::resolve_gemini_voice(req.voice.as_deref(), &state.gemini_default_voice);
+        let (utc_year, _) = utc_year_month(SystemTime::now());
+        let est = gemini::estimate_tts_cost_usd(req.input.chars().count(), &model, utc_year);
+        let candidates = state.quota.eligible_keys(est).await;
+        if candidates.is_empty() {
+            all_gemini_exhausted = true;
+            tracing::warn!("all Gemini keys reached monthly credit cap; falling back to MiniMax");
+        }
+
+        for key_cfg in candidates {
+            any_gemini_attempted = true;
+            match gemini::synthesize(
+                &state.http,
+                &state.gemini_base,
+                &key_cfg.api_key,
+                &model,
+                &req.input,
+                &voice_name,
+                utc_year,
+            )
+            .await
+            {
+                Ok(audio) => {
+                    state
+                        .quota
+                        .record_spend(
+                            &key_cfg.name,
+                            audio.charge.cost_usd,
+                            audio.charge.input_tokens,
+                            audio.charge.output_tokens,
+                        )
+                        .await;
+                    let (out_bytes, ct) =
+                        match gemini::transcode_audio(&audio.bytes, &audio.mime_type, &format).await
+                        {
+                            Ok(v) => v,
+                            Err(e) => {
+                                tracing::error!(error = %e, "gemini audio transcode failed");
+                                return openai_error(
+                                    StatusCode::BAD_GATEWAY,
+                                    format!("audio transcode failed: {e}"),
+                                );
+                            }
+                        };
+                    tracing::info!(
+                        key = %key_cfg.name,
+                        model = %model,
+                        voice = %voice_name,
+                        cost_usd = audio.charge.cost_usd,
+                        bytes = out_bytes.len(),
+                        "speech served by gemini"
+                    );
+                    let resp = (StatusCode::OK, [(header::CONTENT_TYPE, ct)], out_bytes)
+                        .into_response();
+                    return with_provider_header(resp, &format!("gemini:{}", key_cfg.name));
+                }
+                Err(GeminiError::QuotaDepleted(msg)) => {
+                    tracing::warn!(key = %key_cfg.name, error = %msg, "Gemini key depleted, marking exhausted");
+                    state.quota.mark_exhausted(&key_cfg.name).await;
+                    last_gemini_err = Some(msg);
+                }
+                Err(e) => {
+                    tracing::warn!(key = %key_cfg.name, error = %e, "Gemini TTS failed");
+                    last_gemini_err = Some(e.to_string());
+                }
+            }
+        }
+        if any_gemini_attempted && state.quota.eligible_keys(est).await.is_empty() {
+            all_gemini_exhausted = true;
+        }
+    }
+
+    let Some(minimax_key) = state.minimax_key.as_deref() else {
+        let status = if all_gemini_exhausted {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        let msg = last_gemini_err
+            .unwrap_or_else(|| "Gemini monthly credit cap reached and no MiniMax fallback configured".to_string());
+        return openai_error(status, msg);
+    };
+
+    speech_minimax(&state, minimax_key, &req, &format).await
+}
+
+async fn speech_minimax(
+    state: &AppState,
+    minimax_key: &str,
+    req: &TtsRequest,
+    format: &str,
+) -> Response {
     let body = build_t2a_body(
         &state.tts_model,
         &req.input,
         req.voice.as_deref(),
         req.speed,
         &state.default_voice,
-        upstream_t2a_format(&format),
+        upstream_t2a_format(format),
     );
     let url = format!("{}/v1/t2a_v2", state.upstream_base);
     let resp = match state
         .http
         .post(&url)
-        .bearer_auth(&state.minimax_key)
+        .bearer_auth(minimax_key)
         .json(&body)
         .send()
         .await
@@ -511,7 +823,7 @@ async fn speech(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
-        .unwrap_or_else(|| content_type_for(&format).to_string());
+        .unwrap_or_else(|| gemini::content_type_for(format).to_string());
     let bytes = match audio.bytes().await {
         Ok(b) => b,
         Err(e) => {
@@ -520,7 +832,7 @@ async fn speech(
     };
 
     if format == "opus" {
-        let (opus_bytes, ct) = match transcode_to_opus_ogg(&bytes).await {
+        let (opus_bytes, ct) = match gemini::transcode_audio(&bytes, "audio/mpeg", "opus").await {
             Ok(v) => v,
             Err(e) => {
                 tracing::error!(error = %e, "opus transcode failed");
@@ -531,67 +843,68 @@ async fn speech(
             }
         };
         tracing::info!(bytes = opus_bytes.len(), "speech served (transcoded opus)");
-        return (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, ct)],
-            opus_bytes,
-        )
-            .into_response();
+        let resp = (StatusCode::OK, [(header::CONTENT_TYPE, ct)], opus_bytes).into_response();
+        return with_provider_header(resp, "minimax");
     }
 
     tracing::info!(bytes = bytes.len(), "speech served");
-    (
+    let resp = (
         StatusCode::OK,
         [(header::CONTENT_TYPE, content_type)],
         bytes,
     )
-        .into_response()
-}
-
-/// Transcode upstream audio (mp3) to Telegram-style Ogg/Opus (mono, 24 kHz, 64 kbps)
-/// via ffmpeg, matching the production Hermes wrapper's conversion settings.
-async fn transcode_to_opus_ogg(input: &[u8]) -> anyhow::Result<(Vec<u8>, &'static str)> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let src = std::env::temp_dir().join(format!("vg-tts-{stamp}.mp3"));
-    let dst = std::env::temp_dir().join(format!("vg-tts-{stamp}.ogg"));
-    tokio::fs::write(&src, input).await?;
-    let out = tokio::process::Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-i"])
-        .arg(&src)
-        .args([
-            "-ac", "1", "-ar", "24000", "-c:a", "libopus", "-b:a", "64k", "-f", "ogg",
-        ])
-        .arg(&dst)
-        .output()
-        .await;
-    // Remove temp files regardless of outcome.
-    let _ = tokio::fs::remove_file(&src).await;
-    let result = match out {
-        Ok(o) if o.status.success() => match tokio::fs::read(&dst).await {
-            Ok(data) if !data.is_empty() => Ok((data, "audio/ogg" as &'static str)),
-            Ok(_) => Err(anyhow::anyhow!("ffmpeg produced empty output")),
-            Err(e) => Err(anyhow::anyhow!("ffmpeg output unreadable: {e}")),
-        },
-        Ok(o) => Err(anyhow::anyhow!(
-            "ffmpeg exit {}: {}",
-            o.status,
-            String::from_utf8_lossy(&o.stderr).trim()
-        )),
-        Err(e) => Err(anyhow::anyhow!("ffmpeg spawn failed: {e}")),
-    };
-    let _ = tokio::fs::remove_file(&dst).await;
-    result
+        .into_response();
+    with_provider_header(resp, "minimax")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quota::GeminiKeyConfig;
     use axum::body::Body;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
     use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use tower::util::ServiceExt;
+
+    fn test_state() -> AppState {
+        AppState {
+            http: reqwest::Client::new(),
+            upstream_base: "http://127.0.0.1:1".into(),
+            upstream_model: "asr-1.0".into(),
+            tts_model: "speech-2.8-turbo".into(),
+            default_voice: "female-shaonv".into(),
+            minimax_key: Some("k".into()),
+            gemini_base: "http://127.0.0.1:1".into(),
+            gemini_tts_model: "gemini-3.8-flash-tts".into(),
+            gemini_stt_model: "gemini-3.8-flash".into(),
+            gemini_default_voice: "Aoede".into(),
+            quota: QuotaTracker::load(Vec::new(), None),
+            bridge_key: Some("bridge-key".into()),
+        }
+    }
+
+    /// Minimal valid 44-byte PCM WAV container (1 sample silence @ 24kHz mono 16-bit).
+    fn dummy_wav_bytes() -> Vec<u8> {
+        let mut wav = Vec::with_capacity(46);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(38u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&(16u32).to_le_bytes());
+        wav.extend_from_slice(&(1u16).to_le_bytes()); // PCM
+        wav.extend_from_slice(&(1u16).to_le_bytes()); // mono
+        wav.extend_from_slice(&(24000u32).to_le_bytes());
+        wav.extend_from_slice(&(48000u32).to_le_bytes());
+        wav.extend_from_slice(&(2u16).to_le_bytes());
+        wav.extend_from_slice(&(16u16).to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(2u32).to_le_bytes());
+        wav.extend_from_slice(&[0u8, 0u8]);
+        wav
+    }
 
     #[tokio::test]
     async fn maps_success_to_openai_shape() {
@@ -626,7 +939,6 @@ mod tests {
     async fn missing_file_part_is_400() {
         let state = test_state();
         let app = router(state);
-        // multipart without a "file" part
         let body =
             "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--B--\r\n";
         let req = axum::http::Request::builder()
@@ -649,7 +961,6 @@ mod tests {
 
     #[tokio::test]
     async fn end_to_end_with_mock_upstream() {
-        // stub MiniMax upstream
         let upstream = Router::new().route(
             "/v1/speech_to_text",
             post(|headers: HeaderMap, mut mp: Multipart| async move {
@@ -677,15 +988,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
 
-        let state = AppState {
-            http: reqwest::Client::new(),
-            upstream_base: format!("http://{addr}"),
-            upstream_model: "asr-1.0".into(),
-            tts_model: "speech-2.8-turbo".into(),
-            default_voice: "female-shaonv".into(),
-            minimax_key: "minimax-secret".into(),
-            bridge_key: Some("bridge-key".into()),
-        };
+        let mut state = test_state();
+        state.upstream_base = format!("http://{addr}");
+        state.minimax_key = Some("minimax-secret".into());
         let app = router(state);
 
         let body = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFxxxx\r\n--B--\r\n";
@@ -698,6 +1003,7 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(PROVIDER_HEADER).unwrap(), "minimax");
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["text"], "mock 转写结果");
@@ -717,18 +1023,6 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    fn test_state() -> AppState {
-        AppState {
-            http: reqwest::Client::new(),
-            upstream_base: "http://127.0.0.1:1".into(),
-            upstream_model: "asr-1.0".into(),
-            tts_model: "speech-2.8-turbo".into(),
-            default_voice: "female-shaonv".into(),
-            minimax_key: "k".into(),
-            bridge_key: Some("bridge-key".into()),
-        }
     }
 
     #[test]
@@ -772,8 +1066,6 @@ mod tests {
 
     #[tokio::test]
     async fn end_to_end_speech_with_mock_upstream() {
-        // stub MiniMax t2a_v2 + audio URL on one server; the t2a stub embeds
-        // its own absolute audio URL (resolved after binding).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let audio_url = format!("http://{addr}/audio/x.mp3");
@@ -800,15 +1092,10 @@ mod tests {
             );
         tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
 
-        let state = AppState {
-            http: reqwest::Client::new(),
-            upstream_base: format!("http://{addr}"),
-            upstream_model: "asr-1.0".into(),
-            tts_model: "speech-2.8-turbo".into(),
-            default_voice: "female-shaonv".into(),
-            minimax_key: "minimax-secret".into(),
-            bridge_key: None,
-        };
+        let mut state = test_state();
+        state.upstream_base = format!("http://{addr}");
+        state.minimax_key = Some("minimax-secret".into());
+        state.bridge_key = None;
         let app = router(state);
         let req = axum::http::Request::builder()
             .method("POST")
@@ -826,6 +1113,7 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(PROVIDER_HEADER).unwrap(), "minimax");
         let ct = resp
             .headers()
             .get(header::CONTENT_TYPE)
@@ -871,5 +1159,367 @@ mod tests {
         assert_eq!(upstream_t2a_format("opus"), "mp3");
         assert_eq!(upstream_t2a_format("wav"), "wav");
         assert_eq!(upstream_t2a_format("mp3"), "mp3");
+    }
+
+    #[tokio::test]
+    async fn gemini_tts_rollover_and_minimax_fallback() {
+        let wav_b64 = BASE64.encode(dummy_wav_bytes());
+        let gemini_calls = Arc::new(AtomicUsize::new(0));
+        let gemini_calls_srv = Arc::clone(&gemini_calls);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let audio_url = format!("http://{addr}/audio/mm.mp3");
+
+        let upstream = Router::new()
+            .route(
+                "/v1beta/models/gemini-3.8-flash-tts:generateContent",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let wav_b64 = wav_b64.clone();
+                    let calls = Arc::clone(&gemini_calls_srv);
+                    async move {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        assert_eq!(
+                            body["generationConfig"]["speechConfig"]["voiceConfig"]
+                                ["prebuiltVoiceConfig"]["voiceName"],
+                            "Aoede"
+                        );
+                        let key = headers
+                            .get("x-goog-api-key")
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .to_string();
+                        assert!(key == "k-ultra" || key == "k-pro");
+                        // Charge 500k audio out tokens (~$4.50 in 2026) so ultra ($0.01 limit) exhausts on 1st call
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "candidates": [{
+                                    "content": {
+                                        "parts": [{
+                                            "inlineData": {
+                                                "mimeType": "audio/wav",
+                                                "data": wav_b64
+                                            }
+                                        }]
+                                    }
+                                }],
+                                "usageMetadata": {
+                                    "promptTokenCount": 100,
+                                    "candidatesTokenCount": 500_000,
+                                    "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 100}],
+                                    "candidatesTokensDetails": [{"modality": "AUDIO", "tokenCount": 500_000}]
+                                }
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/t2a_v2",
+                post(move || {
+                    let audio_url = audio_url.clone();
+                    async move {
+                        Json(json!({"data": {"audio": audio_url}, "base_resp": {"status_code": 0}}))
+                    }
+                }),
+            )
+            .route(
+                "/audio/mm.mp3",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "audio/mpeg")],
+                        Bytes::from_static(b"MM_FALLBACK"),
+                    )
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let mut state = test_state();
+        state.gemini_base = format!("http://{addr}");
+        state.upstream_base = format!("http://{addr}");
+        state.minimax_key = Some("mm-secret".into());
+        state.quota = QuotaTracker::load(
+            vec![
+                GeminiKeyConfig {
+                    name: "ultra".into(),
+                    api_key: "k-ultra".into(),
+                    monthly_limit_usd: 0.01,
+                },
+                GeminiKeyConfig {
+                    name: "pro".into(),
+                    api_key: "k-pro".into(),
+                    monthly_limit_usd: 0.01,
+                },
+            ],
+            None,
+        );
+        let app = router(state);
+
+        // 1st call -> hits ultra, gets wav
+        let r1 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"input":"hi","voice":"shaonv","response_format":"wav"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.headers().get(PROVIDER_HEADER).unwrap(), "gemini:ultra");
+
+        // 2nd call -> ultra exhausted, rolls over to pro
+        let r2 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"input":"hi","response_format":"wav"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(r2.headers().get(PROVIDER_HEADER).unwrap(), "gemini:pro");
+
+        // 3rd call -> both exhausted, falls back to MiniMax
+        let r3 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"input":"hi","response_format":"mp3"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(r3.headers().get(PROVIDER_HEADER).unwrap(), "minimax");
+        let b3 = r3.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&b3[..], b"MM_FALLBACK");
+        assert_eq!(gemini_calls.load(Ordering::Relaxed), 2);
+
+        // 4th: quota endpoint requires auth and leaks no keys
+        let unauth_q = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/quota")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_q.status(), StatusCode::UNAUTHORIZED);
+
+        let q = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/quota")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(q.status(), StatusCode::OK);
+        let q_bytes = q.into_body().collect().await.unwrap().to_bytes();
+        let q_text = String::from_utf8(q_bytes.to_vec()).unwrap();
+        assert!(!q_text.contains("k-ultra"));
+        assert!(!q_text.contains("k-pro"));
+        let q_json: Value = serde_json::from_str(&q_text).unwrap();
+        assert_eq!(q_json["keys"][0]["exhausted"], true);
+        assert_eq!(q_json["keys"][1]["exhausted"], true);
+    }
+
+    #[tokio::test]
+    async fn gemini_stt_primary_and_402_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let upstream = Router::new()
+            .route(
+                "/v1beta/models/gemini-3.8-flash:generateContent",
+                post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(
+                        body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                        "low"
+                    );
+                    let key = headers.get("x-goog-api-key").unwrap().to_str().unwrap();
+                    if key == "k-ultra" {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "candidates": [{
+                                    "content": {
+                                        "parts": [
+                                            {"thought": true, "text": "internal thought"},
+                                            {"text": "你好语音"}
+                                        ]
+                                    }
+                                }],
+                                "usageMetadata": {
+                                    "promptTokenCount": 500,
+                                    "candidatesTokenCount": 10,
+                                    "thoughtsTokenCount": 40
+                                }
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            StatusCode::PAYMENT_REQUIRED,
+                            Json(json!({"error": {"status": "RESOURCE_EXHAUSTED", "message": "prepayment credits depleted"}})),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v1/speech_to_text",
+                post(|| async { Json(json!({"text": "minimax 兜底", "duration": 1.0})) }),
+            );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let mut state = test_state();
+        state.gemini_base = format!("http://{addr}");
+        state.upstream_base = format!("http://{addr}");
+        state.minimax_key = Some("mm-secret".into());
+        state.quota = QuotaTracker::load(
+            vec![
+                GeminiKeyConfig {
+                    name: "ultra".into(),
+                    api_key: "k-ultra".into(),
+                    monthly_limit_usd: 38.0,
+                },
+                GeminiKeyConfig {
+                    name: "pro".into(),
+                    api_key: "k-pro".into(),
+                    monthly_limit_usd: 9.5,
+                },
+            ],
+            None,
+        );
+        let app = router(state.clone());
+
+        let mp_body = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.ogg\"\r\nContent-Type: audio/ogg\r\n\r\nOggSxxxx\r\n--B--\r\n";
+
+        // 1st STT -> gemini:ultra succeeds and filters thought part
+        let r1 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/transcriptions")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "multipart/form-data; boundary=B")
+                    .body(Body::from(mp_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.headers().get(PROVIDER_HEADER).unwrap(), "gemini:ultra");
+        let v1: Value =
+            serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(v1["text"], "你好语音");
+
+        // Exhaust ultra manually -> next call hits pro (402) then falls back to MiniMax
+        state.quota.mark_exhausted("ultra").await;
+        let r2 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/transcriptions")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "multipart/form-data; boundary=B")
+                    .body(Body::from(mp_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(r2.headers().get(PROVIDER_HEADER).unwrap(), "minimax");
+        let v2: Value =
+            serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(v2["text"], "minimax 兜底");
+
+        // Explicit asr-1.0 bypasses Gemini even if ultra were active
+        let mm_mp = "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nasr-1.0\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.ogg\"\r\n\r\nOggSxxxx\r\n--B--\r\n";
+        let r3 = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/transcriptions")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "multipart/form-data; boundary=B")
+                    .body(Body::from(mm_mp))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(r3.headers().get(PROVIDER_HEADER).unwrap(), "minimax");
+    }
+
+    #[tokio::test]
+    async fn explicit_minimax_speech_model_bypasses_gemini() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let audio_url = format!("http://{addr}/audio/x.mp3");
+        let upstream = Router::new()
+            .route(
+                "/v1/t2a_v2",
+                post(move || {
+                    let audio_url = audio_url.clone();
+                    async move {
+                        Json(json!({"data": {"audio": audio_url}, "base_resp": {"status_code": 0}}))
+                    }
+                }),
+            )
+            .route(
+                "/audio/x.mp3",
+                get(|| async { ([(header::CONTENT_TYPE, "audio/mpeg")], Bytes::from_static(b"MM")) }),
+            );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let mut state = test_state();
+        state.upstream_base = format!("http://{addr}");
+        state.quota = QuotaTracker::load(
+            vec![GeminiKeyConfig {
+                name: "ultra".into(),
+                api_key: "k-ultra".into(),
+                monthly_limit_usd: 38.0,
+            }],
+            None,
+        );
+        let app = router(state);
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("authorization", "Bearer bridge-key")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"speech-2.8-turbo","input":"hi","response_format":"mp3"}"#,
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(PROVIDER_HEADER).unwrap(), "minimax");
     }
 }
