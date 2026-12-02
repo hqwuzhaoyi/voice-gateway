@@ -1,0 +1,46 @@
+services:
+  voice-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      network: host
+      args:
+        DEBIAN_MIRROR: "${DEBIAN_MIRROR:-mirrors.aliyun.com}"
+    restart: unless-stopped
+    environment:
+      - LISTEN_ADDR=0.0.0.0:8090
+      - MINIMAX_API_KEY=${MINIMAX_API_KEY:-}
+      - MINIMAX_API_BASE=${MINIMAX_API_BASE:-https://api.minimaxi.com}
+      - MINIMAX_MODEL=${MINIMAX_MODEL:-asr-1.0}
+      - MINIMAX_TTS_MODEL=${MINIMAX_TTS_MODEL:-speech-2.8-turbo}
+      - MINIMAX_VOICE=${MINIMAX_VOICE:-female-shaonv}
+      - GATEWAY_API_KEY=${GATEWAY_API_KEY:-}
+      - GEMINI_KEYS=${GEMINI_KEYS:-}
+      - GEMINI_API_BASE=${GEMINI_API_BASE:-https://generativelanguage.googleapis.com}
+      - GEMINI_TTS_MODEL=${GEMINI_TTS_MODEL:-gemini-3.8-flash-tts}
+      - GEMINI_STT_MODEL=${GEMINI_STT_MODEL:-gemini-3.8-flash}
+      - GEMINI_TTS_VOICE=${GEMINI_TTS_VOICE:-Aoede}
+      - GEMINI_QUOTA_FILE=/data/quota.json
+    volumes:
+      - voice-gateway-data:/data
+    ports:
+      - "192.168.2.27:8091:8090"
+      - "100.114.65.7:8091:8090"
+      - "127.0.0.1:8091:8090"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/8090 && printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ok <&3",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  voice-gateway-data:
+    external: true
+    name: voice-gateway_voice-gateway-data
