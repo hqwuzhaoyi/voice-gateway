@@ -547,14 +547,23 @@ struct TtsRequest {
     response_format: Option<String>,
 }
 
+const OPENAI_VOICES: &[&str] = &[
+    "alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage",
+    "shimmer", "verse",
+];
+
 /// Mirror the production Hermes wrapper's voice mapping: empty -> default,
-/// prefix `female-` unless already a known MiniMax voice id shape.
+/// Gemini/OpenAI voice names -> default MiniMax voice, prefix `female-`
+/// unless already a known MiniMax voice id shape.
 fn normalize_voice(voice: Option<&str>, default: &str) -> String {
     let v = voice
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_lowercase())
         .unwrap_or_else(|| default.to_string());
+    if gemini::is_gemini_prebuilt_voice(&v) || OPENAI_VOICES.contains(&v.as_str()) {
+        return default.to_string();
+    }
     if v.starts_with("female-")
         || v.starts_with("male-")
         || v == "presenter_female"
@@ -1045,6 +1054,10 @@ mod tests {
             normalize_voice(Some("presenter_female"), "female-shaonv"),
             "presenter_female"
         );
+        assert_eq!(normalize_voice(Some("Aoede"), "female-shaonv"), "female-shaonv");
+        assert_eq!(normalize_voice(Some("Kore"), "female-shaonv"), "female-shaonv");
+        assert_eq!(normalize_voice(Some("nova"), "female-shaonv"), "female-shaonv");
+        assert_eq!(normalize_voice(Some("alloy"), "female-shaonv"), "female-shaonv");
     }
 
     #[test]
@@ -1521,5 +1534,159 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get(PROVIDER_HEADER).unwrap(), "minimax");
+    }
+
+    #[tokio::test]
+    async fn gemini_429_falls_back_without_marking_exhausted() {
+        use std::sync::atomic::AtomicBool;
+
+        let wav_b64 = BASE64.encode(dummy_wav_bytes());
+        let return_429 = Arc::new(AtomicBool::new(true));
+        let return_429_srv = Arc::clone(&return_429);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let audio_url = format!("http://{addr}/audio/mm.mp3");
+
+        let upstream = Router::new()
+            .route(
+                "/v1beta/models/gemini-3.8-flash-tts:generateContent",
+                post(move || {
+                    let wav_b64 = wav_b64.clone();
+                    let rate_limited = return_429_srv.load(Ordering::Relaxed);
+                    async move {
+                        if rate_limited {
+                            (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                Json(json!({
+                                    "error": {
+                                        "code": 429,
+                                        "message": "You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits.",
+                                        "status": "RESOURCE_EXHAUSTED"
+                                    }
+                                })),
+                            )
+                                .into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "candidates": [{
+                                        "content": {
+                                            "parts": [{
+                                                "inlineData": {
+                                                    "mimeType": "audio/wav",
+                                                    "data": wav_b64
+                                                }
+                                            }]
+                                        }
+                                    }],
+                                    "usageMetadata": {
+                                        "promptTokenCount": 10,
+                                        "candidatesTokenCount": 20
+                                    }
+                                })),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/t2a_v2",
+                post(move |Json(body): Json<Value>| {
+                    let audio_url = audio_url.clone();
+                    async move {
+                        assert_eq!(body["voice_setting"]["voice_id"], "female-shaonv");
+                        Json(json!({"data": {"audio": audio_url}, "base_resp": {"status_code": 0}}))
+                    }
+                }),
+            )
+            .route(
+                "/audio/mm.mp3",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "audio/mpeg")],
+                        Bytes::from_static(b"MM_OK"),
+                    )
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let mut state = test_state();
+        state.gemini_base = format!("http://{addr}");
+        state.upstream_base = format!("http://{addr}");
+        state.quota = QuotaTracker::load(
+            vec![
+                GeminiKeyConfig {
+                    name: "ultra".into(),
+                    api_key: "k-ultra".into(),
+                    monthly_limit_usd: 38.0,
+                },
+                GeminiKeyConfig {
+                    name: "pro".into(),
+                    api_key: "k-pro".into(),
+                    monthly_limit_usd: 9.5,
+                },
+            ],
+            None,
+        );
+        let app = router(state);
+
+        // 1st call: both Gemini keys hit 429 -> falls back to MiniMax with Aoede mapped to female-shaonv
+        let r1 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gemini-3.8-flash-tts","voice":"Aoede","input":"hi","response_format":"mp3"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.headers().get(PROVIDER_HEADER).unwrap(), "minimax");
+
+        // Verify neither ultra nor pro was marked exhausted
+        let q = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/quota")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let q_json: Value =
+            serde_json::from_slice(&q.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(q_json["keys"][0]["exhausted"], false);
+        assert_eq!(q_json["keys"][1]["exhausted"], false);
+
+        // Flip Gemini back to 200 OK -> ultra immediately serves the next request
+        return_429.store(false, Ordering::Relaxed);
+        let r2 = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gemini-3.8-flash-tts","voice":"Aoede","input":"hi","response_format":"wav"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(r2.headers().get(PROVIDER_HEADER).unwrap(), "gemini:ultra");
     }
 }

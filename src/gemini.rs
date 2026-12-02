@@ -159,6 +159,15 @@ fn rates_for(model: &str, utc_year: i32) -> ModelRates {
     }
 }
 
+/// Return true if `voice` matches any official Gemini prebuilt voice name (case-insensitive).
+pub fn is_gemini_prebuilt_voice(voice: &str) -> bool {
+    let trimmed = voice.trim();
+    !trimmed.is_empty()
+        && GEMINI_PREBUILT_VOICES
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(trimmed))
+}
+
 /// Resolve an OpenAI-style `voice` into a valid Gemini prebuilt voice name.
 /// Non-Gemini names (e.g. `shaonv`, `alloy`, `nova`) fall back to `default_voice`.
 pub fn resolve_gemini_voice(requested: Option<&str>, default_voice: &str) -> String {
@@ -277,10 +286,10 @@ pub fn calculate_cost_usd(usage: &Value, model: &str, utc_year: i32, is_tts: boo
 fn classify_http_error(status: StatusCode, body: &str) -> GeminiError {
     let lower = body.to_lowercase();
     let is_billing_exhausted = status == StatusCode::PAYMENT_REQUIRED
-        || lower.contains("prepayment")
-        || lower.contains("billing")
-        || lower.contains("credit")
-        || (status == StatusCode::TOO_MANY_REQUESTS && lower.contains("resource_exhausted"));
+        || (status != StatusCode::TOO_MANY_REQUESTS
+            && (lower.contains("prepayment")
+                || lower.contains("billing account")
+                || lower.contains("credits are depleted")));
     let snippet: String = body.chars().take(240).collect();
     if is_billing_exhausted {
         GeminiError::QuotaDepleted(format!("HTTP {}: {snippet}", status.as_u16()))
@@ -764,5 +773,43 @@ mod tests {
         );
         assert_eq!(parse_pcm_sample_rate("audio/pcm; rate=16000"), 16_000);
         assert_eq!(parse_pcm_sample_rate("audio/pcm"), 24_000);
+    }
+
+    #[test]
+    fn classify_429_rate_limit_is_transient_not_depleted() {
+        let google_429 = r#"{
+            "error": {
+                "code": 429,
+                "message": "You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits.",
+                "status": "RESOURCE_EXHAUSTED"
+            }
+        }"#;
+        let err = classify_http_error(StatusCode::TOO_MANY_REQUESTS, google_429);
+        assert!(matches!(err, GeminiError::Upstream(_)), "got: {err}");
+    }
+
+    #[test]
+    fn classify_402_and_403_prepayment_are_depleted() {
+        let e402 = classify_http_error(
+            StatusCode::PAYMENT_REQUIRED,
+            r#"{"error":{"message":"Your prepayment credits are depleted."}}"#,
+        );
+        assert!(matches!(e402, GeminiError::QuotaDepleted(_)));
+
+        let e403 = classify_http_error(
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"message":"The billing account for this project is disabled."}}"#,
+        );
+        assert!(matches!(e403, GeminiError::QuotaDepleted(_)));
+    }
+
+    #[test]
+    fn is_gemini_prebuilt_voice_checks() {
+        assert!(is_gemini_prebuilt_voice("Aoede"));
+        assert!(is_gemini_prebuilt_voice("aoede"));
+        assert!(is_gemini_prebuilt_voice(" Kore "));
+        assert!(!is_gemini_prebuilt_voice("shaonv"));
+        assert!(!is_gemini_prebuilt_voice("female-shaonv"));
+        assert!(!is_gemini_prebuilt_voice(""));
     }
 }
