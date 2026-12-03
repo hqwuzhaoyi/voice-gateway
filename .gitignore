@@ -1,3 +1,9 @@
 /target
 .env
 *.key
+*.db
+*.db-wal
+*.db-shm
+web/node_modules
+web/.next
+web/out

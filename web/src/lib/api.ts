@@ -1,0 +1,342 @@
+export interface GeminiKeyItem {
+  id: number;
+  name: string;
+  masked_key: string;
+  monthly_limit_usd: number;
+  priority: number;
+  enabled: boolean;
+  spent_usd: number;
+  remaining_usd: number;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  exhausted: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface TraceStep {
+  step: string;
+  provider: string;
+  key: string | null;
+  status: string;
+  detail: string;
+  ms: number;
+}
+
+export interface RequestLogItem {
+  id: number;
+  ts: number;
+  kind: "tts" | "stt" | string;
+  status_code: number;
+  provider: string;
+  key_name: string | null;
+  requested_model: string | null;
+  resolved_model: string | null;
+  voice: string | null;
+  format: string | null;
+  latency_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  fallback_used: boolean;
+  rate_limited: boolean;
+  error_msg: string | null;
+  trace: TraceStep[];
+}
+
+export interface DailyPoint {
+  day: string;
+  spent_usd: number;
+  gemini_spent_usd: number;
+  requests: number;
+  gemini_requests: number;
+  minimax_requests: number;
+  fallbacks: number;
+  rate_limits: number;
+  errors: number;
+}
+
+export interface OverviewData {
+  version: string;
+  uptime_secs: number;
+  month: string;
+  pricing_year: number;
+  month_spent_usd: number;
+  month_limit_usd: number;
+  active_keys: number;
+  total_keys: number;
+  calls_24h: number;
+  tts_24h: number;
+  stt_24h: number;
+  p95_latency_ms: number;
+  fallback_24h: number;
+  fallback_rate: number;
+  rate_limits_24h: number;
+  errors_24h: number;
+  fallback_enabled: boolean;
+  minimax_configured: boolean;
+  gemini_tts_model: string;
+  gemini_stt_model: string;
+  gemini_default_voice: string;
+  keys: GeminiKeyItem[];
+  daily_series: DailyPoint[];
+  recent_logs: RequestLogItem[];
+}
+
+export interface AdminSettings {
+  gemini_api_base: string;
+  gemini_tts_model: string;
+  gemini_stt_model: string;
+  gemini_default_voice: string;
+  minimax_api_base: string;
+  minimax_stt_model: string;
+  minimax_tts_model: string;
+  minimax_default_voice: string;
+  minimax_configured: boolean;
+  minimax_masked_key: string;
+  fallback_enabled: boolean;
+  max_request_logs: number;
+}
+
+export interface SettingsPatch {
+  gemini_api_base?: string;
+  gemini_tts_model?: string;
+  gemini_stt_model?: string;
+  gemini_default_voice?: string;
+  minimax_api_base?: string;
+  minimax_stt_model?: string;
+  minimax_tts_model?: string;
+  minimax_default_voice?: string;
+  minimax_api_key?: string;
+  fallback_enabled?: boolean;
+  max_request_logs?: number;
+}
+
+export interface LogsResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  items: RequestLogItem[];
+}
+
+export interface AuthState {
+  authenticated: boolean;
+  auth_configured: boolean;
+  auth_source: string;
+}
+
+export interface TestTtsResult {
+  blob: Blob;
+  url: string;
+  contentType: string;
+  provider: string;
+  model: string;
+  latencyMs: number;
+  costUsd: number;
+  fallbackUsed: boolean;
+}
+
+export interface TestSttResult {
+  text: string;
+  provider: string;
+  model: string;
+  latency_ms: number;
+  cost_usd: number;
+  fallback_used: boolean;
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+let onUnauthorizedHandler: (() => void) | null = null;
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  onUnauthorizedHandler = fn;
+}
+
+async function parseError(res: Response): Promise<string> {
+  try {
+    const data = await res.json();
+    if (data?.error?.message) return String(data.error.message);
+  } catch {
+    // fallback to status text
+  }
+  return `HTTP ${res.status}`;
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: "include",
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (res.status === 401) {
+    onUnauthorizedHandler?.();
+    throw new ApiError(401, await parseError(res));
+  }
+  if (!res.ok) {
+    throw new ApiError(res.status, await parseError(res));
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  authMe: () => requestJson<AuthState>("/api/admin/auth/me"),
+  login: (password: string) =>
+    requestJson<{ ok: boolean }>("/api/admin/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  logout: () =>
+    requestJson<{ ok: boolean }>("/api/admin/auth/logout", {
+      method: "POST",
+    }),
+
+  overview: () => requestJson<OverviewData>("/api/admin/overview"),
+
+  listKeys: () => requestJson<{ keys: GeminiKeyItem[] }>("/api/admin/keys"),
+  createKey: (payload: {
+    name: string;
+    api_key: string;
+    monthly_limit_usd: number;
+    enabled: boolean;
+  }) =>
+    requestJson<{ key: GeminiKeyItem }>("/api/admin/keys", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateKey: (
+    id: number,
+    payload: {
+      name?: string;
+      api_key?: string;
+      monthly_limit_usd?: number;
+      enabled?: boolean;
+    },
+  ) =>
+    requestJson<{ key: GeminiKeyItem }>(`/api/admin/keys/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteKey: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/admin/keys/${id}`, {
+      method: "DELETE",
+    }),
+  reorderKeys: (ids: number[]) =>
+    requestJson<{ keys: GeminiKeyItem[] }>("/api/admin/keys/reorder", {
+      method: "PUT",
+      body: JSON.stringify({ ids }),
+    }),
+  resetKey: (id: number, clearSpend = false) =>
+    requestJson<{ key: GeminiKeyItem }>(`/api/admin/keys/${id}/reset`, {
+      method: "POST",
+      body: JSON.stringify({ clear_spend: clearSpend }),
+    }),
+  testKey: (id: number) =>
+    requestJson<{
+      ok: boolean;
+      key: string;
+      model: string;
+      latency_ms?: number;
+      error?: string;
+    }>(`/api/admin/keys/${id}/test`, { method: "POST" }),
+
+  resetLedger: () =>
+    requestJson<{ ok: boolean; month: string }>("/api/admin/ledger/reset", {
+      method: "POST",
+    }),
+
+  getSettings: () => requestJson<AdminSettings>("/api/admin/settings"),
+  updateSettings: (patch: SettingsPatch) =>
+    requestJson<AdminSettings>("/api/admin/settings", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+  testMinimax: () =>
+    requestJson<{
+      ok: boolean;
+      latency_ms?: number;
+      model?: string;
+      error?: string;
+    }>("/api/admin/minimax/test", { method: "POST" }),
+
+  async testTts(payload: {
+    input: string;
+    model?: string;
+    voice?: string;
+    response_format?: string;
+    force_provider?: "gemini" | "minimax";
+  }): Promise<TestTtsResult> {
+    const res = await fetch("/api/admin/test/tts", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) {
+      onUnauthorizedHandler?.();
+      throw new ApiError(401, await parseError(res));
+    }
+    if (!res.ok) {
+      throw new ApiError(res.status, await parseError(res));
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    return {
+      blob,
+      url,
+      contentType: res.headers.get("content-type") ?? "audio/mpeg",
+      provider: res.headers.get("x-voice-provider") ?? "unknown",
+      model: res.headers.get("x-voice-model") ?? "unknown",
+      latencyMs: Number(res.headers.get("x-voice-latency-ms") ?? 0),
+      costUsd: Number(res.headers.get("x-voice-cost-usd") ?? 0),
+      fallbackUsed: res.headers.get("x-voice-fallback") === "true",
+    };
+  },
+
+  async testStt(file: Blob, filename: string): Promise<TestSttResult> {
+    const form = new FormData();
+    form.append("file", file, filename);
+    const res = await fetch("/api/admin/test/stt", {
+      method: "POST",
+      credentials: "include",
+      body: form,
+    });
+    if (res.status === 401) {
+      onUnauthorizedHandler?.();
+      throw new ApiError(401, await parseError(res));
+    }
+    if (!res.ok) {
+      throw new ApiError(res.status, await parseError(res));
+    }
+    return res.json() as Promise<TestSttResult>;
+  },
+
+  logs: (params: {
+    limit?: number;
+    offset?: number;
+    kind?: string;
+    provider?: string;
+    status?: string;
+    q?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.limit) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    if (params.kind && params.kind !== "all") qs.set("kind", params.kind);
+    if (params.provider && params.provider !== "all")
+      qs.set("provider", params.provider);
+    if (params.status && params.status !== "all")
+      qs.set("status", params.status);
+    if (params.q && params.q.trim()) qs.set("q", params.q.trim());
+    return requestJson<LogsResponse>(`/api/admin/logs?${qs.toString()}`);
+  },
+};

@@ -5,12 +5,16 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(test)]
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::{json, Value};
+#[cfg(test)]
 use tokio::sync::Mutex;
 
 /// Configured Gemini API key with its monthly USD budget ceiling.
@@ -48,7 +52,8 @@ pub struct QuotaState {
     pub keys: BTreeMap<String, KeyUsage>,
 }
 
-/// Thread-safe, disk-backed monthly quota tracker across ordered Gemini keys.
+/// Legacy JSON-backed tracker kept for migration compatibility & standalone unit tests.
+#[cfg(test)]
 #[derive(Clone)]
 pub struct QuotaTracker {
     state: Arc<Mutex<QuotaState>>,
@@ -56,9 +61,9 @@ pub struct QuotaTracker {
     persist_path: Option<PathBuf>,
 }
 
-/// Compute `(utc_year, "YYYY-MM")` from `SystemTime` using Howard Hinnant's
+/// Compute `(utc_year, "YYYY-MM", "YYYY-MM-DD")` from `SystemTime` using Howard Hinnant's
 /// `civil_from_days` algorithm (zero external date-crate dependencies).
-pub fn utc_year_month(now: SystemTime) -> (i32, String) {
+pub fn utc_ymd(now: SystemTime) -> (i32, String, String) {
     let secs = now
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -71,9 +76,39 @@ pub fn utc_year_month(now: SystemTime) -> (i32, String) {
     let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
     let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
     let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
-    (year, format!("{year:04}-{m:02}"))
+    (
+        year,
+        format!("{year:04}-{m:02}"),
+        format!("{year:04}-{m:02}-{d:02}"),
+    )
+}
+
+/// Compute `(utc_year, "YYYY-MM")` from `SystemTime`.
+pub fn utc_year_month(now: SystemTime) -> (i32, String) {
+    let (y, ym, _) = utc_ymd(now);
+    (y, ym)
+}
+
+/// Generate the last `count` UTC dates (`"YYYY-MM-DD"`) in chronological order ending at `now`.
+pub fn recent_utc_days(now: SystemTime, count: usize) -> Vec<String> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let now_secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (0..count)
+        .rev()
+        .map(|offset| {
+            let t = UNIX_EPOCH
+                + std::time::Duration::from_secs(now_secs.saturating_sub((offset as u64) * 86_400));
+            utc_ymd(t).2
+        })
+        .collect()
 }
 
 /// Parse `GEMINI_KEYS` formatted as comma-separated `name:limit_usd:api_key` entries.
@@ -116,6 +151,7 @@ pub fn parse_gemini_keys(raw: &str) -> anyhow::Result<Vec<GeminiKeyConfig>> {
     Ok(out)
 }
 
+#[cfg(test)]
 impl QuotaTracker {
     /// Load persisted state (if `persist_path` exists), apply month rollover, and return a tracker.
     pub fn load(keys: Vec<GeminiKeyConfig>, persist_path: Option<PathBuf>) -> Self {
@@ -158,14 +194,6 @@ impl QuotaTracker {
             keys,
             persist_path,
         }
-    }
-
-    pub fn has_keys(&self) -> bool {
-        !self.keys.is_empty()
-    }
-
-    pub fn key_configs(&self) -> &[GeminiKeyConfig] {
-        &self.keys
     }
 
     /// Return keys in configured priority order that still have budget for `estimated_usd`.
@@ -272,10 +300,12 @@ impl QuotaTracker {
     }
 }
 
+#[cfg(test)]
 fn round_usd(v: f64) -> f64 {
     (v * 1_000_000.0).round() / 1_000_000.0
 }
 
+#[cfg(test)]
 fn rollover_if_needed(state: &mut QuotaState, current_month: &str) -> bool {
     if state.month != current_month {
         if !state.month.is_empty() {
@@ -293,6 +323,7 @@ fn rollover_if_needed(state: &mut QuotaState, current_month: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 fn persist_atomic(path: &Path, state: &QuotaState) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {

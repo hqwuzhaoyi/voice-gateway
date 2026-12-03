@@ -298,6 +298,36 @@ fn classify_http_error(status: StatusCode, body: &str) -> GeminiError {
     }
 }
 
+/// Lightweight connectivity & key validity probe (`GET /v1beta/models/{model}`) that consumes zero tokens.
+pub async fn probe_key(
+    http: &reqwest::Client,
+    gemini_base: &str,
+    api_key: &str,
+    model: &str,
+) -> Result<u64, String> {
+    let url = format!(
+        "{}/v1beta/models/{}",
+        gemini_base.trim_end_matches('/'),
+        model.trim()
+    );
+    let started = std::time::Instant::now();
+    let resp = http
+        .get(&url)
+        .header("x-goog-api-key", api_key)
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let status = resp.status();
+    if status.is_success() {
+        Ok(latency_ms)
+    } else {
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(200).collect();
+        Err(format!("HTTP {}: {snippet}", status.as_u16()))
+    }
+}
+
 /// Synthesize speech via Gemini `generateContent` (`responseModalities: ["AUDIO"]`).
 pub async fn synthesize(
     http: &reqwest::Client,

@@ -8,6 +8,9 @@ services:
     restart: unless-stopped
     environment:
       - LISTEN_ADDR=0.0.0.0:8090
+      - ADMIN_LISTEN_ADDR=0.0.0.0:8092
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - GATEWAY_DB_PATH=/data/gateway.db
       - MINIMAX_API_KEY=${MINIMAX_API_KEY:-}
       - MINIMAX_API_BASE=${MINIMAX_API_BASE:-https://api.minimaxi.com}
       - MINIMAX_MODEL=${MINIMAX_MODEL:-asr-1.0}
@@ -26,6 +29,9 @@ services:
       - "192.168.2.27:8091:8090"
       - "100.114.65.7:8091:8090"
       - "127.0.0.1:8091:8090"
+      - "192.168.2.27:8092:8092"
+      - "100.114.65.7:8092:8092"
+      - "127.0.0.1:8092:8092"
     healthcheck:
       test:
         [
