@@ -15,6 +15,10 @@ export interface GeminiKeyItem {
   updated_at: number;
 }
 
+export interface OpenAiKeyItem extends GeminiKeyItem {
+  api_base: string;
+}
+
 export interface TraceStep {
   step: string;
   provider: string;
@@ -49,8 +53,10 @@ export interface DailyPoint {
   day: string;
   spent_usd: number;
   gemini_spent_usd: number;
+  openai_spent_usd: number;
   requests: number;
   gemini_requests: number;
+  openai_requests: number;
   minimax_requests: number;
   fallbacks: number;
   rate_limits: number;
@@ -66,6 +72,10 @@ export interface OverviewData {
   month_limit_usd: number;
   active_keys: number;
   total_keys: number;
+  openai_month_spent_usd: number;
+  openai_month_limit_usd: number;
+  openai_active_keys: number;
+  openai_total_keys: number;
   calls_24h: number;
   tts_24h: number;
   stt_24h: number;
@@ -75,11 +85,16 @@ export interface OverviewData {
   rate_limits_24h: number;
   errors_24h: number;
   fallback_enabled: boolean;
+  routing_order: string[];
   minimax_configured: boolean;
   gemini_tts_model: string;
   gemini_stt_model: string;
   gemini_default_voice: string;
+  openai_tts_model: string;
+  openai_stt_model: string;
+  openai_default_voice: string;
   keys: GeminiKeyItem[];
+  openai_keys: OpenAiKeyItem[];
   daily_series: DailyPoint[];
   recent_logs: RequestLogItem[];
 }
@@ -89,6 +104,11 @@ export interface AdminSettings {
   gemini_tts_model: string;
   gemini_stt_model: string;
   gemini_default_voice: string;
+  openai_api_base: string;
+  openai_tts_model: string;
+  openai_stt_model: string;
+  openai_default_voice: string;
+  routing_order: string[];
   minimax_api_base: string;
   minimax_stt_model: string;
   minimax_tts_model: string;
@@ -104,6 +124,11 @@ export interface SettingsPatch {
   gemini_tts_model?: string;
   gemini_stt_model?: string;
   gemini_default_voice?: string;
+  openai_api_base?: string;
+  openai_tts_model?: string;
+  openai_stt_model?: string;
+  openai_default_voice?: string;
+  routing_order?: string[];
   minimax_api_base?: string;
   minimax_stt_model?: string;
   minimax_tts_model?: string;
@@ -254,6 +279,56 @@ export const api = {
       method: "POST",
     }),
 
+  listOpenAiKeys: () =>
+    requestJson<{ keys: OpenAiKeyItem[] }>("/api/admin/openai-keys"),
+  createOpenAiKey: (payload: {
+    name: string;
+    api_key: string;
+    api_base?: string;
+    monthly_limit_usd: number;
+    enabled: boolean;
+  }) =>
+    requestJson<{ key: OpenAiKeyItem }>("/api/admin/openai-keys", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateOpenAiKey: (
+    id: number,
+    payload: {
+      name?: string;
+      api_key?: string;
+      api_base?: string;
+      monthly_limit_usd?: number;
+      enabled?: boolean;
+    },
+  ) =>
+    requestJson<{ key: OpenAiKeyItem }>(`/api/admin/openai-keys/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteOpenAiKey: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/admin/openai-keys/${id}`, {
+      method: "DELETE",
+    }),
+  reorderOpenAiKeys: (ids: number[]) =>
+    requestJson<{ keys: OpenAiKeyItem[] }>("/api/admin/openai-keys/reorder", {
+      method: "PUT",
+      body: JSON.stringify({ ids }),
+    }),
+  resetOpenAiKey: (id: number, clearSpend = false) =>
+    requestJson<{ key: OpenAiKeyItem }>(`/api/admin/openai-keys/${id}/reset`, {
+      method: "POST",
+      body: JSON.stringify({ clear_spend: clearSpend }),
+    }),
+  testOpenAiKey: (id: number) =>
+    requestJson<{
+      ok: boolean;
+      key: string;
+      base: string;
+      latency_ms?: number;
+      error?: string;
+    }>(`/api/admin/openai-keys/${id}/test`, { method: "POST" }),
+
   getSettings: () => requestJson<AdminSettings>("/api/admin/settings"),
   updateSettings: (patch: SettingsPatch) =>
     requestJson<AdminSettings>("/api/admin/settings", {
@@ -273,7 +348,7 @@ export const api = {
     model?: string;
     voice?: string;
     response_format?: string;
-    force_provider?: "gemini" | "minimax";
+    force_provider?: "gemini" | "minimax" | "openai";
   }): Promise<TestTtsResult> {
     const res = await fetch("/api/admin/test/tts", {
       method: "POST",
@@ -302,9 +377,16 @@ export const api = {
     };
   },
 
-  async testStt(file: Blob, filename: string): Promise<TestSttResult> {
+  async testStt(
+    file: Blob,
+    filename: string,
+    forceProvider?: "gemini" | "minimax" | "openai",
+  ): Promise<TestSttResult> {
     const form = new FormData();
     form.append("file", file, filename);
+    if (forceProvider) {
+      form.append("force_provider", forceProvider);
+    }
     const res = await fetch("/api/admin/test/stt", {
       method: "POST",
       credentials: "include",

@@ -212,6 +212,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
             <SelectContent>
               <SelectItem value="all">全部通道</SelectItem>
               <SelectItem value="gemini">Gemini</SelectItem>
+              <SelectItem value="openai">OpenAI</SelectItem>
               <SelectItem value="minimax">MiniMax</SelectItem>
             </SelectContent>
           </Select>

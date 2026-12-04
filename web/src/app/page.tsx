@@ -20,6 +20,7 @@ import {
   type AdminSettings,
   type AuthState,
   type GeminiKeyItem,
+  type OpenAiKeyItem,
   type OverviewData,
   type RequestLogItem,
 } from "@/lib/api";
@@ -38,6 +39,7 @@ export default function HomePage() {
   const [activeTab, setActiveTab] = useState<TabId>("overview");
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [keys, setKeys] = useState<GeminiKeyItem[]>([]);
+  const [openaiKeys, setOpenaiKeys] = useState<OpenAiKeyItem[]>([]);
   const [settings, setSettings] = useState<AdminSettings | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [selectedLog, setSelectedLog] = useState<RequestLogItem | null>(null);
@@ -68,13 +70,15 @@ export default function HomePage() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [ov, ks, st] = await Promise.all([
+    const [ov, ks, oks, st] = await Promise.all([
       api.overview(),
       api.listKeys(),
+      api.listOpenAiKeys(),
       api.getSettings(),
     ]);
     setOverview(ov);
     setKeys(ks.keys);
+    setOpenaiKeys(oks.keys);
     setSettings(st);
     setRefreshTick((n) => n + 1);
   }, []);
@@ -144,8 +148,8 @@ export default function HomePage() {
           onTabChange={handleTabChange}
           version={overview.version}
           uptimeSecs={overview.uptime_secs}
-          activeKeys={overview.active_keys}
-          totalKeys={overview.total_keys}
+          activeKeys={overview.active_keys + overview.openai_active_keys}
+          totalKeys={overview.total_keys + overview.openai_total_keys}
           onRefresh={loadAll}
           onLock={handleLock}
           onOpenAddKey={() => {
@@ -168,6 +172,7 @@ export default function HomePage() {
           {activeTab === "providers" ? (
             <ProvidersView
               keys={keys}
+              openaiKeys={openaiKeys}
               settings={settings}
               month={overview.month}
               pricingYear={overview.pricing_year}

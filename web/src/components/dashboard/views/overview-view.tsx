@@ -10,7 +10,7 @@ import { DigitSwap } from "@/components/motion/digit-swap";
 import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import type { OverviewData, RequestLogItem } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { type TabId, formatTs, formatUsd } from "../types";
+import { PROVIDER_META, type TabId, formatTs, formatUsd } from "../types";
 
 interface OverviewViewProps {
   data: OverviewData;
@@ -34,9 +34,12 @@ export function OverviewView({
 }: OverviewViewProps) {
   const [chartMetric, setChartMetric] = useState<"cost" | "requests">("cost");
 
+  const combinedSpentUsd = data.month_spent_usd + (data.openai_month_spent_usd ?? 0);
+  const combinedLimitUsd = data.month_limit_usd + (data.openai_month_limit_usd ?? 0);
+  const hasOpenAiPool = (data.openai_total_keys ?? 0) > 0;
   const budgetPct =
-    data.month_limit_usd > 0
-      ? Math.min(100, (data.month_spent_usd / data.month_limit_usd) * 100)
+    combinedLimitUsd > 0
+      ? Math.min(100, (combinedSpentUsd / combinedLimitUsd) * 100)
       : 0;
 
   const categories = data.daily_series.map((d) => d.day.slice(5));
@@ -45,7 +48,7 @@ export function OverviewView({
       ? [
           {
             id: "spent",
-            name: "Gemini 消耗 (USD)",
+            name: hasOpenAiPool ? "总计费消耗 (USD)" : "Gemini 消耗 (USD)",
             color: "var(--chart-bar)",
             values: data.daily_series.map((d) => d.spent_usd),
           },
@@ -59,9 +62,15 @@ export function OverviewView({
           },
           {
             id: "minimax",
-            name: "MiniMax 兜底/直连",
+            name: "MiniMax",
             color: "var(--chart-warn)",
             values: data.daily_series.map((d) => d.minimax_requests),
+          },
+          {
+            id: "openai",
+            name: "OpenAI 请求",
+            color: "var(--status-ok-fg)",
+            values: data.daily_series.map((d) => d.openai_requests ?? 0),
           },
         ];
 
@@ -95,11 +104,11 @@ export function OverviewView({
           <div className="text-xs text-muted-foreground">本月额度消耗 ({data.month})</div>
           <div className="mt-1.5 flex items-baseline gap-1.5 tabular">
             <DigitSwap
-              value={formatUsd(data.month_spent_usd)}
+              value={formatUsd(combinedSpentUsd)}
               className="text-2xl font-semibold tracking-tight text-foreground"
             />
             <span className="text-xs text-muted-foreground mono">
-              / {formatUsd(data.month_limit_usd)}
+              / {formatUsd(combinedLimitUsd)}
             </span>
           </div>
           <div className="mt-3 h-1.5 w-full rounded-full bg-muted overflow-hidden">
@@ -111,8 +120,10 @@ export function OverviewView({
               style={{ width: `${budgetPct}%` }}
             />
           </div>
-          <div className="mt-1.5 text-[11px] text-muted-foreground tabular">
-            已用 {budgetPct.toFixed(1)}% · {data.pricing_year} 费率生效
+          <div className="mt-1.5 text-[11px] text-muted-foreground tabular truncate">
+            {hasOpenAiPool
+              ? `Gemini ${formatUsd(data.month_spent_usd)} · OpenAI ${formatUsd(data.openai_month_spent_usd ?? 0)}`
+              : `已用 ${budgetPct.toFixed(1)}% · ${data.pricing_year} 费率生效`}
           </div>
         </div>
 
@@ -227,9 +238,25 @@ export function OverviewView({
             />
 
             <div className="pt-2 space-y-2.5 border-t border-border">
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+                <span className="text-muted-foreground">默认链路</span>
+                <div className="flex flex-wrap items-center gap-1 mono text-[11px]">
+                  {(data.routing_order?.length ? data.routing_order : ["gemini", "minimax", "openai"]).map(
+                    (p, idx) => (
+                      <span key={p} className="inline-flex items-center gap-1">
+                        {idx > 0 ? <span className="text-muted-foreground">→</span> : null}
+                        <span className="px-1.5 py-0.5 rounded bg-muted text-foreground">
+                          {PROVIDER_META[p as keyof typeof PROVIDER_META]?.label ?? p}
+                        </span>
+                      </span>
+                    ),
+                  )}
+                </div>
+              </div>
+
               {data.keys.length === 0 ? (
-                <p className="text-xs text-muted-foreground py-2">
-                  尚未配置 Gemini Key，点击右上角添加。
+                <p className="text-xs text-muted-foreground py-1">
+                  尚未配置 Gemini Key。
                 </p>
               ) : (
                 data.keys.map((k) => {
@@ -238,9 +265,12 @@ export function OverviewView({
                       ? Math.min(100, (k.spent_usd / k.monthly_limit_usd) * 100)
                       : 0;
                   return (
-                    <div key={k.id} className="space-y-1">
+                    <div key={`gem-${k.id}`} className="space-y-1">
                       <div className="flex items-center justify-between text-xs">
                         <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="mono text-[10px] px-1 py-0.5 rounded bg-muted text-muted-foreground">
+                            GEM
+                          </span>
                           <span className="font-medium text-foreground truncate">
                             {k.name}
                           </span>
@@ -270,8 +300,48 @@ export function OverviewView({
                 })
               )}
 
+              {(data.openai_keys ?? []).map((k) => {
+                const pct =
+                  k.monthly_limit_usd > 0
+                    ? Math.min(100, (k.spent_usd / k.monthly_limit_usd) * 100)
+                    : 0;
+                return (
+                  <div key={`oai-${k.id}`} className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="mono text-[10px] px-1 py-0.5 rounded bg-muted text-muted-foreground">
+                          OAI
+                        </span>
+                        <span className="font-medium text-foreground truncate">
+                          {k.name}
+                        </span>
+                        <span className="mono text-[11px] text-muted-foreground">
+                          {k.masked_key}
+                        </span>
+                      </div>
+                      <span className="mono tabular text-[11px] text-muted-foreground">
+                        {formatUsd(k.spent_usd)} / {formatUsd(k.monthly_limit_usd)}
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
+                      <div
+                        className={cn(
+                          "h-full rounded-full",
+                          !k.enabled
+                            ? "bg-muted-foreground/40"
+                            : k.exhausted
+                              ? "bg-[var(--status-err-fg)]"
+                              : "bg-[var(--status-ok-fg)]",
+                        )}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+
               <div className="pt-2 border-t border-border flex items-center justify-between text-xs">
-                <span className="text-muted-foreground">MiniMax 兜底</span>
+                <span className="text-muted-foreground">MiniMax 通道</span>
                 <AnimatedBadge
                   size="sm"
                   status={

@@ -14,6 +14,46 @@ use serde_json::{json, Value};
 use crate::quota::{recent_utc_days, utc_year_month, utc_ymd, GeminiKeyConfig, QuotaState};
 
 pub const DEFAULT_MAX_REQUEST_LOGS: usize = 2000;
+pub const DEFAULT_ROUTING_ORDER: [&str; 3] = ["gemini", "minimax", "openai"];
+
+/// Parse comma-separated provider list into a normalized permutation of `["gemini", "minimax", "openai"]`.
+pub fn parse_routing_order(raw: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(3);
+    for seg in raw.split(',') {
+        let p = seg.trim().to_ascii_lowercase();
+        if DEFAULT_ROUTING_ORDER.contains(&p.as_str()) && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    for def in DEFAULT_ROUTING_ORDER {
+        let s = def.to_string();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+pub fn validate_routing_order(order: &[String]) -> Result<Vec<String>, StoreError> {
+    let mut out = Vec::with_capacity(3);
+    for item in order {
+        let p = item.trim().to_ascii_lowercase();
+        if !DEFAULT_ROUTING_ORDER.contains(&p.as_str()) {
+            return Err(StoreError::Validation(format!(
+                "invalid provider '{item}' in routing_order (expected gemini, minimax, or openai)"
+            )));
+        }
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    if out.len() != DEFAULT_ROUTING_ORDER.len() {
+        return Err(StoreError::Validation(
+            "routing_order must contain all three providers: gemini, minimax, openai".into(),
+        ));
+    }
+    Ok(out)
+}
 
 /// Environment values imported once on first boot if the database has not been bootstrapped yet.
 #[derive(Clone, Debug)]
@@ -23,6 +63,12 @@ pub struct EnvSeed {
     pub gemini_tts_model: String,
     pub gemini_stt_model: String,
     pub gemini_default_voice: String,
+    pub openai_keys: Vec<GeminiKeyConfig>,
+    pub openai_api_base: String,
+    pub openai_tts_model: String,
+    pub openai_stt_model: String,
+    pub openai_default_voice: String,
+    pub routing_order: String,
     pub minimax_api_key: Option<String>,
     pub minimax_api_base: String,
     pub minimax_stt_model: String,
@@ -38,6 +84,11 @@ pub struct RuntimeConfig {
     pub gemini_tts_model: String,
     pub gemini_stt_model: String,
     pub gemini_default_voice: String,
+    pub openai_api_base: String,
+    pub openai_tts_model: String,
+    pub openai_stt_model: String,
+    pub openai_default_voice: String,
+    pub routing_order: Vec<String>,
     pub minimax_api_key: Option<String>,
     pub minimax_api_base: String,
     pub minimax_stt_model: String,
@@ -56,6 +107,51 @@ pub struct GeminiKeyRecord {
     pub monthly_limit_usd: f64,
     pub priority: i64,
     pub enabled: bool,
+}
+
+/// Stored OpenAI-compatible key entry (priority ordered, with optional per-key base URL).
+#[derive(Clone)]
+pub struct OpenAiKeyRecord {
+    pub id: i64,
+    pub name: String,
+    pub api_key: String,
+    pub api_base: String,
+    pub monthly_limit_usd: f64,
+    pub priority: i64,
+    pub enabled: bool,
+}
+
+impl std::fmt::Debug for OpenAiKeyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiKeyRecord")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("api_key", &"[REDACTED]")
+            .field("api_base", &self.api_base)
+            .field("monthly_limit_usd", &self.monthly_limit_usd)
+            .field("priority", &self.priority)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminOpenAiKeyView {
+    pub id: i64,
+    pub name: String,
+    pub masked_key: String,
+    pub api_base: String,
+    pub monthly_limit_usd: f64,
+    pub priority: i64,
+    pub enabled: bool,
+    pub spent_usd: f64,
+    pub remaining_usd: f64,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub exhausted: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 impl std::fmt::Debug for GeminiKeyRecord {
@@ -137,6 +233,11 @@ pub struct SettingsPatch {
     pub gemini_tts_model: Option<String>,
     pub gemini_stt_model: Option<String>,
     pub gemini_default_voice: Option<String>,
+    pub openai_api_base: Option<String>,
+    pub openai_tts_model: Option<String>,
+    pub openai_stt_model: Option<String>,
+    pub openai_default_voice: Option<String>,
+    pub routing_order: Option<Vec<String>>,
     pub minimax_api_base: Option<String>,
     pub minimax_stt_model: Option<String>,
     pub minimax_tts_model: Option<String>,
@@ -163,6 +264,11 @@ pub struct AdminSettingsView {
     pub gemini_tts_model: String,
     pub gemini_stt_model: String,
     pub gemini_default_voice: String,
+    pub openai_api_base: String,
+    pub openai_tts_model: String,
+    pub openai_stt_model: String,
+    pub openai_default_voice: String,
+    pub routing_order: Vec<String>,
     pub minimax_api_base: String,
     pub minimax_stt_model: String,
     pub minimax_tts_model: String,
@@ -265,6 +371,7 @@ impl Store {
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
         bootstrap_once(&mut conn, &seed)?;
+        ensure_openai_defaults_and_seed(&mut conn, &seed)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -285,6 +392,17 @@ impl Store {
             gemini_tts_model: get_setting(&map, "gemini_tts_model", "gemini-3.8-flash-tts"),
             gemini_stt_model: get_setting(&map, "gemini_stt_model", "gemini-3.8-flash"),
             gemini_default_voice: get_setting(&map, "gemini_default_voice", "Aoede"),
+            openai_api_base: get_setting(&map, "openai_api_base", "https://api.openai.com/v1")
+                .trim_end_matches('/')
+                .to_string(),
+            openai_tts_model: get_setting(&map, "openai_tts_model", "gpt-4o-mini-tts"),
+            openai_stt_model: get_setting(&map, "openai_stt_model", "gpt-4o-mini-transcribe"),
+            openai_default_voice: get_setting(&map, "openai_default_voice", "coral"),
+            routing_order: parse_routing_order(&get_setting(
+                &map,
+                "routing_order",
+                "gemini,minimax,openai",
+            )),
             minimax_api_key: map
                 .get("minimax_api_key")
                 .map(|s| s.trim().to_string())
@@ -316,6 +434,32 @@ impl Store {
         )
         .unwrap_or(0)
             != 0
+    }
+
+    pub fn has_enabled_openai_keys(&self) -> bool {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM openai_keys WHERE enabled = 1)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            != 0
+    }
+
+    pub fn openai_key_summaries(&self) -> Vec<(String, f64)> {
+        let conn = self.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT name, monthly_limit_usd FROM openai_keys ORDER BY priority ASC, id ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten().collect()
     }
 
     pub fn key_summaries(&self) -> Vec<(String, f64)> {
@@ -451,6 +595,8 @@ impl Store {
 
         let bucket_provider = if log.provider.starts_with("gemini") {
             "gemini"
+        } else if log.provider.starts_with("openai") {
+            "openai"
         } else if log.provider == "minimax" {
             "minimax"
         } else {
@@ -536,11 +682,365 @@ impl Store {
             })
             .collect();
 
+        let openai_keys = list_openai_keys_with_usage_conn(&conn, &current_month).unwrap_or_default();
+        let openai_keys_json: Vec<Value> = openai_keys
+            .into_iter()
+            .map(|k| {
+                json!({
+                    "name": k.name,
+                    "spent_usd": k.spent_usd,
+                    "limit_usd": k.monthly_limit_usd,
+                    "remaining_usd": k.remaining_usd,
+                    "requests": k.requests,
+                    "input_tokens": k.input_tokens,
+                    "output_tokens": k.output_tokens,
+                    "exhausted": k.exhausted,
+                })
+            })
+            .collect();
+
         json!({
             "month": current_month,
             "pricing_year": pricing_year,
             "keys": keys_json,
+            "openai_keys": openai_keys_json,
         })
+    }
+
+    pub fn eligible_openai_keys(
+        &self,
+        estimated_usd: f64,
+        current_month: &str,
+    ) -> Vec<OpenAiKeyRecord> {
+        let conn = self.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT k.id, k.name, k.api_key, k.api_base, k.monthly_limit_usd, k.priority, k.enabled,
+                    COALESCE(u.spent_usd, 0.0), COALESCE(u.exhausted, 0)
+             FROM openai_keys k
+             LEFT JOIN openai_monthly_usage u
+               ON u.key_name = k.name AND u.month = ?1
+             WHERE k.enabled = 1
+             ORDER BY k.priority ASC, k.id ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([current_month], |r| {
+            let rec = OpenAiKeyRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                api_key: r.get(2)?,
+                api_base: r.get(3)?,
+                monthly_limit_usd: r.get(4)?,
+                priority: r.get(5)?,
+                enabled: r.get::<_, i64>(6)? != 0,
+            };
+            let spent: f64 = r.get(7)?;
+            let exhausted: bool = r.get::<_, i64>(8)? != 0;
+            Ok((rec, spent, exhausted))
+        }) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten()
+            .filter(|(k, spent, exhausted)| {
+                !*exhausted
+                    && *spent < k.monthly_limit_usd
+                    && (*spent + estimated_usd) <= k.monthly_limit_usd
+            })
+            .map(|(k, _, _)| k)
+            .collect()
+    }
+
+    pub fn record_openai_spend(
+        &self,
+        month: &str,
+        key_name: &str,
+        cost_usd: f64,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) {
+        let conn = self.lock();
+        let limit: f64 = conn
+            .query_row(
+                "SELECT monthly_limit_usd FROM openai_keys WHERE name = ?1",
+                [key_name],
+                |r| r.get(0),
+            )
+            .unwrap_or(0.0);
+
+        let delta = cost_usd.max(0.0);
+        let res = conn.execute(
+            "INSERT INTO openai_monthly_usage (month, key_name, spent_usd, requests, input_tokens, output_tokens, exhausted)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, CASE WHEN ?3 >= ?6 THEN 1 ELSE 0 END)
+             ON CONFLICT(month, key_name) DO UPDATE SET
+               spent_usd = openai_monthly_usage.spent_usd + excluded.spent_usd,
+               requests = openai_monthly_usage.requests + 1,
+               input_tokens = openai_monthly_usage.input_tokens + excluded.input_tokens,
+               output_tokens = openai_monthly_usage.output_tokens + excluded.output_tokens,
+               exhausted = CASE
+                 WHEN (openai_monthly_usage.spent_usd + excluded.spent_usd) >= ?6 THEN 1
+                 ELSE openai_monthly_usage.exhausted
+               END",
+            params![
+                month,
+                key_name,
+                delta,
+                input_tokens as i64,
+                output_tokens as i64,
+                limit
+            ],
+        );
+        if let Err(e) = res {
+            tracing::error!(error = %e, key = %key_name, "failed to record openai spend");
+        }
+    }
+
+    pub fn mark_openai_key_exhausted(&self, month: &str, key_name: &str) {
+        let conn = self.lock();
+        let res = conn.execute(
+            "INSERT INTO openai_monthly_usage (month, key_name, spent_usd, requests, input_tokens, output_tokens, exhausted)
+             VALUES (?1, ?2, 0.0, 0, 0, 0, 1)
+             ON CONFLICT(month, key_name) DO UPDATE SET exhausted = 1",
+            params![month, key_name],
+        );
+        if let Err(e) = res {
+            tracing::error!(error = %e, key = %key_name, "failed to mark openai key exhausted");
+        }
+    }
+
+    pub fn list_openai_keys_with_usage(&self) -> Vec<AdminOpenAiKeyView> {
+        let (_, current_month) = utc_year_month(SystemTime::now());
+        let conn = self.lock();
+        list_openai_keys_with_usage_conn(&conn, &current_month).unwrap_or_default()
+    }
+
+    pub fn get_openai_key_secret(&self, id: i64) -> Result<(String, String, String), StoreError> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT name, api_key, api_base FROM openai_keys WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("openai key id {id} not found")))
+    }
+
+    pub fn create_openai_key(
+        &self,
+        name: &str,
+        api_key: &str,
+        api_base: &str,
+        monthly_limit_usd: f64,
+        enabled: bool,
+    ) -> Result<AdminOpenAiKeyView, StoreError> {
+        let clean_name = name.trim();
+        let clean_key = api_key.trim();
+        let clean_base = api_base.trim().trim_end_matches('/').to_string();
+        if clean_name.is_empty() {
+            return Err(StoreError::Validation("key name is required".into()));
+        }
+        if clean_key.is_empty() {
+            return Err(StoreError::Validation("api_key is required".into()));
+        }
+        if !monthly_limit_usd.is_finite() || monthly_limit_usd < 0.0 {
+            return Err(StoreError::Validation(
+                "monthly_limit_usd must be finite and >= 0".into(),
+            ));
+        }
+        let now = now_unix();
+        let (_, current_month) = utc_year_month(SystemTime::now());
+        let conn = self.lock();
+
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM openai_keys WHERE name = ?1)",
+            [clean_name],
+            |r| r.get(0),
+        )?;
+        if exists != 0 {
+            return Err(StoreError::Conflict(format!(
+                "openai key name '{clean_name}' already exists"
+            )));
+        }
+
+        let next_prio: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(priority) + 1, 0) FROM openai_keys",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        conn.execute(
+            "INSERT INTO openai_keys (name, api_key, api_base, monthly_limit_usd, priority, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                clean_name,
+                clean_key,
+                clean_base,
+                monthly_limit_usd,
+                next_prio,
+                i64::from(enabled),
+                now
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        list_openai_keys_with_usage_conn(&conn, &current_month)?
+            .into_iter()
+            .find(|k| k.id == id)
+            .ok_or_else(|| StoreError::Internal(anyhow::anyhow!("inserted openai key disappeared")))
+    }
+
+    pub fn update_openai_key(
+        &self,
+        id: i64,
+        name: Option<String>,
+        api_key: Option<String>,
+        api_base: Option<String>,
+        monthly_limit_usd: Option<f64>,
+        enabled: Option<bool>,
+    ) -> Result<AdminOpenAiKeyView, StoreError> {
+        let (_, current_month) = utc_year_month(SystemTime::now());
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+
+        let existing: Option<(String, String, String, f64, bool)> = tx
+            .query_row(
+                "SELECT name, api_key, api_base, monthly_limit_usd, enabled FROM openai_keys WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get::<_, i64>(4)? != 0,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((old_name, old_key, old_base, old_limit, old_enabled)) = existing else {
+            return Err(StoreError::NotFound(format!("openai key id {id} not found")));
+        };
+
+        let new_name = match name {
+            Some(n) => {
+                let t = n.trim().to_string();
+                if t.is_empty() {
+                    return Err(StoreError::Validation("key name cannot be empty".into()));
+                }
+                t
+            }
+            None => old_name.clone(),
+        };
+
+        if new_name != old_name {
+            let clash: i64 = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM openai_keys WHERE name = ?1 AND id != ?2)",
+                params![new_name, id],
+                |r| r.get(0),
+            )?;
+            if clash != 0 {
+                return Err(StoreError::Conflict(format!(
+                    "openai key name '{new_name}' already exists"
+                )));
+            }
+        }
+
+        let new_key = match api_key {
+            Some(k) if !k.trim().is_empty() => k.trim().to_string(),
+            _ => old_key,
+        };
+        let new_base = match api_base {
+            Some(b) => b.trim().trim_end_matches('/').to_string(),
+            None => old_base,
+        };
+        let new_limit = match monthly_limit_usd {
+            Some(v) => {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(StoreError::Validation(
+                        "monthly_limit_usd must be finite and >= 0".into(),
+                    ));
+                }
+                v
+            }
+            None => old_limit,
+        };
+        let new_enabled = enabled.unwrap_or(old_enabled);
+        let now = now_unix();
+
+        tx.execute(
+            "UPDATE openai_keys SET name = ?1, api_key = ?2, api_base = ?3, monthly_limit_usd = ?4, enabled = ?5, updated_at = ?6 WHERE id = ?7",
+            params![new_name, new_key, new_base, new_limit, i64::from(new_enabled), now, id],
+        )?;
+        if new_name != old_name {
+            tx.execute(
+                "UPDATE openai_monthly_usage SET key_name = ?1 WHERE key_name = ?2",
+                params![new_name, old_name],
+            )?;
+        }
+        tx.commit()?;
+
+        list_openai_keys_with_usage_conn(&conn, &current_month)?
+            .into_iter()
+            .find(|k| k.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("openai key id {id} not found")))
+    }
+
+    pub fn delete_openai_key(&self, id: i64) -> Result<(), StoreError> {
+        let conn = self.lock();
+        let affected = conn.execute("DELETE FROM openai_keys WHERE id = ?1", [id])?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!("openai key id {id} not found")));
+        }
+        Ok(())
+    }
+
+    pub fn reorder_openai_keys(&self, ids: &[i64]) -> Result<Vec<AdminOpenAiKeyView>, StoreError> {
+        let (_, current_month) = utc_year_month(SystemTime::now());
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let now = now_unix();
+        for (idx, id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE openai_keys SET priority = ?1, updated_at = ?2 WHERE id = ?3",
+                params![idx as i64, now, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(list_openai_keys_with_usage_conn(&conn, &current_month)?)
+    }
+
+    pub fn reset_openai_key_usage(
+        &self,
+        id: i64,
+        clear_spend: bool,
+    ) -> Result<AdminOpenAiKeyView, StoreError> {
+        let (_, current_month) = utc_year_month(SystemTime::now());
+        let conn = self.lock();
+        let name: String = conn
+            .query_row("SELECT name FROM openai_keys WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("openai key id {id} not found")))?;
+
+        if clear_spend {
+            conn.execute(
+                "DELETE FROM openai_monthly_usage WHERE month = ?1 AND key_name = ?2",
+                params![current_month, name],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE openai_monthly_usage SET exhausted = 0 WHERE month = ?1 AND key_name = ?2",
+                params![current_month, name],
+            )?;
+        }
+
+        list_openai_keys_with_usage_conn(&conn, &current_month)?
+            .into_iter()
+            .find(|k| k.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("openai key id {id} not found")))
     }
 
     pub fn list_keys_with_usage(&self) -> Vec<AdminKeyView> {
@@ -768,6 +1268,10 @@ impl Store {
         let (_, current_month) = utc_year_month(SystemTime::now());
         let conn = self.lock();
         conn.execute("DELETE FROM monthly_usage WHERE month = ?1", [&current_month])?;
+        conn.execute(
+            "DELETE FROM openai_monthly_usage WHERE month = ?1",
+            [&current_month],
+        )?;
         Ok(current_month)
     }
 
@@ -779,6 +1283,11 @@ impl Store {
             gemini_tts_model: cfg.gemini_tts_model,
             gemini_stt_model: cfg.gemini_stt_model,
             gemini_default_voice: cfg.gemini_default_voice,
+            openai_api_base: cfg.openai_api_base,
+            openai_tts_model: cfg.openai_tts_model,
+            openai_stt_model: cfg.openai_stt_model,
+            openai_default_voice: cfg.openai_default_voice,
+            routing_order: cfg.routing_order,
             minimax_api_base: cfg.minimax_api_base,
             minimax_stt_model: cfg.minimax_stt_model,
             minimax_tts_model: cfg.minimax_tts_model,
@@ -822,6 +1331,38 @@ impl Store {
                 return Err(StoreError::Validation("gemini_default_voice cannot be empty".into()));
             }
             pairs.push(("gemini_default_voice", clean));
+        }
+        if let Some(v) = patch.openai_api_base {
+            let clean = v.trim().trim_end_matches('/').to_string();
+            if clean.is_empty() {
+                return Err(StoreError::Validation("openai_api_base cannot be empty".into()));
+            }
+            pairs.push(("openai_api_base", clean));
+        }
+        if let Some(v) = patch.openai_tts_model {
+            let clean = v.trim().to_string();
+            if clean.is_empty() {
+                return Err(StoreError::Validation("openai_tts_model cannot be empty".into()));
+            }
+            pairs.push(("openai_tts_model", clean));
+        }
+        if let Some(v) = patch.openai_stt_model {
+            let clean = v.trim().to_string();
+            if clean.is_empty() {
+                return Err(StoreError::Validation("openai_stt_model cannot be empty".into()));
+            }
+            pairs.push(("openai_stt_model", clean));
+        }
+        if let Some(v) = patch.openai_default_voice {
+            let clean = v.trim().to_string();
+            if clean.is_empty() {
+                return Err(StoreError::Validation("openai_default_voice cannot be empty".into()));
+            }
+            pairs.push(("openai_default_voice", clean));
+        }
+        if let Some(order) = patch.routing_order {
+            let validated = validate_routing_order(&order)?;
+            pairs.push(("routing_order", validated.join(",")));
         }
         if let Some(v) = patch.minimax_api_base {
             let clean = v.trim().trim_end_matches('/').to_string();
@@ -886,6 +1427,18 @@ impl Store {
         let total_limit_usd: f64 = keys.iter().filter(|k| k.enabled).map(|k| k.monthly_limit_usd).sum();
         let active_key_count = keys.iter().filter(|k| k.enabled && !k.exhausted).count();
 
+        let openai_keys = list_openai_keys_with_usage_conn(&conn, &current_month).unwrap_or_default();
+        let openai_spent_usd: f64 = openai_keys.iter().map(|k| k.spent_usd).sum();
+        let openai_limit_usd: f64 = openai_keys
+            .iter()
+            .filter(|k| k.enabled)
+            .map(|k| k.monthly_limit_usd)
+            .sum();
+        let openai_active_key_count = openai_keys
+            .iter()
+            .filter(|k| k.enabled && !k.exhausted)
+            .count();
+
         let mut tts_24h: u64 = 0;
         let mut stt_24h: u64 = 0;
         let mut fallback_24h: u64 = 0;
@@ -948,8 +1501,10 @@ impl Store {
         struct DayAgg {
             spent_usd: f64,
             gemini_spent_usd: f64,
+            openai_spent_usd: f64,
             requests: i64,
             gemini_requests: i64,
+            openai_requests: i64,
             minimax_requests: i64,
             fallbacks: i64,
             rate_limits: i64,
@@ -981,6 +1536,9 @@ impl Store {
                     if prov == "gemini" {
                         entry.gemini_spent_usd += spent;
                         entry.gemini_requests += reqs;
+                    } else if prov == "openai" {
+                        entry.openai_spent_usd += spent;
+                        entry.openai_requests += reqs;
                     } else if prov == "minimax" {
                         entry.minimax_requests += reqs;
                     }
@@ -996,8 +1554,10 @@ impl Store {
                     "day": day,
                     "spent_usd": round_usd(agg.spent_usd),
                     "gemini_spent_usd": round_usd(agg.gemini_spent_usd),
+                    "openai_spent_usd": round_usd(agg.openai_spent_usd),
                     "requests": agg.requests,
                     "gemini_requests": agg.gemini_requests,
+                    "openai_requests": agg.openai_requests,
                     "minimax_requests": agg.minimax_requests,
                     "fallbacks": agg.fallbacks,
                     "rate_limits": agg.rate_limits,
@@ -1026,6 +1586,10 @@ impl Store {
             "month_limit_usd": round_usd(total_limit_usd),
             "active_keys": active_key_count,
             "total_keys": keys.len(),
+            "openai_month_spent_usd": round_usd(openai_spent_usd),
+            "openai_month_limit_usd": round_usd(openai_limit_usd),
+            "openai_active_keys": openai_active_key_count,
+            "openai_total_keys": openai_keys.len(),
             "calls_24h": calls_24h,
             "tts_24h": tts_24h,
             "stt_24h": stt_24h,
@@ -1035,11 +1599,16 @@ impl Store {
             "rate_limits_24h": rate_limits_24h,
             "errors_24h": errors_24h,
             "fallback_enabled": cfg.fallback_enabled,
+            "routing_order": cfg.routing_order,
             "minimax_configured": cfg.minimax_api_key.is_some(),
             "gemini_tts_model": cfg.gemini_tts_model,
             "gemini_stt_model": cfg.gemini_stt_model,
             "gemini_default_voice": cfg.gemini_default_voice,
+            "openai_tts_model": cfg.openai_tts_model,
+            "openai_stt_model": cfg.openai_stt_model,
+            "openai_default_voice": cfg.openai_default_voice,
             "keys": keys,
+            "openai_keys": openai_keys,
             "daily_series": daily_series,
             "recent_logs": recent_logs,
         })
@@ -1145,6 +1714,49 @@ fn list_keys_with_usage_conn(
     Ok(rows.flatten().collect())
 }
 
+fn list_openai_keys_with_usage_conn(
+    conn: &Connection,
+    current_month: &str,
+) -> anyhow::Result<Vec<AdminOpenAiKeyView>> {
+    let mut stmt = conn.prepare(
+        "SELECT k.id, k.name, k.api_key, k.api_base, k.monthly_limit_usd, k.priority, k.enabled,
+                k.created_at, k.updated_at,
+                COALESCE(u.spent_usd, 0.0), COALESCE(u.requests, 0),
+                COALESCE(u.input_tokens, 0), COALESCE(u.output_tokens, 0),
+                COALESCE(u.exhausted, 0)
+         FROM openai_keys k
+         LEFT JOIN openai_monthly_usage u
+           ON u.key_name = k.name AND u.month = ?1
+         ORDER BY k.priority ASC, k.id ASC",
+    )?;
+    let rows = stmt.query_map([current_month], |r| {
+        let api_key: String = r.get(2)?;
+        let limit: f64 = r.get(4)?;
+        let spent: f64 = r.get(9)?;
+        let exhausted_flag: bool = r.get::<_, i64>(13)? != 0;
+        let exhausted = exhausted_flag || spent >= limit;
+        let remaining = (limit - spent).max(0.0);
+        Ok(AdminOpenAiKeyView {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            masked_key: mask_secret(&api_key),
+            api_base: r.get(3)?,
+            monthly_limit_usd: round_usd(limit),
+            priority: r.get(5)?,
+            enabled: r.get::<_, i64>(6)? != 0,
+            spent_usd: round_usd(spent),
+            remaining_usd: round_usd(remaining),
+            requests: r.get::<_, i64>(10)?.max(0) as u64,
+            input_tokens: r.get::<_, i64>(11)?.max(0) as u64,
+            output_tokens: r.get::<_, i64>(12)?.max(0) as u64,
+            exhausted,
+            created_at: r.get(7)?,
+            updated_at: r.get(8)?,
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
 fn query_logs_conn(
     conn: &Connection,
     q: &LogQuery,
@@ -1164,6 +1776,8 @@ fn query_logs_conn(
     {
         if prov == "gemini" {
             clauses.push("provider LIKE 'gemini%'".to_string());
+        } else if prov == "openai" {
+            clauses.push("provider LIKE 'openai%'".to_string());
         } else if prov == "minimax" {
             clauses.push("provider = 'minimax'".to_string());
         } else {
@@ -1366,6 +1980,55 @@ fn bootstrap_once(conn: &mut Connection, seed: &EnvSeed) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Additive upgrade & one-time OpenAI pool bootstrap safe for existing v0.5.0 databases.
+fn ensure_openai_defaults_and_seed(conn: &mut Connection, seed: &EnvSeed) -> anyhow::Result<()> {
+    let tx = conn.transaction()?;
+    let now = now_unix();
+    let normalized_order = parse_routing_order(&seed.routing_order).join(",");
+    let defaults = [
+        ("openai_api_base", seed.openai_api_base.as_str()),
+        ("openai_tts_model", seed.openai_tts_model.as_str()),
+        ("openai_stt_model", seed.openai_stt_model.as_str()),
+        ("openai_default_voice", seed.openai_default_voice.as_str()),
+        ("routing_order", normalized_order.as_str()),
+    ];
+    for (k, v) in defaults {
+        tx.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+            params![k, v],
+        )?;
+    }
+
+    let openai_bootstrapped: Option<String> = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'openai_bootstrapped_at'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if openai_bootstrapped.is_none() {
+        for (idx, key_cfg) in seed.openai_keys.iter().enumerate() {
+            tx.execute(
+                "INSERT OR IGNORE INTO openai_keys (name, api_key, api_base, monthly_limit_usd, priority, enabled, created_at, updated_at)
+                 VALUES (?1, ?2, '', ?3, ?4, 1, ?5, ?5)",
+                params![
+                    key_cfg.name,
+                    key_cfg.api_key,
+                    key_cfg.monthly_limit_usd,
+                    idx as i64,
+                    now
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('openai_bootstrapped_at', ?1)",
+            params![now.to_string()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -1438,6 +2101,29 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS openai_keys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    api_key TEXT NOT NULL,
+    api_base TEXT NOT NULL DEFAULT '',
+    monthly_limit_usd REAL NOT NULL,
+    priority INTEGER NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS openai_monthly_usage (
+    month TEXT NOT NULL,
+    key_name TEXT NOT NULL,
+    spent_usd REAL NOT NULL DEFAULT 0.0,
+    requests INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    exhausted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (month, key_name)
+);
 "#;
 
 #[cfg(test)]
@@ -1463,6 +2149,12 @@ mod tests {
             gemini_tts_model: "gemini-3.8-flash-tts".into(),
             gemini_stt_model: "gemini-3.8-flash".into(),
             gemini_default_voice: "Aoede".into(),
+            openai_keys: Vec::new(),
+            openai_api_base: "https://api.openai.com/v1".into(),
+            openai_tts_model: "gpt-4o-mini-tts".into(),
+            openai_stt_model: "gpt-4o-mini-transcribe".into(),
+            openai_default_voice: "coral".into(),
+            routing_order: "gemini,minimax,openai".into(),
             minimax_api_key: Some("mm-secret-9999".into()),
             minimax_api_base: "https://api.minimaxi.com".into(),
             minimax_stt_model: "asr-1.0".into(),
@@ -1593,5 +2285,79 @@ mod tests {
             .unwrap();
         assert_eq!(total, 100);
         assert_eq!(items.len(), 50);
+    }
+
+    #[test]
+    fn openai_pool_migration_and_routing_order_upgrade() {
+        let dir = std::env::temp_dir().join(format!("vg-openai-upg-{}", now_unix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("gateway.db");
+
+        // Simulate existing v0.5.0 DB that has bootstrapped_at and Gemini spend
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        let (_, ym) = utc_year_month(SystemTime::now());
+        conn.execute(
+            "INSERT INTO gemini_keys (name, api_key, monthly_limit_usd, priority, enabled, created_at, updated_at)
+             VALUES ('ultra', 'AIzaUltraSecret', 38.0, 0, 1, 100, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO monthly_usage (month, key_name, spent_usd, requests, input_tokens, output_tokens, exhausted)
+             VALUES (?1, 'ultra', 5.5, 42, 1000, 2000, 0)",
+            [&ym],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO meta (key, value) VALUES ('bootstrapped_at', '100')", [])
+            .unwrap();
+        drop(conn);
+
+        let mut seed = sample_seed(None);
+        seed.openai_keys = vec![GeminiKeyConfig {
+            name: "primary".into(),
+            api_key: "sk-proj-OpenAiSecret9999".into(),
+            monthly_limit_usd: 25.0,
+        }];
+        let store = Store::open_and_bootstrap(&db_path, seed).unwrap();
+
+        // Preserved Gemini spend untouched
+        let snap = store.quota_snapshot();
+        assert_eq!(snap["keys"][0]["spent_usd"], 5.5);
+        assert_eq!(snap["openai_keys"][0]["name"], "primary");
+        assert_eq!(snap["openai_keys"][0]["limit_usd"], 25.0);
+
+        // OpenAI CRUD + reorder + secret masking
+        let k2 = store
+            .create_openai_key("relay", "sk-relay-Secret1111", "http://192.168.2.27:3425/v1", 10.0, true)
+            .unwrap();
+        assert_eq!(k2.masked_key, "••••1111");
+        let list = store.list_openai_keys_with_usage();
+        assert_eq!(list.len(), 2);
+        store.reorder_openai_keys(&[k2.id, list[0].id]).unwrap();
+        let eligible = store.eligible_openai_keys(0.01, &ym);
+        assert_eq!(eligible[0].name, "relay");
+        assert_eq!(eligible[1].name, "primary");
+
+        // Routing order update & validation
+        let updated = store
+            .update_settings(SettingsPatch {
+                routing_order: Some(vec!["openai".into(), "gemini".into(), "minimax".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated.routing_order, vec!["openai", "gemini", "minimax"]);
+        assert!(store
+            .update_settings(SettingsPatch {
+                routing_order: Some(vec!["invalid".into()]),
+                ..Default::default()
+            })
+            .is_err());
+
+        let dumped = serde_json::to_string(&store.list_openai_keys_with_usage()).unwrap();
+        assert!(!dumped.contains("sk-proj-OpenAiSecret9999"));
+        assert!(!dumped.contains("sk-relay-Secret1111"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

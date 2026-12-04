@@ -5,6 +5,7 @@
 
 mod admin;
 mod gemini;
+mod openai_upstream;
 mod quota;
 mod store;
 
@@ -53,6 +54,7 @@ pub(crate) struct AudioUpload {
     pub language: Option<String>,
     pub prompt: Option<String>,
     pub response_format: Option<String>,
+    pub force_provider: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -120,6 +122,31 @@ async fn main() -> anyhow::Result<()> {
         std::env::var("GEMINI_STT_MODEL").unwrap_or_else(|_| "gemini-3.8-flash".to_string());
     let gemini_default_voice =
         std::env::var("GEMINI_TTS_VOICE").unwrap_or_else(|_| "Aoede".to_string());
+
+    let openai_keys_raw = std::env::var("OPENAI_KEYS").unwrap_or_default();
+    let mut openai_keys = parse_gemini_keys(&openai_keys_raw)?;
+    if openai_keys.is_empty() {
+        if let Some(single_key) = env_non_empty("OPENAI_API_KEY") {
+            openai_keys.push(crate::quota::GeminiKeyConfig {
+                name: "default".to_string(),
+                api_key: single_key,
+                monthly_limit_usd: 20.0,
+            });
+        }
+    }
+    let openai_base = std::env::var("OPENAI_API_BASE")
+        .unwrap_or_else(|_| "https://api.openai.com/v1".to_string())
+        .trim_end_matches('/')
+        .to_string();
+    let openai_tts_model =
+        std::env::var("OPENAI_TTS_MODEL").unwrap_or_else(|_| "gpt-4o-mini-tts".to_string());
+    let openai_stt_model =
+        std::env::var("OPENAI_STT_MODEL").unwrap_or_else(|_| "gpt-4o-mini-transcribe".to_string());
+    let openai_default_voice =
+        std::env::var("OPENAI_TTS_VOICE").unwrap_or_else(|_| "coral".to_string());
+    let routing_order =
+        std::env::var("ROUTING_ORDER").unwrap_or_else(|_| "gemini,minimax,openai".to_string());
+
     let quota_file = env_non_empty("GEMINI_QUOTA_FILE").map(PathBuf::from);
     let db_path = PathBuf::from(
         env_non_empty("GATEWAY_DB_PATH").unwrap_or_else(|| "/data/gateway.db".to_string()),
@@ -131,6 +158,12 @@ async fn main() -> anyhow::Result<()> {
         gemini_tts_model,
         gemini_stt_model,
         gemini_default_voice,
+        openai_keys,
+        openai_api_base: openai_base,
+        openai_tts_model,
+        openai_stt_model,
+        openai_default_voice,
+        routing_order,
         minimax_api_key: minimax_key,
         minimax_api_base: upstream_base,
         minimax_stt_model: upstream_model,
@@ -141,11 +174,14 @@ async fn main() -> anyhow::Result<()> {
 
     let store = Store::open_and_bootstrap(&db_path, seed)?;
     let cfg = store.runtime_config();
-    if cfg.minimax_api_key.is_none() && !store.has_enabled_keys() && store.key_summaries().is_empty()
+    if cfg.minimax_api_key.is_none()
+        && !store.has_enabled_keys()
+        && !store.has_enabled_openai_keys()
+        && store.key_summaries().is_empty()
     {
         tracing::warn!(
             db = %db_path.display(),
-            "neither Gemini keys nor MiniMax API key are configured yet; add keys via :8092 admin console"
+            "no Gemini, OpenAI, or MiniMax keys configured yet; add keys via :8092 admin console"
         );
     } else {
         let summary: Vec<String> = store
@@ -153,11 +189,20 @@ async fn main() -> anyhow::Result<()> {
             .into_iter()
             .map(|(n, limit)| format!("{n} (${limit:.2}/mo)"))
             .collect();
+        let openai_summary: Vec<String> = store
+            .openai_key_summaries()
+            .into_iter()
+            .map(|(n, limit)| format!("{n} (${limit:.2}/mo)"))
+            .collect();
         tracing::info!(
             db = %db_path.display(),
-            keys = %summary.join(", "),
+            gemini_keys = %summary.join(", "),
+            openai_keys = %openai_summary.join(", "),
+            routing_order = %cfg.routing_order.join(" -> "),
             tts_model = %cfg.gemini_tts_model,
             stt_model = %cfg.gemini_stt_model,
+            openai_tts_model = %cfg.openai_tts_model,
+            openai_stt_model = %cfg.openai_stt_model,
             "SQLite runtime store ready"
         );
     }
@@ -251,6 +296,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/audio/transcriptions", post(transcribe))
         .route("/v1/audio/translations", post(transcribe))
         .route("/v1/audio/speech", post(speech))
+        .route("/v1/models", get(list_models))
         .route("/v1/quota", get(quota_status))
         .route("/healthz", get(health))
         .route("/", get(index))
@@ -290,11 +336,56 @@ async fn index(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "service": "voice-gateway",
         "version": env!("CARGO_PKG_VERSION"),
-        "endpoints": ["/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech", "/v1/quota"],
+        "endpoints": [
+            "/v1/audio/transcriptions",
+            "/v1/audio/translations",
+            "/v1/audio/speech",
+            "/v1/models",
+            "/v1/quota"
+        ],
+        "routing_order": cfg.routing_order,
         "gemini_tts_model": cfg.gemini_tts_model,
         "gemini_stt_model": cfg.gemini_stt_model,
+        "openai_tts_model": cfg.openai_tts_model,
+        "openai_stt_model": cfg.openai_stt_model,
+        "openai_pool_configured": state.store.has_enabled_openai_keys(),
         "minimax_fallback_configured": cfg.minimax_api_key.is_some(),
     }))
+}
+
+async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_inbound_auth(&state, &headers) {
+        return resp;
+    }
+    let cfg = state.store.runtime_config();
+    let mut entries: Vec<(&str, &str)> = vec![
+        ("tts-1", "voice-gateway"),
+        ("tts-1-hd", "openai"),
+        ("whisper-1", "voice-gateway"),
+        ("gpt-4o-mini-tts", "openai"),
+        ("gpt-4o-mini-transcribe", "openai"),
+        ("gpt-4o-transcribe", "openai"),
+        (&cfg.gemini_tts_model, "google"),
+        (&cfg.gemini_stt_model, "google"),
+        (&cfg.openai_tts_model, "openai"),
+        (&cfg.openai_stt_model, "openai"),
+        (&cfg.minimax_tts_model, "minimax"),
+        (&cfg.minimax_stt_model, "minimax"),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    let mut data = Vec::new();
+    for (id, owned_by) in entries.drain(..) {
+        if id.trim().is_empty() || !seen.insert(id.to_string()) {
+            continue;
+        }
+        data.push(json!({
+            "id": id,
+            "object": "model",
+            "created": 0,
+            "owned_by": owned_by,
+        }));
+    }
+    (StatusCode::OK, Json(json!({ "object": "list", "data": data }))).into_response()
 }
 
 async fn quota_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -313,6 +404,7 @@ pub(crate) async fn read_upload(mut multipart: Multipart) -> Result<AudioUpload,
     let mut language = None;
     let mut prompt = None;
     let mut response_format = None;
+    let mut force_provider = None;
 
     while let Some(field) = multipart.next_field().await.map_err(|e| {
         openai_error(
@@ -336,6 +428,7 @@ pub(crate) async fn read_upload(mut multipart: Multipart) -> Result<AudioUpload,
             Some("language") => language = read_optional_field(field).await,
             Some("prompt") => prompt = read_optional_field(field).await,
             Some("response_format") => response_format = read_optional_field(field).await,
+            Some("force_provider") => force_provider = read_optional_field(field).await,
             _ => {}
         }
     }
@@ -355,6 +448,7 @@ pub(crate) async fn read_upload(mut multipart: Multipart) -> Result<AudioUpload,
         language,
         prompt,
         response_format,
+        force_provider,
     })
 }
 
@@ -375,10 +469,98 @@ fn is_forced_minimax_model(model: Option<&str>) -> bool {
     lower.starts_with("speech-") || lower.starts_with("asr-") || lower.starts_with("minimax")
 }
 
+fn is_explicit_openai_model(model: Option<&str>) -> bool {
+    let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = m.to_ascii_lowercase();
+    lower.starts_with("openai/")
+        || lower == "tts-1-hd"
+        || (lower.starts_with("gpt-4o") && (lower.contains("tts") || lower.contains("transcribe")))
+}
+
+fn is_explicit_gemini_model(model: Option<&str>) -> bool {
+    model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|m| m.to_ascii_lowercase().starts_with("gemini-"))
+}
+
 fn select_gemini_model(requested: Option<&str>, default_model: &str) -> String {
     match requested.map(str::trim).filter(|s| !s.is_empty()) {
         Some(m) if m.to_ascii_lowercase().starts_with("gemini-") => m.to_string(),
         _ => default_model.to_string(),
+    }
+}
+
+fn select_openai_model(requested: Option<&str>, default_model: &str) -> String {
+    match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) if is_explicit_openai_model(Some(m)) => {
+            m.strip_prefix("openai/")
+                .or_else(|| m.strip_prefix("OPENAI/"))
+                .unwrap_or(m)
+                .trim()
+                .to_string()
+        }
+        _ => default_model.to_string(),
+    }
+}
+
+fn resolve_provider_order(
+    requested_model: Option<&str>,
+    routing_order: &[String],
+    force_provider: Option<&str>,
+    fallback_enabled: bool,
+) -> Vec<String> {
+    if let Some(p) = force_provider.map(str::trim).filter(|s| !s.is_empty()) {
+        return vec![p.to_ascii_lowercase()];
+    }
+    if is_forced_minimax_model(requested_model) {
+        return vec!["minimax".to_string()];
+    }
+    if is_explicit_openai_model(requested_model) {
+        return vec!["openai".to_string()];
+    }
+    if is_explicit_gemini_model(requested_model) {
+        if !fallback_enabled {
+            return vec!["gemini".to_string()];
+        }
+        let mut order = vec!["gemini".to_string()];
+        for p in routing_order {
+            if p != "gemini" && !order.contains(p) {
+                order.push(p.clone());
+            }
+        }
+        return order;
+    }
+    if fallback_enabled {
+        routing_order.to_vec()
+    } else {
+        routing_order.first().cloned().into_iter().collect()
+    }
+}
+
+struct ProviderRunCtx {
+    started: Instant,
+    trace: Vec<Value>,
+    rate_limited: bool,
+    all_exhausted: bool,
+    any_key_attempted: bool,
+    last_err: Option<String>,
+    last_status: Option<StatusCode>,
+}
+
+impl ProviderRunCtx {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            trace: Vec::new(),
+            rate_limited: false,
+            all_exhausted: false,
+            any_key_attempted: false,
+            last_err: None,
+            last_status: None,
+        }
     }
 }
 
@@ -437,249 +619,411 @@ pub(crate) async fn execute_stt(
     verbose: bool,
     force_provider: Option<&str>,
 ) -> Result<SttOutcome, (StatusCode, String)> {
-    let started = Instant::now();
     let cfg = state.store.runtime_config();
     let requested_model = upload.model.clone();
+    let providers = resolve_provider_order(
+        requested_model.as_deref(),
+        &cfg.routing_order,
+        force_provider,
+        cfg.fallback_enabled,
+    );
 
     tracing::info!(
         filename = %upload.filename,
         content_type = upload.content_type.as_deref().unwrap_or("unknown"),
         bytes = upload.data.len(),
         model = requested_model.as_deref().unwrap_or("default"),
+        chain = %providers.join("->"),
         "transcription request"
     );
 
-    let explicit_minimax = is_forced_minimax_model(requested_model.as_deref());
-    let force_minimax = explicit_minimax || force_provider == Some("minimax");
-    let force_gemini = force_provider == Some("gemini");
+    let mut ctx = ProviderRunCtx::new();
+    let explicit_force = force_provider.is_some();
 
-    let mut trace: Vec<Value> = Vec::new();
-    let mut any_gemini_attempted = false;
-    let mut all_gemini_exhausted = false;
-    let mut rate_limited = false;
-    let mut last_gemini_err: Option<String> = None;
-
-    if !force_minimax && state.store.has_enabled_keys() {
-        let model = select_gemini_model(requested_model.as_deref(), &cfg.gemini_stt_model);
-        let (utc_year, current_month) = utc_year_month(SystemTime::now());
-        let est = gemini::estimate_stt_cost_usd(upload.data.len(), &model, utc_year);
-        let candidates = state.store.eligible_gemini_keys(est, &current_month);
-        if candidates.is_empty() {
-            all_gemini_exhausted = true;
-            tracing::warn!("all Gemini keys reached monthly credit cap; falling back to MiniMax");
-            trace.push(trace_step(
-                "preflight",
-                "gemini",
-                None,
-                "skipped",
-                "all active keys exhausted or disabled",
-                started.elapsed().as_millis() as u64,
-            ));
+    for (idx, provider_kind) in providers.iter().enumerate() {
+        let is_fallback = idx > 0 && !explicit_force;
+        let outcome = match provider_kind.as_str() {
+            "gemini" => {
+                try_gemini_stt(state, &cfg, &upload, verbose, &requested_model, is_fallback, &mut ctx)
+                    .await
+            }
+            "openai" => {
+                try_openai_stt(state, &cfg, &upload, verbose, &requested_model, is_fallback, &mut ctx)
+                    .await
+            }
+            "minimax" => {
+                try_minimax_stt(state, &cfg, &upload, verbose, &requested_model, is_fallback, &mut ctx)
+                    .await
+            }
+            _ => None,
+        };
+        if let Some(res) = outcome {
+            return res;
         }
+    }
 
-        for key_cfg in candidates {
-            any_gemini_attempted = true;
-            let step_start = Instant::now();
-            match gemini::transcribe(
-                &state.http,
-                &cfg.gemini_api_base,
-                &key_cfg.api_key,
-                &model,
-                &upload.data,
-                &upload.filename,
-                upload.content_type.as_deref(),
-                upload.language.as_deref(),
-                upload.prompt.as_deref(),
-                utc_year,
-            )
-            .await
-            {
-                Ok(res) => {
-                    state.store.record_gemini_spend(
-                        &current_month,
-                        &key_cfg.name,
-                        res.charge.cost_usd,
-                        res.charge.input_tokens,
-                        res.charge.output_tokens,
-                    );
-                    let total_ms = started.elapsed().as_millis() as u64;
-                    let step_ms = step_start.elapsed().as_millis() as u64;
-                    trace.push(trace_step(
-                        "stt",
-                        "gemini",
-                        Some(&key_cfg.name),
-                        "ok",
-                        &format!("model={model}"),
-                        step_ms,
-                    ));
-                    let fallback_used = any_gemini_attempted && rate_limited;
-                    let provider = format!("gemini:{}", key_cfg.name);
-                    state.store.record_request(NewRequestLog {
-                        kind: "stt".into(),
-                        status_code: 200,
-                        provider: provider.clone(),
-                        key_name: Some(key_cfg.name.clone()),
-                        requested_model,
-                        resolved_model: Some(model.clone()),
-                        voice: None,
-                        format: upload.response_format.clone(),
-                        latency_ms: total_ms,
-                        input_tokens: res.charge.input_tokens,
-                        output_tokens: res.charge.output_tokens,
-                        cost_usd: res.charge.cost_usd,
-                        fallback_used,
-                        rate_limited,
-                        error_msg: None,
-                        trace_json: Some(json!(trace).to_string()),
-                    });
-                    tracing::info!(
-                        key = %key_cfg.name,
-                        model = %model,
-                        cost_usd = res.charge.cost_usd,
-                        "transcription served by gemini"
-                    );
-                    let body = if verbose {
-                        json!({
-                            "task": "transcribe",
-                            "language": upload.language,
-                            "duration": 0.0,
-                            "text": res.text,
-                            "segments": [],
-                        })
-                    } else {
-                        json!({ "text": res.text })
-                    };
-                    return Ok(SttOutcome {
-                        body,
-                        text: res.text,
-                        provider,
-                        resolved_model: model,
-                        latency_ms: total_ms,
-                        cost_usd: res.charge.cost_usd,
-                        fallback_used,
-                    });
+    let status = if ctx.all_exhausted
+        && (!ctx.any_key_attempted || ctx.last_status != Some(StatusCode::BAD_GATEWAY))
+    {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        ctx.last_status.unwrap_or(StatusCode::BAD_GATEWAY)
+    };
+    let msg = ctx
+        .last_err
+        .unwrap_or_else(|| "no configured STT provider succeeded".to_string());
+    state.store.record_request(NewRequestLog {
+        kind: "stt".into(),
+        status_code: status.as_u16(),
+        provider: "none".into(),
+        key_name: None,
+        requested_model,
+        resolved_model: None,
+        voice: None,
+        format: upload.response_format.clone(),
+        latency_ms: ctx.started.elapsed().as_millis() as u64,
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd: 0.0,
+        fallback_used: false,
+        rate_limited: ctx.rate_limited,
+        error_msg: Some(msg.clone()),
+        trace_json: Some(json!(ctx.trace).to_string()),
+    });
+    Err((status, msg))
+}
+
+async fn try_gemini_stt(
+    state: &AppState,
+    cfg: &RuntimeConfig,
+    upload: &AudioUpload,
+    verbose: bool,
+    requested_model: &Option<String>,
+    is_fallback: bool,
+    ctx: &mut ProviderRunCtx,
+) -> Option<Result<SttOutcome, (StatusCode, String)>> {
+    if !state.store.has_enabled_keys() {
+        return None;
+    }
+    let model = select_gemini_model(requested_model.as_deref(), &cfg.gemini_stt_model);
+    let (utc_year, current_month) = utc_year_month(SystemTime::now());
+    let est = gemini::estimate_stt_cost_usd(upload.data.len(), &model, utc_year);
+    let candidates = state.store.eligible_gemini_keys(est, &current_month);
+    if candidates.is_empty() {
+        ctx.all_exhausted = true;
+        tracing::warn!("all Gemini keys reached monthly credit cap");
+        ctx.trace.push(trace_step(
+            "preflight",
+            "gemini",
+            None,
+            "skipped",
+            "all active keys exhausted or disabled",
+            ctx.started.elapsed().as_millis() as u64,
+        ));
+        return None;
+    }
+
+    let mut attempt_in_provider = false;
+    for key_cfg in candidates {
+        attempt_in_provider = true;
+        ctx.any_key_attempted = true;
+        let step_start = Instant::now();
+        match gemini::transcribe(
+            &state.http,
+            &cfg.gemini_api_base,
+            &key_cfg.api_key,
+            &model,
+            &upload.data,
+            &upload.filename,
+            upload.content_type.as_deref(),
+            upload.language.as_deref(),
+            upload.prompt.as_deref(),
+            utc_year,
+        )
+        .await
+        {
+            Ok(res) => {
+                state.store.record_gemini_spend(
+                    &current_month,
+                    &key_cfg.name,
+                    res.charge.cost_usd,
+                    res.charge.input_tokens,
+                    res.charge.output_tokens,
+                );
+                let total_ms = ctx.started.elapsed().as_millis() as u64;
+                ctx.trace.push(trace_step(
+                    "stt",
+                    "gemini",
+                    Some(&key_cfg.name),
+                    "ok",
+                    &format!("model={model}"),
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                let fallback_used = is_fallback || (attempt_in_provider && ctx.rate_limited);
+                let provider = format!("gemini:{}", key_cfg.name);
+                state.store.record_request(NewRequestLog {
+                    kind: "stt".into(),
+                    status_code: 200,
+                    provider: provider.clone(),
+                    key_name: Some(key_cfg.name.clone()),
+                    requested_model: requested_model.clone(),
+                    resolved_model: Some(model.clone()),
+                    voice: None,
+                    format: upload.response_format.clone(),
+                    latency_ms: total_ms,
+                    input_tokens: res.charge.input_tokens,
+                    output_tokens: res.charge.output_tokens,
+                    cost_usd: res.charge.cost_usd,
+                    fallback_used,
+                    rate_limited: ctx.rate_limited,
+                    error_msg: None,
+                    trace_json: Some(json!(ctx.trace).to_string()),
+                });
+                tracing::info!(
+                    key = %key_cfg.name,
+                    model = %model,
+                    cost_usd = res.charge.cost_usd,
+                    "transcription served by gemini"
+                );
+                let body = if verbose {
+                    json!({
+                        "task": "transcribe",
+                        "language": upload.language,
+                        "duration": 0.0,
+                        "text": res.text,
+                        "segments": [],
+                    })
+                } else {
+                    json!({ "text": res.text })
+                };
+                return Some(Ok(SttOutcome {
+                    body,
+                    text: res.text,
+                    provider,
+                    resolved_model: model,
+                    latency_ms: total_ms,
+                    cost_usd: res.charge.cost_usd,
+                    fallback_used,
+                }));
+            }
+            Err(GeminiError::QuotaDepleted(msg)) => {
+                tracing::warn!(key = %key_cfg.name, error = %msg, "Gemini key depleted, marking exhausted");
+                state.store.mark_key_exhausted(&current_month, &key_cfg.name);
+                ctx.trace.push(trace_step(
+                    "stt",
+                    "gemini",
+                    Some(&key_cfg.name),
+                    "quota_depleted",
+                    &msg,
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                ctx.last_err = Some(msg);
+            }
+            Err(GeminiError::TooLarge) => {
+                tracing::warn!(bytes = upload.data.len(), "audio too large for Gemini inline STT");
+                let msg = "audio too large for Gemini inline STT".to_string();
+                ctx.trace.push(trace_step(
+                    "stt",
+                    "gemini",
+                    Some(&key_cfg.name),
+                    "too_large",
+                    &msg,
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                ctx.last_err = Some(msg);
+                ctx.last_status = Some(StatusCode::BAD_GATEWAY);
+                break;
+            }
+            Err(GeminiError::Upstream(msg)) => {
+                if msg.contains("HTTP 429") {
+                    ctx.rate_limited = true;
                 }
-                Err(GeminiError::QuotaDepleted(msg)) => {
-                    tracing::warn!(key = %key_cfg.name, error = %msg, "Gemini key depleted, marking exhausted");
-                    state.store.mark_key_exhausted(&current_month, &key_cfg.name);
-                    trace.push(trace_step(
-                        "stt",
-                        "gemini",
-                        Some(&key_cfg.name),
-                        "quota_depleted",
-                        &msg,
-                        step_start.elapsed().as_millis() as u64,
-                    ));
-                    last_gemini_err = Some(msg);
-                }
-                Err(GeminiError::TooLarge) => {
-                    tracing::warn!(bytes = upload.data.len(), "audio too large for Gemini inline STT; falling back to MiniMax");
-                    let msg = "audio too large for Gemini inline STT".to_string();
-                    trace.push(trace_step(
-                        "stt",
-                        "gemini",
-                        Some(&key_cfg.name),
-                        "too_large",
-                        &msg,
-                        step_start.elapsed().as_millis() as u64,
-                    ));
-                    last_gemini_err = Some(msg);
-                    break;
-                }
-                Err(GeminiError::Upstream(msg)) => {
-                    if msg.contains("HTTP 429") {
-                        rate_limited = true;
-                    }
-                    tracing::warn!(key = %key_cfg.name, error = %msg, "Gemini STT failed");
-                    trace.push(trace_step(
-                        "stt",
-                        "gemini",
-                        Some(&key_cfg.name),
-                        if msg.contains("HTTP 429") { "rate_limited" } else { "error" },
-                        &msg,
-                        step_start.elapsed().as_millis() as u64,
-                    ));
-                    last_gemini_err = Some(msg);
-                }
+                tracing::warn!(key = %key_cfg.name, error = %msg, "Gemini STT failed");
+                ctx.trace.push(trace_step(
+                    "stt",
+                    "gemini",
+                    Some(&key_cfg.name),
+                    if msg.contains("HTTP 429") { "rate_limited" } else { "error" },
+                    &msg,
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                ctx.last_err = Some(msg);
+                ctx.last_status = Some(StatusCode::BAD_GATEWAY);
             }
         }
-        if any_gemini_attempted && state.store.eligible_gemini_keys(est, &current_month).is_empty() {
-            all_gemini_exhausted = true;
+    }
+    if attempt_in_provider && state.store.eligible_gemini_keys(est, &current_month).is_empty() {
+        ctx.all_exhausted = true;
+    }
+    None
+}
+
+async fn try_openai_stt(
+    state: &AppState,
+    cfg: &RuntimeConfig,
+    upload: &AudioUpload,
+    verbose: bool,
+    requested_model: &Option<String>,
+    is_fallback: bool,
+    ctx: &mut ProviderRunCtx,
+) -> Option<Result<SttOutcome, (StatusCode, String)>> {
+    if !state.store.has_enabled_openai_keys() {
+        return None;
+    }
+    let model = select_openai_model(requested_model.as_deref(), &cfg.openai_stt_model);
+    let (_, current_month) = utc_year_month(SystemTime::now());
+    let est = openai_upstream::estimate_stt_cost_usd(upload.data.len(), &model);
+    let candidates = state.store.eligible_openai_keys(est, &current_month);
+    if candidates.is_empty() {
+        ctx.all_exhausted = true;
+        tracing::warn!("all OpenAI keys reached monthly credit cap");
+        ctx.trace.push(trace_step(
+            "preflight",
+            "openai",
+            None,
+            "skipped",
+            "all active keys exhausted or disabled",
+            ctx.started.elapsed().as_millis() as u64,
+        ));
+        return None;
+    }
+
+    let mut attempt_in_provider = false;
+    for key_cfg in candidates {
+        attempt_in_provider = true;
+        ctx.any_key_attempted = true;
+        let base = if key_cfg.api_base.trim().is_empty() {
+            &cfg.openai_api_base
+        } else {
+            &key_cfg.api_base
+        };
+        let step_start = Instant::now();
+        match openai_upstream::transcribe(
+            &state.http,
+            base,
+            &key_cfg.api_key,
+            &model,
+            &upload.data,
+            &upload.filename,
+            upload.content_type.as_deref(),
+            upload.language.as_deref(),
+            upload.prompt.as_deref(),
+            verbose,
+        )
+        .await
+        {
+            Ok(res) => {
+                state.store.record_openai_spend(
+                    &current_month,
+                    &key_cfg.name,
+                    res.charge.cost_usd,
+                    res.charge.input_tokens,
+                    res.charge.output_tokens,
+                );
+                let total_ms = ctx.started.elapsed().as_millis() as u64;
+                ctx.trace.push(trace_step(
+                    "stt",
+                    "openai",
+                    Some(&key_cfg.name),
+                    "ok",
+                    &format!("model={model}"),
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                let fallback_used = is_fallback || (attempt_in_provider && ctx.rate_limited);
+                let provider = format!("openai:{}", key_cfg.name);
+                state.store.record_request(NewRequestLog {
+                    kind: "stt".into(),
+                    status_code: 200,
+                    provider: provider.clone(),
+                    key_name: Some(key_cfg.name.clone()),
+                    requested_model: requested_model.clone(),
+                    resolved_model: Some(model.clone()),
+                    voice: None,
+                    format: upload.response_format.clone(),
+                    latency_ms: total_ms,
+                    input_tokens: res.charge.input_tokens,
+                    output_tokens: res.charge.output_tokens,
+                    cost_usd: res.charge.cost_usd,
+                    fallback_used,
+                    rate_limited: ctx.rate_limited,
+                    error_msg: None,
+                    trace_json: Some(json!(ctx.trace).to_string()),
+                });
+                tracing::info!(
+                    key = %key_cfg.name,
+                    model = %model,
+                    cost_usd = res.charge.cost_usd,
+                    "transcription served by openai"
+                );
+                return Some(Ok(SttOutcome {
+                    body: res.body,
+                    text: res.text,
+                    provider,
+                    resolved_model: model,
+                    latency_ms: total_ms,
+                    cost_usd: res.charge.cost_usd,
+                    fallback_used,
+                }));
+            }
+            Err(openai_upstream::OpenAiError::QuotaDepleted(msg)) => {
+                tracing::warn!(key = %key_cfg.name, error = %msg, "OpenAI key depleted, marking exhausted");
+                state
+                    .store
+                    .mark_openai_key_exhausted(&current_month, &key_cfg.name);
+                ctx.trace.push(trace_step(
+                    "stt",
+                    "openai",
+                    Some(&key_cfg.name),
+                    "quota_depleted",
+                    &msg,
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                ctx.last_err = Some(msg);
+            }
+            Err(openai_upstream::OpenAiError::Upstream(msg)) => {
+                if msg.contains("HTTP 429") {
+                    ctx.rate_limited = true;
+                }
+                tracing::warn!(key = %key_cfg.name, error = %msg, "OpenAI STT failed");
+                ctx.trace.push(trace_step(
+                    "stt",
+                    "openai",
+                    Some(&key_cfg.name),
+                    if msg.contains("HTTP 429") { "rate_limited" } else { "error" },
+                    &msg,
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                ctx.last_err = Some(msg);
+                ctx.last_status = Some(StatusCode::BAD_GATEWAY);
+            }
         }
     }
-
-    let allow_minimax_fallback = force_minimax || (!force_gemini && cfg.fallback_enabled);
-    if !allow_minimax_fallback {
-        let status = if all_gemini_exhausted {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::BAD_GATEWAY
-        };
-        let msg = last_gemini_err.unwrap_or_else(|| {
-            "Gemini keys unavailable and automatic fallback is disabled".to_string()
-        });
-        state.store.record_request(NewRequestLog {
-            kind: "stt".into(),
-            status_code: status.as_u16(),
-            provider: "none".into(),
-            key_name: None,
-            requested_model,
-            resolved_model: Some(cfg.gemini_stt_model.clone()),
-            voice: None,
-            format: upload.response_format.clone(),
-            latency_ms: started.elapsed().as_millis() as u64,
-            input_tokens: 0,
-            output_tokens: 0,
-            cost_usd: 0.0,
-            fallback_used: false,
-            rate_limited,
-            error_msg: Some(msg.clone()),
-            trace_json: Some(json!(trace).to_string()),
-        });
-        return Err((status, msg));
+    if attempt_in_provider && state.store.eligible_openai_keys(est, &current_month).is_empty() {
+        ctx.all_exhausted = true;
     }
+    None
+}
 
-    let Some(minimax_key) = cfg.minimax_api_key.as_deref() else {
-        let status = if all_gemini_exhausted {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::BAD_GATEWAY
-        };
-        let msg = last_gemini_err.unwrap_or_else(|| {
-            "Gemini monthly credit cap reached and no MiniMax fallback configured".to_string()
-        });
-        state.store.record_request(NewRequestLog {
-            kind: "stt".into(),
-            status_code: status.as_u16(),
-            provider: "none".into(),
-            key_name: None,
-            requested_model,
-            resolved_model: None,
-            voice: None,
-            format: upload.response_format.clone(),
-            latency_ms: started.elapsed().as_millis() as u64,
-            input_tokens: 0,
-            output_tokens: 0,
-            cost_usd: 0.0,
-            fallback_used: false,
-            rate_limited,
-            error_msg: Some(msg.clone()),
-            trace_json: Some(json!(trace).to_string()),
-        });
-        return Err((status, msg));
-    };
-
-    let fallback_used = !force_minimax;
+async fn try_minimax_stt(
+    state: &AppState,
+    cfg: &RuntimeConfig,
+    upload: &AudioUpload,
+    verbose: bool,
+    requested_model: &Option<String>,
+    is_fallback: bool,
+    ctx: &mut ProviderRunCtx,
+) -> Option<Result<SttOutcome, (StatusCode, String)>> {
+    let minimax_key = cfg.minimax_api_key.as_deref()?;
     let step_start = Instant::now();
-    match transcribe_minimax(&state.http, &cfg, minimax_key, &upload, verbose).await {
+    match transcribe_minimax(&state.http, cfg, minimax_key, upload, verbose).await {
         Ok(value) => {
             let text = value
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let total_ms = started.elapsed().as_millis() as u64;
-            trace.push(trace_step(
+            let total_ms = ctx.started.elapsed().as_millis() as u64;
+            ctx.trace.push(trace_step(
                 "stt",
                 "minimax",
                 None,
@@ -692,7 +1036,7 @@ pub(crate) async fn execute_stt(
                 status_code: 200,
                 provider: "minimax".into(),
                 key_name: None,
-                requested_model,
+                requested_model: requested_model.clone(),
                 resolved_model: Some(cfg.minimax_stt_model.clone()),
                 voice: None,
                 format: upload.response_format.clone(),
@@ -700,23 +1044,23 @@ pub(crate) async fn execute_stt(
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_usd: 0.0,
-                fallback_used,
-                rate_limited,
+                fallback_used: is_fallback,
+                rate_limited: ctx.rate_limited,
                 error_msg: None,
-                trace_json: Some(json!(trace).to_string()),
+                trace_json: Some(json!(ctx.trace).to_string()),
             });
-            Ok(SttOutcome {
+            Some(Ok(SttOutcome {
                 body: value,
                 text,
                 provider: "minimax".into(),
                 resolved_model: cfg.minimax_stt_model.clone(),
                 latency_ms: total_ms,
                 cost_usd: 0.0,
-                fallback_used,
-            })
+                fallback_used: is_fallback,
+            }))
         }
         Err((status, msg)) => {
-            trace.push(trace_step(
+            ctx.trace.push(trace_step(
                 "stt",
                 "minimax",
                 None,
@@ -724,25 +1068,9 @@ pub(crate) async fn execute_stt(
                 &msg,
                 step_start.elapsed().as_millis() as u64,
             ));
-            state.store.record_request(NewRequestLog {
-                kind: "stt".into(),
-                status_code: status.as_u16(),
-                provider: "minimax".into(),
-                key_name: None,
-                requested_model,
-                resolved_model: Some(cfg.minimax_stt_model.clone()),
-                voice: None,
-                format: upload.response_format.clone(),
-                latency_ms: started.elapsed().as_millis() as u64,
-                input_tokens: 0,
-                output_tokens: 0,
-                cost_usd: 0.0,
-                fallback_used,
-                rate_limited,
-                error_msg: Some(msg.clone()),
-                trace_json: Some(json!(trace).to_string()),
-            });
-            Err((status, msg))
+            ctx.last_err = Some(msg);
+            ctx.last_status = Some(status);
+            None
         }
     }
 }
@@ -992,256 +1320,416 @@ pub(crate) async fn execute_tts(
         }
     };
 
-    let started = Instant::now();
     let cfg = state.store.runtime_config();
     let requested_model = req.model.clone();
+    let providers = resolve_provider_order(
+        requested_model.as_deref(),
+        &cfg.routing_order,
+        force_provider,
+        cfg.fallback_enabled,
+    );
 
     tracing::info!(
         bytes = req.input.len(),
         model = requested_model.as_deref().unwrap_or("default"),
         voice = req.voice.as_deref().unwrap_or("default"),
         format = %format,
+        chain = %providers.join("->"),
         "speech request"
     );
 
-    let explicit_minimax = is_forced_minimax_model(requested_model.as_deref());
-    let force_minimax = explicit_minimax || force_provider == Some("minimax");
-    let force_gemini = force_provider == Some("gemini");
+    let mut ctx = ProviderRunCtx::new();
+    let explicit_force = force_provider.is_some();
 
-    let mut trace: Vec<Value> = Vec::new();
-    let mut any_gemini_attempted = false;
-    let mut all_gemini_exhausted = false;
-    let mut rate_limited = false;
-    let mut last_gemini_err: Option<String> = None;
-
-    if !force_minimax && state.store.has_enabled_keys() {
-        let model = select_gemini_model(requested_model.as_deref(), &cfg.gemini_tts_model);
-        let voice_name =
-            gemini::resolve_gemini_voice(req.voice.as_deref(), &cfg.gemini_default_voice);
-        let (utc_year, current_month) = utc_year_month(SystemTime::now());
-        let est = gemini::estimate_tts_cost_usd(req.input.chars().count(), &model, utc_year);
-        let candidates = state.store.eligible_gemini_keys(est, &current_month);
-        if candidates.is_empty() {
-            all_gemini_exhausted = true;
-            tracing::warn!("all Gemini keys reached monthly credit cap; falling back to MiniMax");
-            trace.push(trace_step(
-                "preflight",
-                "gemini",
-                None,
-                "skipped",
-                "all active keys exhausted or disabled",
-                started.elapsed().as_millis() as u64,
-            ));
+    for (idx, provider_kind) in providers.iter().enumerate() {
+        let is_fallback = idx > 0 && !explicit_force;
+        let outcome = match provider_kind.as_str() {
+            "gemini" => {
+                try_gemini_tts(state, &cfg, &req, &format, &requested_model, is_fallback, &mut ctx)
+                    .await
+            }
+            "openai" => {
+                try_openai_tts(state, &cfg, &req, &format, &requested_model, is_fallback, &mut ctx)
+                    .await
+            }
+            "minimax" => {
+                try_minimax_tts(state, &cfg, &req, &format, &requested_model, is_fallback, &mut ctx)
+                    .await
+            }
+            _ => None,
+        };
+        if let Some(res) = outcome {
+            return res;
         }
+    }
 
-        for key_cfg in candidates {
-            any_gemini_attempted = true;
-            let step_start = Instant::now();
-            match gemini::synthesize(
-                &state.http,
-                &cfg.gemini_api_base,
-                &key_cfg.api_key,
-                &model,
-                &req.input,
-                &voice_name,
-                utc_year,
-            )
-            .await
-            {
-                Ok(audio) => {
-                    state.store.record_gemini_spend(
-                        &current_month,
-                        &key_cfg.name,
-                        audio.charge.cost_usd,
-                        audio.charge.input_tokens,
-                        audio.charge.output_tokens,
-                    );
-                    let (out_bytes, ct) =
-                        match gemini::transcode_audio(&audio.bytes, &audio.mime_type, &format).await
-                        {
-                            Ok(v) => v,
-                            Err(e) => {
-                                let msg = format!("audio transcode failed: {e}");
-                                tracing::error!(error = %e, "gemini audio transcode failed");
-                                trace.push(trace_step(
-                                    "transcode",
-                                    "gemini",
-                                    Some(&key_cfg.name),
-                                    "error",
-                                    &msg,
-                                    step_start.elapsed().as_millis() as u64,
-                                ));
-                                state.store.record_request(NewRequestLog {
-                                    kind: "tts".into(),
-                                    status_code: 502,
-                                    provider: format!("gemini:{}", key_cfg.name),
-                                    key_name: Some(key_cfg.name.clone()),
-                                    requested_model,
-                                    resolved_model: Some(model),
-                                    voice: Some(voice_name),
-                                    format: Some(format),
-                                    latency_ms: started.elapsed().as_millis() as u64,
-                                    input_tokens: audio.charge.input_tokens,
-                                    output_tokens: audio.charge.output_tokens,
-                                    cost_usd: audio.charge.cost_usd,
-                                    fallback_used: false,
-                                    rate_limited,
-                                    error_msg: Some(msg.clone()),
-                                    trace_json: Some(json!(trace).to_string()),
-                                });
-                                return Err((StatusCode::BAD_GATEWAY, msg));
-                            }
-                        };
-                    let total_ms = started.elapsed().as_millis() as u64;
-                    trace.push(trace_step(
-                        "tts",
-                        "gemini",
-                        Some(&key_cfg.name),
-                        "ok",
-                        &format!("model={model} voice={voice_name} format={format}"),
-                        step_start.elapsed().as_millis() as u64,
-                    ));
-                    let provider = format!("gemini:{}", key_cfg.name);
-                    state.store.record_request(NewRequestLog {
-                        kind: "tts".into(),
-                        status_code: 200,
-                        provider: provider.clone(),
-                        key_name: Some(key_cfg.name.clone()),
-                        requested_model,
-                        resolved_model: Some(model.clone()),
-                        voice: Some(voice_name.clone()),
-                        format: Some(format),
-                        latency_ms: total_ms,
-                        input_tokens: audio.charge.input_tokens,
-                        output_tokens: audio.charge.output_tokens,
-                        cost_usd: audio.charge.cost_usd,
-                        fallback_used: false,
-                        rate_limited,
-                        error_msg: None,
-                        trace_json: Some(json!(trace).to_string()),
-                    });
-                    tracing::info!(
-                        key = %key_cfg.name,
-                        model = %model,
-                        voice = %voice_name,
-                        cost_usd = audio.charge.cost_usd,
-                        bytes = out_bytes.len(),
-                        "speech served by gemini"
-                    );
-                    return Ok(TtsOutcome {
-                        bytes: out_bytes,
-                        content_type: ct.to_string(),
-                        provider,
-                        resolved_model: model,
-                        latency_ms: total_ms,
-                        cost_usd: audio.charge.cost_usd,
-                        fallback_used: false,
-                    });
+    let status = if ctx.all_exhausted && ctx.last_status != Some(StatusCode::BAD_GATEWAY) {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        ctx.last_status.unwrap_or(StatusCode::BAD_GATEWAY)
+    };
+    let msg = ctx
+        .last_err
+        .unwrap_or_else(|| "no configured TTS provider succeeded".to_string());
+    state.store.record_request(NewRequestLog {
+        kind: "tts".into(),
+        status_code: status.as_u16(),
+        provider: "none".into(),
+        key_name: None,
+        requested_model,
+        resolved_model: None,
+        voice: req.voice.clone(),
+        format: Some(format),
+        latency_ms: ctx.started.elapsed().as_millis() as u64,
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd: 0.0,
+        fallback_used: false,
+        rate_limited: ctx.rate_limited,
+        error_msg: Some(msg.clone()),
+        trace_json: Some(json!(ctx.trace).to_string()),
+    });
+    Err((status, msg))
+}
+
+async fn try_gemini_tts(
+    state: &AppState,
+    cfg: &RuntimeConfig,
+    req: &TtsRequest,
+    format: &str,
+    requested_model: &Option<String>,
+    is_fallback: bool,
+    ctx: &mut ProviderRunCtx,
+) -> Option<Result<TtsOutcome, (StatusCode, String)>> {
+    if !state.store.has_enabled_keys() {
+        return None;
+    }
+    let model = select_gemini_model(requested_model.as_deref(), &cfg.gemini_tts_model);
+    let voice_name = gemini::resolve_gemini_voice(req.voice.as_deref(), &cfg.gemini_default_voice);
+    let (utc_year, current_month) = utc_year_month(SystemTime::now());
+    let est = gemini::estimate_tts_cost_usd(req.input.chars().count(), &model, utc_year);
+    let candidates = state.store.eligible_gemini_keys(est, &current_month);
+    if candidates.is_empty() {
+        ctx.all_exhausted = true;
+        tracing::warn!("all Gemini keys reached monthly credit cap");
+        ctx.trace.push(trace_step(
+            "preflight",
+            "gemini",
+            None,
+            "skipped",
+            "all active keys exhausted or disabled",
+            ctx.started.elapsed().as_millis() as u64,
+        ));
+        return None;
+    }
+
+    let mut attempt_in_provider = false;
+    for key_cfg in candidates {
+        attempt_in_provider = true;
+        ctx.any_key_attempted = true;
+        let step_start = Instant::now();
+        match gemini::synthesize(
+            &state.http,
+            &cfg.gemini_api_base,
+            &key_cfg.api_key,
+            &model,
+            &req.input,
+            &voice_name,
+            utc_year,
+        )
+        .await
+        {
+            Ok(audio) => {
+                state.store.record_gemini_spend(
+                    &current_month,
+                    &key_cfg.name,
+                    audio.charge.cost_usd,
+                    audio.charge.input_tokens,
+                    audio.charge.output_tokens,
+                );
+                let (out_bytes, ct) =
+                    match gemini::transcode_audio(&audio.bytes, &audio.mime_type, format).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let msg = format!("audio transcode failed: {e}");
+                            tracing::error!(error = %e, "gemini audio transcode failed");
+                            ctx.trace.push(trace_step(
+                                "transcode",
+                                "gemini",
+                                Some(&key_cfg.name),
+                                "error",
+                                &msg,
+                                step_start.elapsed().as_millis() as u64,
+                            ));
+                            state.store.record_request(NewRequestLog {
+                                kind: "tts".into(),
+                                status_code: 502,
+                                provider: format!("gemini:{}", key_cfg.name),
+                                key_name: Some(key_cfg.name.clone()),
+                                requested_model: requested_model.clone(),
+                                resolved_model: Some(model),
+                                voice: Some(voice_name),
+                                format: Some(format.to_string()),
+                                latency_ms: ctx.started.elapsed().as_millis() as u64,
+                                input_tokens: audio.charge.input_tokens,
+                                output_tokens: audio.charge.output_tokens,
+                                cost_usd: audio.charge.cost_usd,
+                                fallback_used: is_fallback,
+                                rate_limited: ctx.rate_limited,
+                                error_msg: Some(msg.clone()),
+                                trace_json: Some(json!(ctx.trace).to_string()),
+                            });
+                            return Some(Err((StatusCode::BAD_GATEWAY, msg)));
+                        }
+                    };
+                let total_ms = ctx.started.elapsed().as_millis() as u64;
+                ctx.trace.push(trace_step(
+                    "tts",
+                    "gemini",
+                    Some(&key_cfg.name),
+                    "ok",
+                    &format!("model={model} voice={voice_name} format={format}"),
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                let fallback_used = is_fallback || (attempt_in_provider && ctx.rate_limited);
+                let provider = format!("gemini:{}", key_cfg.name);
+                state.store.record_request(NewRequestLog {
+                    kind: "tts".into(),
+                    status_code: 200,
+                    provider: provider.clone(),
+                    key_name: Some(key_cfg.name.clone()),
+                    requested_model: requested_model.clone(),
+                    resolved_model: Some(model.clone()),
+                    voice: Some(voice_name.clone()),
+                    format: Some(format.to_string()),
+                    latency_ms: total_ms,
+                    input_tokens: audio.charge.input_tokens,
+                    output_tokens: audio.charge.output_tokens,
+                    cost_usd: audio.charge.cost_usd,
+                    fallback_used,
+                    rate_limited: ctx.rate_limited,
+                    error_msg: None,
+                    trace_json: Some(json!(ctx.trace).to_string()),
+                });
+                tracing::info!(
+                    key = %key_cfg.name,
+                    model = %model,
+                    voice = %voice_name,
+                    cost_usd = audio.charge.cost_usd,
+                    bytes = out_bytes.len(),
+                    "speech served by gemini"
+                );
+                return Some(Ok(TtsOutcome {
+                    bytes: out_bytes,
+                    content_type: ct.to_string(),
+                    provider,
+                    resolved_model: model,
+                    latency_ms: total_ms,
+                    cost_usd: audio.charge.cost_usd,
+                    fallback_used,
+                }));
+            }
+            Err(GeminiError::QuotaDepleted(msg)) => {
+                tracing::warn!(key = %key_cfg.name, error = %msg, "Gemini key depleted, marking exhausted");
+                state.store.mark_key_exhausted(&current_month, &key_cfg.name);
+                ctx.trace.push(trace_step(
+                    "tts",
+                    "gemini",
+                    Some(&key_cfg.name),
+                    "quota_depleted",
+                    &msg,
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                ctx.last_err = Some(msg);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("HTTP 429") {
+                    ctx.rate_limited = true;
                 }
-                Err(GeminiError::QuotaDepleted(msg)) => {
-                    tracing::warn!(key = %key_cfg.name, error = %msg, "Gemini key depleted, marking exhausted");
-                    state.store.mark_key_exhausted(&current_month, &key_cfg.name);
-                    trace.push(trace_step(
-                        "tts",
-                        "gemini",
-                        Some(&key_cfg.name),
-                        "quota_depleted",
-                        &msg,
-                        step_start.elapsed().as_millis() as u64,
-                    ));
-                    last_gemini_err = Some(msg);
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    if msg.contains("HTTP 429") {
-                        rate_limited = true;
-                    }
-                    tracing::warn!(key = %key_cfg.name, error = %msg, "Gemini TTS failed");
-                    trace.push(trace_step(
-                        "tts",
-                        "gemini",
-                        Some(&key_cfg.name),
-                        if msg.contains("HTTP 429") { "rate_limited" } else { "error" },
-                        &msg,
-                        step_start.elapsed().as_millis() as u64,
-                    ));
-                    last_gemini_err = Some(msg);
-                }
+                tracing::warn!(key = %key_cfg.name, error = %msg, "Gemini TTS failed");
+                ctx.trace.push(trace_step(
+                    "tts",
+                    "gemini",
+                    Some(&key_cfg.name),
+                    if msg.contains("HTTP 429") { "rate_limited" } else { "error" },
+                    &msg,
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                ctx.last_err = Some(msg);
+                ctx.last_status = Some(StatusCode::BAD_GATEWAY);
             }
         }
-        if any_gemini_attempted && state.store.eligible_gemini_keys(est, &current_month).is_empty() {
-            all_gemini_exhausted = true;
+    }
+    if attempt_in_provider && state.store.eligible_gemini_keys(est, &current_month).is_empty() {
+        ctx.all_exhausted = true;
+    }
+    None
+}
+
+async fn try_openai_tts(
+    state: &AppState,
+    cfg: &RuntimeConfig,
+    req: &TtsRequest,
+    format: &str,
+    requested_model: &Option<String>,
+    is_fallback: bool,
+    ctx: &mut ProviderRunCtx,
+) -> Option<Result<TtsOutcome, (StatusCode, String)>> {
+    if !state.store.has_enabled_openai_keys() {
+        return None;
+    }
+    let model = select_openai_model(requested_model.as_deref(), &cfg.openai_tts_model);
+    let voice_name = openai_upstream::resolve_openai_voice(req.voice.as_deref(), &cfg.openai_default_voice);
+    let (_, current_month) = utc_year_month(SystemTime::now());
+    let est = openai_upstream::estimate_tts_cost_usd(req.input.chars().count(), &model);
+    let candidates = state.store.eligible_openai_keys(est, &current_month);
+    if candidates.is_empty() {
+        ctx.all_exhausted = true;
+        tracing::warn!("all OpenAI keys reached monthly credit cap");
+        ctx.trace.push(trace_step(
+            "preflight",
+            "openai",
+            None,
+            "skipped",
+            "all active keys exhausted or disabled",
+            ctx.started.elapsed().as_millis() as u64,
+        ));
+        return None;
+    }
+
+    let mut attempt_in_provider = false;
+    for key_cfg in candidates {
+        attempt_in_provider = true;
+        ctx.any_key_attempted = true;
+        let base = if key_cfg.api_base.trim().is_empty() {
+            &cfg.openai_api_base
+        } else {
+            &key_cfg.api_base
+        };
+        let step_start = Instant::now();
+        match openai_upstream::synthesize(
+            &state.http,
+            base,
+            &key_cfg.api_key,
+            &model,
+            &req.input,
+            &voice_name,
+            req.speed,
+            format,
+        )
+        .await
+        {
+            Ok(audio) => {
+                state.store.record_openai_spend(
+                    &current_month,
+                    &key_cfg.name,
+                    audio.charge.cost_usd,
+                    audio.charge.input_tokens,
+                    audio.charge.output_tokens,
+                );
+                let total_ms = ctx.started.elapsed().as_millis() as u64;
+                ctx.trace.push(trace_step(
+                    "tts",
+                    "openai",
+                    Some(&key_cfg.name),
+                    "ok",
+                    &format!("model={model} voice={voice_name} format={format}"),
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                let fallback_used = is_fallback || (attempt_in_provider && ctx.rate_limited);
+                let provider = format!("openai:{}", key_cfg.name);
+                state.store.record_request(NewRequestLog {
+                    kind: "tts".into(),
+                    status_code: 200,
+                    provider: provider.clone(),
+                    key_name: Some(key_cfg.name.clone()),
+                    requested_model: requested_model.clone(),
+                    resolved_model: Some(model.clone()),
+                    voice: Some(voice_name.clone()),
+                    format: Some(format.to_string()),
+                    latency_ms: total_ms,
+                    input_tokens: audio.charge.input_tokens,
+                    output_tokens: audio.charge.output_tokens,
+                    cost_usd: audio.charge.cost_usd,
+                    fallback_used,
+                    rate_limited: ctx.rate_limited,
+                    error_msg: None,
+                    trace_json: Some(json!(ctx.trace).to_string()),
+                });
+                tracing::info!(
+                    key = %key_cfg.name,
+                    model = %model,
+                    voice = %voice_name,
+                    cost_usd = audio.charge.cost_usd,
+                    bytes = audio.bytes.len(),
+                    "speech served by openai"
+                );
+                return Some(Ok(TtsOutcome {
+                    bytes: audio.bytes,
+                    content_type: audio.content_type,
+                    provider,
+                    resolved_model: model,
+                    latency_ms: total_ms,
+                    cost_usd: audio.charge.cost_usd,
+                    fallback_used,
+                }));
+            }
+            Err(openai_upstream::OpenAiError::QuotaDepleted(msg)) => {
+                tracing::warn!(key = %key_cfg.name, error = %msg, "OpenAI key depleted, marking exhausted");
+                state
+                    .store
+                    .mark_openai_key_exhausted(&current_month, &key_cfg.name);
+                ctx.trace.push(trace_step(
+                    "tts",
+                    "openai",
+                    Some(&key_cfg.name),
+                    "quota_depleted",
+                    &msg,
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                ctx.last_err = Some(msg);
+            }
+            Err(openai_upstream::OpenAiError::Upstream(msg)) => {
+                if msg.contains("HTTP 429") {
+                    ctx.rate_limited = true;
+                }
+                tracing::warn!(key = %key_cfg.name, error = %msg, "OpenAI TTS failed");
+                ctx.trace.push(trace_step(
+                    "tts",
+                    "openai",
+                    Some(&key_cfg.name),
+                    if msg.contains("HTTP 429") { "rate_limited" } else { "error" },
+                    &msg,
+                    step_start.elapsed().as_millis() as u64,
+                ));
+                ctx.last_err = Some(msg);
+                ctx.last_status = Some(StatusCode::BAD_GATEWAY);
+            }
         }
     }
-
-    let allow_minimax_fallback = force_minimax || (!force_gemini && cfg.fallback_enabled);
-    if !allow_minimax_fallback {
-        let status = if all_gemini_exhausted {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::BAD_GATEWAY
-        };
-        let msg = last_gemini_err.unwrap_or_else(|| {
-            "Gemini keys unavailable and automatic fallback is disabled".to_string()
-        });
-        state.store.record_request(NewRequestLog {
-            kind: "tts".into(),
-            status_code: status.as_u16(),
-            provider: "none".into(),
-            key_name: None,
-            requested_model,
-            resolved_model: Some(cfg.gemini_tts_model.clone()),
-            voice: req.voice.clone(),
-            format: Some(format),
-            latency_ms: started.elapsed().as_millis() as u64,
-            input_tokens: 0,
-            output_tokens: 0,
-            cost_usd: 0.0,
-            fallback_used: false,
-            rate_limited,
-            error_msg: Some(msg.clone()),
-            trace_json: Some(json!(trace).to_string()),
-        });
-        return Err((status, msg));
+    if attempt_in_provider && state.store.eligible_openai_keys(est, &current_month).is_empty() {
+        ctx.all_exhausted = true;
     }
+    None
+}
 
-    let Some(minimax_key) = cfg.minimax_api_key.as_deref() else {
-        let status = if all_gemini_exhausted {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::BAD_GATEWAY
-        };
-        let msg = last_gemini_err.unwrap_or_else(|| {
-            "Gemini monthly credit cap reached and no MiniMax fallback configured".to_string()
-        });
-        state.store.record_request(NewRequestLog {
-            kind: "tts".into(),
-            status_code: status.as_u16(),
-            provider: "none".into(),
-            key_name: None,
-            requested_model,
-            resolved_model: None,
-            voice: req.voice.clone(),
-            format: Some(format),
-            latency_ms: started.elapsed().as_millis() as u64,
-            input_tokens: 0,
-            output_tokens: 0,
-            cost_usd: 0.0,
-            fallback_used: false,
-            rate_limited,
-            error_msg: Some(msg.clone()),
-            trace_json: Some(json!(trace).to_string()),
-        });
-        return Err((status, msg));
-    };
-
-    let fallback_used = !force_minimax;
+async fn try_minimax_tts(
+    state: &AppState,
+    cfg: &RuntimeConfig,
+    req: &TtsRequest,
+    format: &str,
+    requested_model: &Option<String>,
+    is_fallback: bool,
+    ctx: &mut ProviderRunCtx,
+) -> Option<Result<TtsOutcome, (StatusCode, String)>> {
+    let minimax_key = cfg.minimax_api_key.as_deref()?;
     let resolved_mm_voice = normalize_voice(req.voice.as_deref(), &cfg.minimax_default_voice);
     let step_start = Instant::now();
-    match speech_minimax(&state.http, &cfg, minimax_key, &req, &format).await {
+    match speech_minimax(&state.http, cfg, minimax_key, req, format).await {
         Ok((bytes, ct)) => {
-            let total_ms = started.elapsed().as_millis() as u64;
-            trace.push(trace_step(
+            let total_ms = ctx.started.elapsed().as_millis() as u64;
+            ctx.trace.push(trace_step(
                 "tts",
                 "minimax",
                 None,
@@ -1254,31 +1742,31 @@ pub(crate) async fn execute_tts(
                 status_code: 200,
                 provider: "minimax".into(),
                 key_name: None,
-                requested_model,
+                requested_model: requested_model.clone(),
                 resolved_model: Some(cfg.minimax_tts_model.clone()),
                 voice: Some(resolved_mm_voice),
-                format: Some(format),
+                format: Some(format.to_string()),
                 latency_ms: total_ms,
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_usd: 0.0,
-                fallback_used,
-                rate_limited,
+                fallback_used: is_fallback,
+                rate_limited: ctx.rate_limited,
                 error_msg: None,
-                trace_json: Some(json!(trace).to_string()),
+                trace_json: Some(json!(ctx.trace).to_string()),
             });
-            Ok(TtsOutcome {
+            Some(Ok(TtsOutcome {
                 bytes,
                 content_type: ct,
                 provider: "minimax".into(),
                 resolved_model: cfg.minimax_tts_model.clone(),
                 latency_ms: total_ms,
                 cost_usd: 0.0,
-                fallback_used,
-            })
+                fallback_used: is_fallback,
+            }))
         }
         Err((status, msg)) => {
-            trace.push(trace_step(
+            ctx.trace.push(trace_step(
                 "tts",
                 "minimax",
                 None,
@@ -1286,25 +1774,9 @@ pub(crate) async fn execute_tts(
                 &msg,
                 step_start.elapsed().as_millis() as u64,
             ));
-            state.store.record_request(NewRequestLog {
-                kind: "tts".into(),
-                status_code: status.as_u16(),
-                provider: "minimax".into(),
-                key_name: None,
-                requested_model,
-                resolved_model: Some(cfg.minimax_tts_model.clone()),
-                voice: Some(resolved_mm_voice),
-                format: Some(format),
-                latency_ms: started.elapsed().as_millis() as u64,
-                input_tokens: 0,
-                output_tokens: 0,
-                cost_usd: 0.0,
-                fallback_used,
-                rate_limited,
-                error_msg: Some(msg.clone()),
-                trace_json: Some(json!(trace).to_string()),
-            });
-            Err((status, msg))
+            ctx.last_err = Some(msg);
+            ctx.last_status = Some(status);
+            None
         }
     }
 }
@@ -1431,6 +1903,12 @@ mod tests {
             gemini_tts_model: "gemini-3.8-flash-tts".into(),
             gemini_stt_model: "gemini-3.8-flash".into(),
             gemini_default_voice: "Aoede".into(),
+            openai_keys: Vec::new(),
+            openai_api_base: "http://127.0.0.1:1".into(),
+            openai_tts_model: "gpt-4o-mini-tts".into(),
+            openai_stt_model: "gpt-4o-mini-transcribe".into(),
+            openai_default_voice: "coral".into(),
+            routing_order: "gemini,minimax,openai".into(),
             minimax_api_key: Some("k".into()),
             minimax_api_base: "http://127.0.0.1:1".into(),
             minimax_stt_model: "asr-1.0".into(),
@@ -2482,5 +2960,332 @@ mod tests {
         .unwrap();
         assert_eq!(qv["keys"][0]["name"], "pro");
         assert_eq!(qv["keys"][1]["name"], "ultra");
+    }
+
+    #[tokio::test]
+    async fn models_endpoint_requires_auth_and_lists_all_providers() {
+        let state = test_state();
+        let app = router(state);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let authed = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&authed.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["object"], "list");
+        let ids: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"tts-1"));
+        assert!(ids.contains(&"whisper-1"));
+        assert!(ids.contains(&"gpt-4o-mini-tts"));
+        assert!(ids.contains(&"gemini-3.8-flash-tts"));
+        assert!(ids.contains(&"speech-2.8-turbo"));
+    }
+
+    #[tokio::test]
+    async fn openai_tts_stt_rollover_rate_limit_and_routing_order() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let speech_calls = Arc::new(AtomicUsize::new(0));
+        let speech_calls_srv = Arc::clone(&speech_calls);
+
+        let upstream = Router::new()
+            .route(
+                "/v1/audio/speech",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let calls = Arc::clone(&speech_calls_srv);
+                    async move {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth == "Bearer sk-oai-1" {
+                            (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                Json(json!({
+                                    "error": {
+                                        "message": "You exceeded your current quota, check billing",
+                                        "type": "insufficient_quota",
+                                        "code": "insufficient_quota"
+                                    }
+                                })),
+                            )
+                                .into_response()
+                        } else if auth == "Bearer sk-oai-2" {
+                            if body["input"] == "trigger-429" {
+                                (
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    Json(json!({
+                                        "error": {
+                                            "message": "Rate limit reached for requests per min",
+                                            "type": "rate_limit_exceeded",
+                                            "code": "rate_limit_exceeded"
+                                        }
+                                    })),
+                                )
+                                    .into_response()
+                            } else {
+                                assert_eq!(body["voice"], "coral");
+                                (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "audio/mpeg")],
+                                    Bytes::from_static(b"OAI_MP3"),
+                                )
+                                    .into_response()
+                            }
+                        } else {
+                            (StatusCode::UNAUTHORIZED, "bad key").into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/audio/transcriptions",
+                post(|headers: HeaderMap, mut mp: Multipart| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert_eq!(auth, "Bearer sk-oai-2");
+                    let mut got_model = None;
+                    while let Some(f) = mp.next_field().await.unwrap() {
+                        if f.name() == Some("model") {
+                            got_model = Some(f.text().await.unwrap());
+                        }
+                    }
+                    assert_eq!(got_model.as_deref(), Some("gpt-4o-mini-transcribe"));
+                    Json(json!({
+                        "text": "openai 语音识别成功",
+                        "usage": { "type": "tokens", "input_tokens": 120, "output_tokens": 25 }
+                    }))
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let state = test_state_with_keys(vec![GeminiKeyConfig {
+            name: "gem1".into(),
+            api_key: "AIzaGem1".into(),
+            monthly_limit_usd: 20.0,
+        }]);
+        state
+            .store
+            .update_settings(SettingsPatch {
+                openai_api_base: Some(format!("http://{addr}/v1")),
+                minimax_api_key: None,
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .store
+            .create_openai_key("oai-1", "sk-oai-1", "", 10.0, true)
+            .unwrap();
+        state
+            .store
+            .create_openai_key("oai-2", "sk-oai-2", "", 15.0, true)
+            .unwrap();
+
+        let app = router(state.clone());
+
+        // 1. Explicit gpt-4o-mini-tts bypasses Gemini & maps Gemini voice "Aoede" -> "coral";
+        //    oai-1 returns insufficient_quota (marked exhausted) -> rolls over to oai-2.
+        let r1 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o-mini-tts","voice":"Aoede","input":"hello world","response_format":"mp3"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.headers().get(PROVIDER_HEADER).unwrap(), "openai:oai-2");
+        assert_eq!(speech_calls.load(Ordering::Relaxed), 2);
+
+        let keys = state.store.list_openai_keys_with_usage();
+        assert!(keys.iter().find(|k| k.name == "oai-1").unwrap().exhausted);
+        let k2 = keys.iter().find(|k| k.name == "oai-2").unwrap();
+        assert!(!k2.exhausted);
+        assert!(k2.spent_usd > 0.0);
+
+        // 2. Transient 429 rate_limit_exceeded on oai-2 must NOT mark oai-2 exhausted
+        let r2 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"openai/tts-1","input":"trigger-429","response_format":"mp3"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::BAD_GATEWAY);
+        let keys_after_429 = state.store.list_openai_keys_with_usage();
+        assert!(!keys_after_429.iter().find(|k| k.name == "oai-2").unwrap().exhausted);
+
+        // 3. Hot-reload routing_order = "openai,gemini,minimax" -> default whisper-1 routes directly to OpenAI
+        state
+            .store
+            .update_settings(SettingsPatch {
+                routing_order: Some(vec!["openai".into(), "gemini".into(), "minimax".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let stt_body = "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFxxxx\r\n--B--\r\n";
+        let r3 = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/transcriptions")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "multipart/form-data; boundary=B")
+                    .body(Body::from(stt_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(r3.headers().get(PROVIDER_HEADER).unwrap(), "openai:oai-2");
+        let v: Value = serde_json::from_slice(&r3.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(v["text"], "openai 语音识别成功");
+    }
+
+    #[tokio::test]
+    async fn admin_openai_keys_crud_reorder_and_quota_visibility() {
+        let state = test_state();
+        let admin_app = admin_router(state.clone(), None);
+
+        let login = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"password":"admin-secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let created1 = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/openai-keys")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"name":"official","api_key":"sk-proj-secret-9999","api_base":"","monthly_limit_usd":30.0,"enabled":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created1.status(), StatusCode::CREATED);
+        let c1_bytes = created1.into_body().collect().await.unwrap().to_bytes();
+        let c1_text = std::str::from_utf8(&c1_bytes).unwrap();
+        assert!(!c1_text.contains("sk-proj-secret-9999"));
+        let c1_json: Value = serde_json::from_slice(&c1_bytes).unwrap();
+        let id1 = c1_json["key"]["id"].as_i64().unwrap();
+
+        let created2 = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/openai-keys")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"name":"relay","api_key":"sk-relay-secret-8888","api_base":"https://relay.example.com/v1","monthly_limit_usd":15.0,"enabled":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created2.status(), StatusCode::CREATED);
+        let c2_json: Value =
+            serde_json::from_slice(&created2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id2 = c2_json["key"]["id"].as_i64().unwrap();
+
+        let reorder = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/openai-keys/reorder")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "ids": [id2, id1] }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reorder.status(), StatusCode::OK);
+
+        let quota = router(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/quota")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let qv: Value =
+            serde_json::from_slice(&quota.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(qv["openai_keys"][0]["name"], "relay");
+        assert_eq!(qv["openai_keys"][1]["name"], "official");
     }
 }

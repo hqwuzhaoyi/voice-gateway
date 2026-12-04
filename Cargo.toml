@@ -1,6 +1,6 @@
 [package]
 name = "voice-gateway"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "OpenAI-compatible speech endpoints (/v1/audio/transcriptions, /v1/audio/speech) backed by Gemini (with monthly credit caps) and MiniMax"
 license = "MIT"

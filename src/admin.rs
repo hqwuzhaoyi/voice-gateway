@@ -70,6 +70,17 @@ pub fn admin_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/admin/keys/{id}", put(update_key).delete(delete_key))
         .route("/api/admin/keys/{id}/reset", post(reset_key))
         .route("/api/admin/keys/{id}/test", post(test_key))
+        .route(
+            "/api/admin/openai-keys",
+            get(list_openai_keys).post(create_openai_key),
+        )
+        .route("/api/admin/openai-keys/reorder", put(reorder_openai_keys))
+        .route(
+            "/api/admin/openai-keys/{id}",
+            put(update_openai_key).delete(delete_openai_key),
+        )
+        .route("/api/admin/openai-keys/{id}/reset", post(reset_openai_key))
+        .route("/api/admin/openai-keys/{id}/test", post(test_openai_key))
         .route("/api/admin/ledger/reset", post(reset_ledger))
         .route("/api/admin/settings", get(get_settings).put(put_settings))
         .route("/api/admin/minimax/test", post(test_minimax))
@@ -403,6 +414,165 @@ async fn test_key(
     }
 }
 
+async fn list_openai_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "keys": state.store.list_openai_keys_with_usage() })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateOpenAiKeyReq {
+    name: String,
+    api_key: String,
+    #[serde(default)]
+    api_base: String,
+    monthly_limit_usd: f64,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+async fn create_openai_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateOpenAiKeyReq>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.create_openai_key(
+        &req.name,
+        &req.api_key,
+        &req.api_base,
+        req.monthly_limit_usd,
+        req.enabled,
+    ) {
+        Ok(k) => (StatusCode::CREATED, Json(json!({ "key": k }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateOpenAiKeyReq {
+    name: Option<String>,
+    api_key: Option<String>,
+    api_base: Option<String>,
+    monthly_limit_usd: Option<f64>,
+    enabled: Option<bool>,
+}
+
+async fn update_openai_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<UpdateOpenAiKeyReq>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.update_openai_key(
+        id,
+        req.name,
+        req.api_key,
+        req.api_base,
+        req.monthly_limit_usd,
+        req.enabled,
+    ) {
+        Ok(k) => (StatusCode::OK, Json(json!({ "key": k }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn delete_openai_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.delete_openai_key(id) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn reorder_openai_keys(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ReorderReq>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.reorder_openai_keys(&req.ids) {
+        Ok(keys) => (StatusCode::OK, Json(json!({ "keys": keys }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn reset_openai_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    req: Option<Json<ResetKeyReq>>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    let clear_spend = req.map(|r| r.clear_spend).unwrap_or(false);
+    match state.store.reset_openai_key_usage(id, clear_spend) {
+        Ok(k) => (StatusCode::OK, Json(json!({ "key": k }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn test_openai_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    let (name, api_key, key_base) = match state.store.get_openai_key_secret(id) {
+        Ok(v) => v,
+        Err(e) => return store_err_response(e),
+    };
+    let cfg = state.store.runtime_config();
+    let effective_base = if key_base.trim().is_empty() {
+        cfg.openai_api_base.clone()
+    } else {
+        key_base
+    };
+    match crate::openai_upstream::probe_key(&state.http, &effective_base, &api_key).await {
+        Ok(latency_ms) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "key": name,
+                "base": effective_base,
+                "latency_ms": latency_ms,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": false,
+                "key": name,
+                "base": effective_base,
+                "error": err,
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn reset_ledger(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_admin_session(&state, &headers) {
         return resp;
@@ -589,7 +759,8 @@ async fn test_stt(
         Err(resp) => return resp,
     };
     let verbose = wants_verbose(&headers, upload.response_format.as_deref());
-    match execute_stt(&state, upload, verbose, None).await {
+    let force_provider = upload.force_provider.clone();
+    match execute_stt(&state, upload, verbose, force_provider.as_deref()).await {
         Ok(outcome) => (
             StatusCode::OK,
             Json(json!({

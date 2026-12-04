@@ -21,6 +21,33 @@ export const GEMINI_FEMALE_VOICES: { value: string; note: string }[] = [
   { value: "Sulafat", note: "温柔质感" },
 ];
 
+export const OPENAI_FEMALE_VOICES: { value: string; note: string }[] = [
+  { value: "coral", note: "推荐 · 温暖自然" },
+  { value: "nova", note: "明快清晰" },
+  { value: "shimmer", note: "柔和细腻" },
+  { value: "sage", note: "沉稳知性" },
+  { value: "marin", note: "自然对话" },
+  { value: "alloy", note: "中性均衡" },
+];
+
+export const PROVIDER_META: Record<
+  "gemini" | "minimax" | "openai",
+  { label: string; desc: string }
+> = {
+  gemini: {
+    label: "Gemini 池",
+    desc: "多 Key 月度限额池（Vertex/AI Studio）",
+  },
+  minimax: {
+    label: "MiniMax",
+    desc: "T2A v2 / ASR 兜底与中文直连",
+  },
+  openai: {
+    label: "OpenAI 池",
+    desc: "官方或 NewAPI 兼容音频接口多 Key 池",
+  },
+};
+
 export function formatUsd(v: number, digits = 2): string {
   if (!Number.isFinite(v)) return "$0.00";
   if (v > 0 && v < 0.01 && digits === 2) {
