@@ -9,8 +9,9 @@ import { Button } from "@/components/motion/button/base";
 import { DigitSwap } from "@/components/motion/digit-swap";
 import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import type { OverviewData, RequestLogItem } from "@/lib/api";
+import { useAppI18n } from "@/lib/app-i18n";
 import { cn } from "@/lib/utils";
-import { PROVIDER_META, type TabId, formatTs, formatUsd } from "../types";
+import { getProviderMeta, type TabId, formatTs, formatUsd } from "../types";
 
 interface OverviewViewProps {
   data: OverviewData;
@@ -19,20 +20,22 @@ interface OverviewViewProps {
   onOpenAddKey: () => void;
 }
 
-const HEALTH_STATUSES = [
-  { id: "operational", label: "正常", color: "var(--status-ok-fg)" },
-  { id: "degraded", label: "429 / 回退", color: "var(--status-warn-fg)" },
-  { id: "outage", label: "异常", color: "var(--status-err-fg)" },
-  { id: "unknown", label: "无流量", color: "var(--muted-foreground)" },
-];
-
 export function OverviewView({
   data,
   onNavigate,
   onSelectLog,
   onOpenAddKey,
 }: OverviewViewProps) {
+  const { lang, tr } = useAppI18n();
+  const providerMeta = getProviderMeta(lang);
   const [chartMetric, setChartMetric] = useState<"cost" | "requests">("cost");
+
+  const healthStatuses = [
+    { id: "operational", label: tr("正常", "Healthy"), color: "var(--status-ok-fg)" },
+    { id: "degraded", label: tr("429 / 回退", "429 / Fallback"), color: "var(--status-warn-fg)" },
+    { id: "outage", label: tr("异常", "Error"), color: "var(--status-err-fg)" },
+    { id: "unknown", label: tr("无流量", "No traffic"), color: "var(--muted-foreground)" },
+  ];
 
   const geminiSpent = data.month_spent_usd ?? 0;
   const openaiSpent = data.openai_month_spent_usd ?? 0;
@@ -63,7 +66,7 @@ export function OverviewView({
       ? [
           {
             id: "spent",
-            name: "总计费消耗 (USD)",
+            name: tr("总计费消耗 (USD)", "Total Spend (USD)"),
             color: "var(--chart-bar)",
             values: data.daily_series.map((d) => d.spent_usd),
           },
@@ -71,7 +74,7 @@ export function OverviewView({
       : [
           {
             id: "gemini",
-            name: "Gemini 请求",
+            name: tr("Gemini 请求", "Gemini Requests"),
             color: "var(--chart-bar)",
             values: data.daily_series.map((d) => d.gemini_requests),
           },
@@ -83,13 +86,13 @@ export function OverviewView({
           },
           {
             id: "openai",
-            name: "OpenAI 请求",
+            name: tr("OpenAI 请求", "OpenAI Requests"),
             color: "var(--status-ok-fg)",
             values: data.daily_series.map((d) => d.openai_requests ?? 0),
           },
           {
             id: "xiaomi_mimo",
-            name: "小米 MiMo",
+            name: tr("小米 MiMo", "Xiaomi MiMo"),
             color: "var(--status-warn-fg)",
             values: data.daily_series.map((d) => d.xiaomi_mimo_requests ?? 0),
           },
@@ -112,8 +115,11 @@ export function OverviewView({
       status,
       description:
         d.requests === 0
-          ? "当日无调用"
-          : `${d.requests} 次请求 · 429: ${d.rate_limits} · 回退: ${d.fallbacks} · 失败: ${d.errors}`,
+          ? tr("当日无调用", "No requests")
+          : tr(
+              `${d.requests} 次请求 · 429: ${d.rate_limits} · 回退: ${d.fallbacks} · 失败: ${d.errors}`,
+              `${d.requests} reqs · 429: ${d.rate_limits} · Fallback: ${d.fallbacks} · Errors: ${d.errors}`,
+            ),
     };
   });
 
@@ -122,7 +128,9 @@ export function OverviewView({
       {/* KPI Row */}
       <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
         <div className="rounded-[10px] border border-border bg-card p-4">
-          <div className="text-xs text-muted-foreground">本月额度消耗 ({data.month})</div>
+          <div className="text-xs text-muted-foreground">
+            {tr(`本月额度消耗 (${data.month})`, `Monthly Spend (${data.month})`)}
+          </div>
           <div className="mt-1.5 flex items-baseline gap-1.5 tabular">
             <DigitSwap
               value={formatUsd(combinedSpentUsd)}
@@ -144,18 +152,23 @@ export function OverviewView({
           <div className="mt-1.5 text-[11px] text-muted-foreground tabular truncate">
             {poolParts.length > 0
               ? poolParts.join(" · ")
-              : `已用 ${budgetPct.toFixed(1)}% · ${data.pricing_year} 费率生效`}
+              : tr(
+                  `已用 ${budgetPct.toFixed(1)}% · ${data.pricing_year} 费率生效`,
+                  `Used ${budgetPct.toFixed(1)}% · ${data.pricing_year} pricing`,
+                )}
           </div>
         </div>
 
         <div className="rounded-[10px] border border-border bg-card p-4">
-          <div className="text-xs text-muted-foreground">24h 调用量</div>
+          <div className="text-xs text-muted-foreground">
+            {tr("24h 调用量", "24h Requests")}
+          </div>
           <div className="mt-1.5 flex items-baseline gap-2 tabular">
             <DigitSwap
               value={data.calls_24h}
               className="text-2xl font-semibold tracking-tight text-foreground"
             />
-            <span className="text-xs text-muted-foreground">次</span>
+            <span className="text-xs text-muted-foreground">{tr("次", "calls")}</span>
           </div>
           <div className="mt-4 flex items-center gap-2.5 text-xs text-muted-foreground mono tabular">
             <span>TTS {data.tts_24h}</span>
@@ -167,7 +180,9 @@ export function OverviewView({
         </div>
 
         <div className="rounded-[10px] border border-border bg-card p-4">
-          <div className="text-xs text-muted-foreground">24h P95 延迟</div>
+          <div className="text-xs text-muted-foreground">
+            {tr("24h P95 延迟", "24h P95 Latency")}
+          </div>
           <div className="mt-1.5 flex items-baseline gap-1.5 tabular">
             <DigitSwap
               value={data.p95_latency_ms}
@@ -181,18 +196,24 @@ export function OverviewView({
         </div>
 
         <div className="rounded-[10px] border border-border bg-card p-4">
-          <div className="text-xs text-muted-foreground">24h 回退 & 限流</div>
+          <div className="text-xs text-muted-foreground">
+            {tr("24h 回退 & 限流", "24h Fallback & 429")}
+          </div>
           <div className="mt-1.5 flex items-baseline gap-2 tabular">
             <DigitSwap
               value={`${(data.fallback_rate * 100).toFixed(1)}%`}
               className="text-2xl font-semibold tracking-tight text-foreground"
             />
-            <span className="text-xs text-muted-foreground">回退率</span>
+            <span className="text-xs text-muted-foreground">
+              {tr("回退率", "fallback")}
+            </span>
           </div>
           <div className="mt-4 flex items-center gap-3 text-xs text-muted-foreground mono tabular">
             <span>429: {data.rate_limits_24h}</span>
             <span>·</span>
-            <span>失败: {data.errors_24h}</span>
+            <span>
+              {tr("失败", "Errors")}: {data.errors_24h}
+            </span>
           </div>
         </div>
       </section>
@@ -202,8 +223,15 @@ export function OverviewView({
         <div className="lg:col-span-2 rounded-[10px] border border-border bg-card p-4 flex flex-col justify-between">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div>
-              <h2 className="text-sm font-semibold text-foreground">14 天趋势</h2>
-              <p className="text-xs text-muted-foreground">按 UTC 自然日统计每日消费与路由分布</p>
+              <h2 className="text-sm font-semibold text-foreground">
+                {tr("14 天趋势", "14-Day Trend")}
+              </h2>
+              <p className="text-xs text-muted-foreground">
+                {tr(
+                  "按 UTC 自然日统计每日消费与路由分布",
+                  "Daily UTC spend and routing distribution",
+                )}
+              </p>
             </div>
             <Tabs
               value={chartMetric}
@@ -213,10 +241,10 @@ export function OverviewView({
             >
               <TabsList className="h-8">
                 <TabsTrigger value="cost" className="text-xs px-2.5 py-1">
-                  费用 USD
+                  {tr("费用 USD", "Spend USD")}
                 </TabsTrigger>
                 <TabsTrigger value="requests" className="text-xs px-2.5 py-1">
-                  请求数
+                  {tr("请求数", "Requests")}
                 </TabsTrigger>
               </TabsList>
             </Tabs>
@@ -226,12 +254,16 @@ export function OverviewView({
             series={barSeries}
             categories={categories}
             layout={chartMetric === "requests" ? "stacked" : "grouped"}
-            label="14 天趋势图"
-            formatValue={(v) => (chartMetric === "cost" ? `$${v.toFixed(4)}` : `${v} 次`)}
+            label={tr("14 天趋势图", "14-Day Trend Chart")}
+            formatValue={(v) =>
+              chartMetric === "cost"
+                ? `$${v.toFixed(4)}`
+                : tr(`${v} 次`, `${v} reqs`)
+            }
             formatTick={(v) => (chartMetric === "cost" ? `$${v.toFixed(2)}` : `${v}`)}
             labels={{
-              total: "合计",
-              noData: "暂无数据",
+              total: tr("合计", "Total"),
+              noData: tr("暂无数据", "No data"),
             }}
           />
         </div>
@@ -240,7 +272,9 @@ export function OverviewView({
         <div className="rounded-[10px] border border-border bg-card p-4 flex flex-col justify-between gap-4">
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-foreground">通道与健康度</h2>
+              <h2 className="text-sm font-semibold text-foreground">
+                {tr("通道与健康度", "Channels & Health")}
+              </h2>
               <Button
                 variant="outline"
                 size="sm"
@@ -249,20 +283,22 @@ export function OverviewView({
                 className="h-7 px-2.5 rounded-[7px] text-xs"
               >
                 <Plus className="h-3.5 w-3.5" />
-                添加通道
+                {tr("添加通道", "Add Channel")}
               </Button>
             </div>
 
             <StatusBar
               data={statusData}
-              statuses={HEALTH_STATUSES}
-              label="近 14 日服务状态"
+              statuses={healthStatuses}
+              label={tr("近 14 日服务状态", "14-Day Service Status")}
               className="space-y-2"
             />
 
             <div className="pt-2 space-y-2.5 border-t border-border">
               <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
-                <span className="text-muted-foreground">默认链路</span>
+                <span className="text-muted-foreground">
+                  {tr("默认链路", "Default Chain")}
+                </span>
                 <div className="flex flex-wrap items-center gap-1 mono text-[11px]">
                   {(data.routing_order?.length
                     ? data.routing_order
@@ -271,7 +307,7 @@ export function OverviewView({
                     <span key={p} className="inline-flex items-center gap-1">
                       {idx > 0 ? <span className="text-muted-foreground">→</span> : null}
                       <span className="px-1.5 py-0.5 rounded bg-muted text-foreground">
-                        {PROVIDER_META[p as keyof typeof PROVIDER_META]?.short ?? p}
+                        {providerMeta[p as keyof typeof providerMeta]?.short ?? p}
                       </span>
                     </span>
                   ))}
@@ -280,7 +316,10 @@ export function OverviewView({
 
               {(data.channels ?? []).length === 0 ? (
                 <p className="text-xs text-muted-foreground py-1">
-                  尚未配置任何上游协议通道。
+                  {tr(
+                    "尚未配置任何上游协议通道。",
+                    "No upstream channels configured yet.",
+                  )}
                 </p>
               ) : (
                 data.channels.map((ch) => {
@@ -288,7 +327,7 @@ export function OverviewView({
                   const pct = hasCap
                     ? Math.min(100, (ch.spent_usd / ch.monthly_limit_usd) * 100)
                     : 100;
-                  const meta = PROVIDER_META[ch.protocol];
+                  const meta = providerMeta[ch.protocol];
                   return (
                     <div key={ch.id} className="space-y-1">
                       <div className="flex items-center justify-between gap-2 text-xs">
@@ -306,7 +345,7 @@ export function OverviewView({
                         <span className="mono tabular text-[11px] text-muted-foreground shrink-0">
                           {hasCap
                             ? `${formatUsd(ch.spent_usd)} / ${formatUsd(ch.monthly_limit_usd)}`
-                            : `${formatUsd(ch.spent_usd)} · 无封顶 (${ch.requests})`}
+                            : `${formatUsd(ch.spent_usd)} · ${tr("无封顶", "Uncapped")} (${ch.requests})`}
                         </span>
                       </div>
                       <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
@@ -330,7 +369,9 @@ export function OverviewView({
               )}
 
               <div className="pt-2 border-t border-border flex items-center justify-between text-xs">
-                <span className="text-muted-foreground">自动跨协议回退</span>
+                <span className="text-muted-foreground">
+                  {tr("自动跨协议回退", "Cross-Protocol Fallback")}
+                </span>
                 <AnimatedBadge
                   size="sm"
                   status={
@@ -342,10 +383,13 @@ export function OverviewView({
                   }
                 >
                   {(data.total_active_channels ?? 0) === 0
-                    ? "无可用通道"
+                    ? tr("无可用通道", "No Active Channels")
                     : data.fallback_enabled
-                      ? `就绪 (${data.total_active_channels}/${data.total_channels})`
-                      : "已暂停"}
+                      ? tr(
+                          `就绪 (${data.total_active_channels}/${data.total_channels})`,
+                          `Ready (${data.total_active_channels}/${data.total_channels})`,
+                        )
+                      : tr("已暂停", "Paused")}
                 </AnimatedBadge>
               </div>
             </div>
@@ -356,7 +400,7 @@ export function OverviewView({
             onClick={() => onNavigate("providers")}
             className="inline-flex items-center justify-between w-full px-3 h-8 rounded-[8px] border border-border bg-background hover:bg-muted/60 text-xs text-foreground transition-colors cursor-pointer"
           >
-            <span>管理优先级与额度上限</span>
+            <span>{tr("管理优先级与额度上限", "Manage Priority & Caps")}</span>
             <ArrowRight className="h-3.5 w-3.5 text-muted-foreground" />
           </button>
         </div>
@@ -366,8 +410,15 @@ export function OverviewView({
       <section className="rounded-[10px] border border-border bg-card overflow-hidden">
         <div className="flex items-center justify-between px-4 py-3 border-b border-border">
           <div>
-            <h2 className="text-sm font-semibold text-foreground">最近调用</h2>
-            <p className="text-xs text-muted-foreground">点击任意记录查看完整路由决策轨迹</p>
+            <h2 className="text-sm font-semibold text-foreground">
+              {tr("最近调用", "Recent Requests")}
+            </h2>
+            <p className="text-xs text-muted-foreground">
+              {tr(
+                "点击任意记录查看完整路由决策轨迹",
+                "Click any row to inspect the full routing trace",
+              )}
+            </p>
           </div>
           <Button
             variant="ghost"
@@ -376,14 +427,17 @@ export function OverviewView({
             onClick={() => onNavigate("logs")}
             className="h-8 px-2.5 rounded-[8px] text-xs"
           >
-            全部流水
+            {tr("全部流水", "View All")}
             <ArrowRight className="h-3.5 w-3.5" />
           </Button>
         </div>
 
         {data.recent_logs.length === 0 ? (
           <div className="px-4 py-8 text-center text-xs text-muted-foreground">
-            暂无调用记录。去「路由与试听」合成一条语音，即可实时看到请求记录。
+            {tr(
+              "暂无调用记录。去「供应商 Provider」试听台合成一条语音，即可实时看到请求记录。",
+              "No requests yet. Synthesize a clip in Providers sandbox to see live telemetry.",
+            )}
           </div>
         ) : (
           <div className="divide-y divide-border">
@@ -413,7 +467,7 @@ export function OverviewView({
                 <div className="flex items-center gap-3 shrink-0">
                   {log.fallback_used ? (
                     <AnimatedBadge size="sm" status="warning">
-                      回退
+                      {tr("回退", "Fallback")}
                     </AnimatedBadge>
                   ) : log.status_code >= 400 ? (
                     <AnimatedBadge size="sm" status="danger">

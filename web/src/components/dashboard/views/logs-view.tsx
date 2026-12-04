@@ -19,6 +19,7 @@ import {
   SelectValue,
 } from "@/components/motion/select";
 import { api, type RequestLogItem } from "@/lib/api";
+import { useAppI18n } from "@/lib/app-i18n";
 import { formatTs, formatUsd } from "../types";
 
 interface LogsViewProps {
@@ -30,6 +31,7 @@ const columnHelper = createColumnHelper<RequestLogItem>();
 const PAGE_SIZE = 25;
 
 export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
+  const { tr } = useAppI18n();
   const [kind, setKind] = useState("all");
   const [provider, setProvider] = useState("all");
   const [status, setStatus] = useState("all");
@@ -73,7 +75,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
   const columns = useMemo(
     () => [
       columnHelper.accessor("ts", {
-        header: "时间",
+        header: tr("时间", "Time"),
         cell: (ctx) => (
           <span className="mono text-xs text-muted-foreground whitespace-nowrap">
             {formatTs(ctx.getValue())}
@@ -81,7 +83,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
         ),
       }),
       columnHelper.accessor("kind", {
-        header: "类型",
+        header: tr("类型", "Type"),
         cell: (ctx) => (
           <span className="mono text-[11px] uppercase px-1.5 py-0.5 rounded bg-muted text-foreground">
             {ctx.getValue()}
@@ -90,7 +92,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
       }),
       columnHelper.display({
         id: "model_voice",
-        header: "模型 / 音色",
+        header: tr("模型 / 音色", "Model / Voice"),
         cell: (ctx) => {
           const row = ctx.row.original;
           return (
@@ -106,7 +108,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
         },
       }),
       columnHelper.accessor("provider", {
-        header: "命中通道",
+        header: tr("命中通道", "Channel"),
         cell: (ctx) => (
           <span className="mono text-xs font-medium text-foreground">
             {ctx.getValue()}
@@ -115,27 +117,27 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
       }),
       columnHelper.display({
         id: "status_badge",
-        header: "状态",
+        header: tr("状态", "Status"),
         cell: (ctx) => {
           const row = ctx.row.original;
           if (row.status_code >= 400) {
             return (
               <AnimatedBadge size="sm" status="danger">
-                失败 {row.status_code}
+                {tr(`失败 ${row.status_code}`, `Error ${row.status_code}`)}
               </AnimatedBadge>
             );
           }
           if (row.fallback_used) {
             return (
               <AnimatedBadge size="sm" status="warning">
-                回退
+                {tr("回退", "Fallback")}
               </AnimatedBadge>
             );
           }
           if (row.rate_limited) {
             return (
               <AnimatedBadge size="sm" status="warning">
-                429 重试成功
+                {tr("429 重试成功", "429 Recovered")}
               </AnimatedBadge>
             );
           }
@@ -147,7 +149,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
         },
       }),
       columnHelper.accessor("latency_ms", {
-        header: "耗时",
+        header: tr("耗时", "Latency"),
         cell: (ctx) => (
           <span className="mono tabular text-xs text-muted-foreground">
             {ctx.getValue()} ms
@@ -155,7 +157,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
         ),
       }),
       columnHelper.accessor("cost_usd", {
-        header: "费用",
+        header: tr("费用", "Cost"),
         cell: (ctx) => (
           <span className="mono tabular text-xs text-foreground">
             {formatUsd(ctx.getValue(), 6)}
@@ -163,7 +165,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
         ),
       }),
     ],
-    [],
+    [tr],
   );
 
   const table = useReactTable({
@@ -191,9 +193,9 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">全部类型</SelectItem>
-              <SelectItem value="tts">TTS 合成</SelectItem>
-              <SelectItem value="stt">STT 识别</SelectItem>
+              <SelectItem value="all">{tr("全部类型", "All Types")}</SelectItem>
+              <SelectItem value="tts">{tr("TTS 合成", "TTS")}</SelectItem>
+              <SelectItem value="stt">{tr("STT 识别", "STT")}</SelectItem>
               <SelectItem value="realtime">Realtime WS</SelectItem>
             </SelectContent>
           </Select>
@@ -211,11 +213,11 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">全部通道</SelectItem>
+              <SelectItem value="all">{tr("全部通道", "All Channels")}</SelectItem>
               <SelectItem value="gemini">Gemini</SelectItem>
               <SelectItem value="openai">OpenAI</SelectItem>
               <SelectItem value="minimax">MiniMax</SelectItem>
-              <SelectItem value="xiaomi_mimo">小米 MiMo</SelectItem>
+              <SelectItem value="xiaomi_mimo">{tr("小米 MiMo", "Xiaomi MiMo")}</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -232,11 +234,11 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">全部状态</SelectItem>
-              <SelectItem value="ok">成功 (101/2xx)</SelectItem>
-              <SelectItem value="fallback">发生回退</SelectItem>
-              <SelectItem value="429">触发 429</SelectItem>
-              <SelectItem value="error">请求失败</SelectItem>
+              <SelectItem value="all">{tr("全部状态", "All Status")}</SelectItem>
+              <SelectItem value="ok">{tr("成功 (101/2xx)", "Success (101/2xx)")}</SelectItem>
+              <SelectItem value="fallback">{tr("发生回退", "Fallback")}</SelectItem>
+              <SelectItem value="429">{tr("触发 429", "Rate Limited")}</SelectItem>
+              <SelectItem value="error">{tr("请求失败", "Failed")}</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -245,7 +247,10 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
           <Input
             value={query}
             onChange={setQuery}
-            placeholder="搜索模型、音色、Key 名称或错误信息…"
+            placeholder={tr(
+              "搜索模型、音色、Key 名称或错误信息…",
+              "Search model, voice, key name or error…",
+            )}
             leftIcon={<Search className="h-3.5 w-3.5" />}
             classNames={{
               field: "h-8 rounded-[8px] px-2.5 border-border bg-background",
@@ -285,7 +290,12 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
                     colSpan={columns.length}
                     className="px-4 py-10 text-center text-xs text-muted-foreground"
                   >
-                    {loading ? "加载流水中…" : "没有符合筛选条件的调用记录"}
+                    {loading
+                      ? tr("加载流水中…", "Loading logs…")
+                      : tr(
+                          "没有符合筛选条件的调用记录",
+                          "No matching request logs found",
+                        )}
                   </td>
                 </tr>
               ) : (
@@ -310,7 +320,10 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
         {/* Pagination */}
         <div className="px-4 py-2.5 border-t border-border flex items-center justify-between text-xs text-muted-foreground">
           <span className="tabular mono">
-            共 {total} 条 · 第 {page} / {totalPages} 页
+            {tr(
+              `共 ${total} 条 · 第 ${page} / ${totalPages} 页`,
+              `${total} total · Page ${page} / ${totalPages}`,
+            )}
           </span>
           <div className="flex items-center gap-1.5">
             <Button
@@ -322,7 +335,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
               className="h-7 px-2 rounded-[7px] text-xs"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
-              上一页
+              {tr("上一页", "Prev")}
             </Button>
             <Button
               variant="outline"
@@ -332,7 +345,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
               onClick={() => setOffset((o) => o + PAGE_SIZE)}
               className="h-7 px-2 rounded-[7px] text-xs"
             >
-              下一页
+              {tr("下一页", "Next")}
               <ChevronRight className="h-3.5 w-3.5" />
             </Button>
           </div>

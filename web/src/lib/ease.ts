@@ -1,7 +1,3 @@
-// Shared motion tokens. Easing curves mirror the CSS custom properties in
-// globals.css; springs are the canonical physics used across components.
-// Strong custom variants - defaults like `ease-in`/`ease-out` feel weak.
-
 export const EASE_OUT = [0.16, 1, 0.3, 1] as const;
 /** Accelerating curve for things that fall (a dropped ball, a toppled block). Not for UI entrances. */
 export const EASE_IN = [0.55, 0, 1, 0.45] as const;

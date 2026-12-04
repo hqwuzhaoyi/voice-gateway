@@ -1,14 +1,36 @@
+import type { AppLocale } from "@/lib/app-i18n";
+
 export type TabId = "overview" | "providers" | "routing" | "gateway" | "logs";
 
 export type ProtocolKind = "gemini" | "openai" | "minimax" | "xiaomi_mimo";
 
-export const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; hint: string }[] = [
-  { id: "overview", label: "总览", shortLabel: "总览", hint: "G O" },
-  { id: "providers", label: "供应商 Provider", shortLabel: "供应商", hint: "G P" },
-  { id: "routing", label: "路由 Router", shortLabel: "路由", hint: "G R" },
-  { id: "gateway", label: "网关", shortLabel: "网关", hint: "G G" },
-  { id: "logs", label: "调用流水", shortLabel: "流水", hint: "G L" },
-];
+export interface NavItemDef {
+  id: TabId;
+  label: string;
+  shortLabel: string;
+  hint: string;
+}
+
+export function getNavItems(lang: AppLocale): NavItemDef[] {
+  if (lang === "en") {
+    return [
+      { id: "overview", label: "Overview", shortLabel: "Overview", hint: "G O" },
+      { id: "providers", label: "Providers", shortLabel: "Providers", hint: "G P" },
+      { id: "routing", label: "Router", shortLabel: "Router", hint: "G R" },
+      { id: "gateway", label: "Gateway", shortLabel: "Gateway", hint: "G G" },
+      { id: "logs", label: "Logs", shortLabel: "Logs", hint: "G L" },
+    ];
+  }
+  return [
+    { id: "overview", label: "总览", shortLabel: "总览", hint: "G O" },
+    { id: "providers", label: "供应商 Provider", shortLabel: "供应商", hint: "G P" },
+    { id: "routing", label: "路由 Router", shortLabel: "路由", hint: "G R" },
+    { id: "gateway", label: "网关", shortLabel: "网关", hint: "G G" },
+    { id: "logs", label: "调用流水", shortLabel: "流水", hint: "G L" },
+  ];
+}
+
+export const NAV_ITEMS: NavItemDef[] = getNavItems("zh");
 
 export const GEMINI_FEMALE_VOICES: { value: string; note: string }[] = [
   { value: "Aoede", note: "推荐 · 清晰自然" },
@@ -43,55 +65,98 @@ export const XIAOMI_MIMO_VOICES: { value: string; note: string }[] = [
   { value: "mimo_default", note: "官方默认" },
 ];
 
-export const PROVIDER_META: Record<
-  ProtocolKind,
-  {
-    label: string;
-    short: string;
-    desc: string;
-    defaultBase: string;
-    defaultTts: string;
-    defaultStt: string;
-    defaultVoice: string;
+export interface ProviderMetaItem {
+  label: string;
+  short: string;
+  desc: string;
+  defaultBase: string;
+  defaultTts: string;
+  defaultStt: string;
+  defaultVoice: string;
+}
+
+export function getProviderMeta(lang: AppLocale): Record<ProtocolKind, ProviderMetaItem> {
+  if (lang === "en") {
+    return {
+      gemini: {
+        label: "Gemini Pool",
+        short: "GEM",
+        desc: "Multi-key monthly quota pool (Vertex / AI Studio native & compat)",
+        defaultBase: "https://generativelanguage.googleapis.com",
+        defaultTts: "gemini-3.8-flash-tts",
+        defaultStt: "gemini-3.8-flash",
+        defaultVoice: "Aoede",
+      },
+      minimax: {
+        label: "MiniMax",
+        short: "MM",
+        desc: "T2A v2 / ASR fallback & low-latency Chinese speech",
+        defaultBase: "https://api.minimaxi.com",
+        defaultTts: "speech-2.8-turbo",
+        defaultStt: "asr-1.0",
+        defaultVoice: "female-shaonv",
+      },
+      openai: {
+        label: "OpenAI Pool",
+        short: "OAI",
+        desc: "Official / NewAPI compatible Audio APIs & Realtime WS",
+        defaultBase: "https://api.openai.com/v1",
+        defaultTts: "gpt-4o-mini-tts",
+        defaultStt: "gpt-transcribe",
+        defaultVoice: "coral",
+      },
+      xiaomi_mimo: {
+        label: "Xiaomi MiMo",
+        short: "MiMo",
+        desc: "MiMo v2.5 TTS (Sync/SSE) & v2.6 Multimodal STT",
+        defaultBase: "https://api.xiaomimimo.com/v1",
+        defaultTts: "mimo-v2.5-tts",
+        defaultStt: "mimo-v2.6-pro",
+        defaultVoice: "冰糖",
+      },
+    };
   }
-> = {
-  gemini: {
-    label: "Gemini 池",
-    short: "GEM",
-    desc: "多 Key 月度限额池（Vertex / AI Studio 原生与兼容）",
-    defaultBase: "https://generativelanguage.googleapis.com",
-    defaultTts: "gemini-3.8-flash-tts",
-    defaultStt: "gemini-3.8-flash",
-    defaultVoice: "Aoede",
-  },
-  minimax: {
-    label: "MiniMax",
-    short: "MM",
-    desc: "T2A v2 / ASR 兜底与中文高速直连",
-    defaultBase: "https://api.minimaxi.com",
-    defaultTts: "speech-2.8-turbo",
-    defaultStt: "asr-1.0",
-    defaultVoice: "female-shaonv",
-  },
-  openai: {
-    label: "OpenAI 池",
-    short: "OAI",
-    desc: "官方 / NewAPI 兼容音频接口与 gpt-transcribe STT",
-    defaultBase: "https://api.openai.com/v1",
-    defaultTts: "gpt-4o-mini-tts",
-    defaultStt: "gpt-transcribe",
-    defaultVoice: "coral",
-  },
-  xiaomi_mimo: {
-    label: "小米 MiMo",
-    short: "MiMo",
-    desc: "MiMo v2.5 语音合成（同步/SSE）/ v2.6 音频理解",
-    defaultBase: "https://api.xiaomimimo.com/v1",
-    defaultTts: "mimo-v2.5-tts",
-    defaultStt: "mimo-v2.6-pro",
-    defaultVoice: "冰糖",
-  },
-};
+  return {
+    gemini: {
+      label: "Gemini 池",
+      short: "GEM",
+      desc: "多 Key 月度限额池（Vertex / AI Studio 原生与兼容）",
+      defaultBase: "https://generativelanguage.googleapis.com",
+      defaultTts: "gemini-3.8-flash-tts",
+      defaultStt: "gemini-3.8-flash",
+      defaultVoice: "Aoede",
+    },
+    minimax: {
+      label: "MiniMax",
+      short: "MM",
+      desc: "T2A v2 / ASR 兜底与中文高速直连",
+      defaultBase: "https://api.minimaxi.com",
+      defaultTts: "speech-2.8-turbo",
+      defaultStt: "asr-1.0",
+      defaultVoice: "female-shaonv",
+    },
+    openai: {
+      label: "OpenAI 池",
+      short: "OAI",
+      desc: "官方 / NewAPI 兼容音频接口与 gpt-transcribe STT",
+      defaultBase: "https://api.openai.com/v1",
+      defaultTts: "gpt-4o-mini-tts",
+      defaultStt: "gpt-transcribe",
+      defaultVoice: "coral",
+    },
+    xiaomi_mimo: {
+      label: "小米 MiMo",
+      short: "MiMo",
+      desc: "MiMo v2.5 语音合成（同步/SSE）/ v2.6 音频理解",
+      defaultBase: "https://api.xiaomimimo.com/v1",
+      defaultTts: "mimo-v2.5-tts",
+      defaultStt: "mimo-v2.6-pro",
+      defaultVoice: "冰糖",
+    },
+  };
+}
+
+export const PROVIDER_META: Record<ProtocolKind, ProviderMetaItem> = getProviderMeta("zh");
 
 export function formatUsd(v: number, digits = 2): string {
   if (!Number.isFinite(v)) return "$0.00";
@@ -101,8 +166,10 @@ export function formatUsd(v: number, digits = 2): string {
   return `$${v.toFixed(digits)}`;
 }
 
-export function formatUptime(secs: number): string {
-  if (!Number.isFinite(secs) || secs <= 0) return "刚刚启动";
+export function formatUptime(secs: number, lang: AppLocale = "zh"): string {
+  if (!Number.isFinite(secs) || secs <= 0) {
+    return lang === "en" ? "Just started" : "刚刚启动";
+  }
   const d = Math.floor(secs / 86400);
   const h = Math.floor((secs % 86400) / 3600);
   const m = Math.floor((secs % 3600) / 60);

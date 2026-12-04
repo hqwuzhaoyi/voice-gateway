@@ -70,6 +70,7 @@ import {
   type RouteGroupItem,
   type RouteGroupMember,
 } from "@/lib/api";
+import { useAppI18n, type AppLocale } from "@/lib/app-i18n";
 import { cn } from "@/lib/utils";
 import {
   GEMINI_FEMALE_VOICES,
@@ -79,6 +80,7 @@ import {
   type ProtocolKind,
   formatTs,
   formatUsd,
+  getProviderMeta,
 } from "../types";
 
 export interface RoutingViewProps {
@@ -101,15 +103,17 @@ const CANONICAL_PROTOCOLS: ProtocolKind[] = [
   "xiaomi_mimo",
 ];
 
-const STRATEGY_LABEL: Record<"priority" | "quota_first", string> = {
-  priority: "按顺序",
-  quota_first: "额度优先",
-};
+function getStrategyLabels(lang: AppLocale): Record<"priority" | "quota_first", string> {
+  return lang === "en"
+    ? { priority: "Priority", quota_first: "Quota First" }
+    : { priority: "按顺序", quota_first: "额度优先" };
+}
 
-const STRATEGY_DESC: Record<"priority" | "quota_first", string> = {
-  priority: "按顺序 (priority)",
-  quota_first: "额度优先 (quota_first)",
-};
+function getStrategyDescs(lang: AppLocale): Record<"priority" | "quota_first", string> {
+  return lang === "en"
+    ? { priority: "Priority order (priority)", quota_first: "Most quota left (quota_first)" }
+    : { priority: "按顺序 (priority)", quota_first: "额度优先 (quota_first)" };
+}
 
 type SortableDraftMember = RouteGroupMember & { id: ProtocolKind };
 
@@ -177,6 +181,7 @@ function getFallbackDefaults(
 function buildFallbackDefaultGroup(
   settings: AdminSettings | undefined,
   summaries: ProviderSummaryItem[],
+  lang: AppLocale,
 ): RouteGroupItem {
   const summaryMap = new Map(summaries.map((s) => [s.protocol, s]));
   const rawOrder = settings?.routing_order ?? CANONICAL_PROTOCOLS;
@@ -191,8 +196,11 @@ function buildFallbackDefaultGroup(
   }
   return {
     slug: "default",
-    name: "默认路由组",
-    description: "全局默认优先级链与各协议标准模型 / 音色配置",
+    name: lang === "en" ? "Default Route Group" : "默认路由组",
+    description:
+      lang === "en"
+        ? "Global default priority chain & per-protocol TTS/STT models and voices"
+        : "全局默认优先级链与各协议标准模型 / 音色配置",
     strategy: "priority",
     fallback_enabled: settings?.fallback_enabled ?? true,
     is_default: true,
@@ -249,23 +257,26 @@ function getProtocolModelOptions(
   kind: "tts" | "stt",
   summary: ProviderSummaryItem | undefined,
   settings: AdminSettings | undefined,
+  lang: AppLocale,
 ): SelectOption[] {
+  const defaultNote = lang === "en" ? "Default" : "默认";
   const fromSummary = (summary?.models ?? [])
     .filter((m) => m.kind === kind)
     .map((m) => ({
       value: m.id,
       label: m.id,
-      note: m.note || (m.is_default ? "默认" : undefined),
+      note: m.note || (m.is_default ? defaultNote : undefined),
     }));
   if (fromSummary.length > 0) return fromSummary;
   const defs = getFallbackDefaults(proto, settings, summary);
   const id = kind === "tts" ? defs.tts : defs.stt;
-  return [{ value: id, label: id, note: "默认" }];
+  return [{ value: id, label: id, note: defaultNote }];
 }
 
 function getProtocolVoiceOptions(
   proto: ProtocolKind,
   summary: ProviderSummaryItem | undefined,
+  lang: AppLocale,
 ): SelectOption[] {
   if (summary && summary.voices.length > 0) {
     return summary.voices.map((v) => ({
@@ -283,29 +294,42 @@ function getProtocolVoiceOptions(
   if (proto === "xiaomi_mimo") {
     return XIAOMI_MIMO_VOICES.map((v) => ({ value: v.value, label: v.value, note: v.note }));
   }
-  return [
-    { value: "female-shaonv", label: "female-shaonv", note: "少女女声" },
-    { value: "female-yujie", label: "female-yujie", note: "御姐女声" },
-    { value: "female-chengshu", label: "female-chengshu", note: "成熟女声" },
-    { value: "female-tianmei", label: "female-tianmei", note: "甜美女声" },
-  ];
+  return lang === "en"
+    ? [
+        { value: "female-shaonv", label: "female-shaonv", note: "Young female" },
+        { value: "female-yujie", label: "female-yujie", note: "Mature female" },
+        { value: "female-chengshu", label: "female-chengshu", note: "Warm female" },
+        { value: "female-tianmei", label: "female-tianmei", note: "Sweet female" },
+      ]
+    : [
+        { value: "female-shaonv", label: "female-shaonv", note: "少女女声" },
+        { value: "female-yujie", label: "female-yujie", note: "御姐女声" },
+        { value: "female-chengshu", label: "female-chengshu", note: "成熟女声" },
+        { value: "female-tianmei", label: "female-tianmei", note: "甜美女声" },
+      ];
 }
 
-function getLogStatusInfo(log: RequestLogItem): {
+function getLogStatusInfo(
+  log: RequestLogItem,
+  lang: AppLocale,
+): {
   label: string;
   status: AnimatedBadgeStatus;
 } {
   if (log.status_code >= 400) {
-    return { label: `失败 ${log.status_code}`, status: "danger" };
+    return {
+      label: lang === "en" ? `Error ${log.status_code}` : `失败 ${log.status_code}`,
+      status: "danger",
+    };
   }
   if (log.fallback_used) {
-    return { label: "改道回退", status: "warning" };
+    return { label: lang === "en" ? "Fallback" : "改道回退", status: "warning" };
   }
   if (log.rate_limited) {
-    return { label: "429 后成功", status: "warning" };
+    return { label: lang === "en" ? "Retry 429" : "429 后成功", status: "warning" };
   }
   return {
-    label: log.status_code === 101 ? "101 WS" : "正常",
+    label: log.status_code === 101 ? "101 WS" : lang === "en" ? "OK" : "正常",
     status: "success",
   };
 }
@@ -328,22 +352,24 @@ function OptionOrCustomField({
   options,
   placeholder,
   allowEmptyDefault = false,
-  emptyLabel = "跟随协议默认",
+  emptyLabel,
   open,
   onOpenChange,
   onChange,
 }: OptionOrCustomFieldProps) {
+  const { tr } = useAppI18n();
   const [customMode, setCustomMode] = useState(false);
   const EMPTY_SENTINEL = "__protocol_default__";
 
   const mergedOptions = useMemo(() => {
     const list = [...options];
     if (value && !list.some((o) => o.value === value)) {
-      list.unshift({ value, label: value, note: "当前配置" });
+      list.unshift({ value, label: value, note: tr("当前配置", "Current") });
     }
     return list;
-  }, [options, value]);
+  }, [options, value, tr]);
 
+  const resolvedEmptyLabel = emptyLabel ?? tr("跟随协议默认", "Protocol default");
   const selectValue = value ? value : allowEmptyDefault ? EMPTY_SENTINEL : mergedOptions[0]?.value ?? "";
 
   return (
@@ -355,7 +381,7 @@ function OptionOrCustomField({
           onClick={() => setCustomMode((v) => !v)}
           className="text-[10px] text-muted-foreground hover:text-foreground transition-colors"
         >
-          {customMode ? "从列表选择" : "自定义"}
+          {customMode ? tr("从列表选择", "Choose preset") : tr("自定义", "Custom")}
         </button>
       </div>
       {customMode ? (
@@ -377,12 +403,12 @@ function OptionOrCustomField({
           sound={false}
         >
           <SelectTrigger className="h-8 rounded-[7px] px-2.5 text-xs bg-background">
-            <SelectValue placeholder={placeholder ?? "选择…"} />
+            <SelectValue placeholder={placeholder ?? tr("选择…", "Select…")} />
           </SelectTrigger>
           <SelectContent className="max-h-60 overflow-y-auto">
             {allowEmptyDefault ? (
               <SelectItem value={EMPTY_SENTINEL} className="text-xs">
-                <span>{emptyLabel}</span>
+                <span>{resolvedEmptyLabel}</span>
               </SelectItem>
             ) : null}
             {mergedOptions.map((opt) => (
@@ -412,6 +438,10 @@ export function RoutingView({
   onDataChanged,
   notify,
 }: RoutingViewProps) {
+  const { lang, tr } = useAppI18n();
+  const providerMeta = useMemo(() => getProviderMeta(lang), [lang]);
+  const strategyLabel = useMemo(() => getStrategyLabels(lang), [lang]);
+  const strategyDesc = useMemo(() => getStrategyDescs(lang), [lang]);
   const [subTab, setSubTab] = useState<"groups" | "live">(initialSubTab);
 
   // Graceful standalone state when optional props aren't passed yet
@@ -467,13 +497,13 @@ export function RoutingView({
     const raw = routeGroupsProp ?? localGroups;
     const list = [...raw];
     if (!list.some((g) => g.is_default || g.slug === "default")) {
-      list.unshift(buildFallbackDefaultGroup(settings, providerSummaries));
+      list.unshift(buildFallbackDefaultGroup(settings, providerSummaries, lang));
     }
     return list.sort((a, b) => {
       if (a.is_default !== b.is_default) return a.is_default ? -1 : 1;
       return a.slug.localeCompare(b.slug);
     });
-  }, [routeGroupsProp, localGroups, settings, providerSummaries]);
+  }, [routeGroupsProp, localGroups, settings, providerSummaries, lang]);
 
   // Groups toolbar filters
   const [groupQuery, setGroupQuery] = useState("");
@@ -495,13 +525,13 @@ export function RoutingView({
       return g.members.some(
         (m) =>
           m.protocol.toLowerCase().includes(q) ||
-          PROVIDER_META[m.protocol]?.label.toLowerCase().includes(q) ||
+          providerMeta[m.protocol]?.label.toLowerCase().includes(q) ||
           m.tts_model.toLowerCase().includes(q) ||
           m.stt_model.toLowerCase().includes(q) ||
           m.voice.toLowerCase().includes(q),
       );
     });
-  }, [routeGroups, groupQuery, strategyFilter]);
+  }, [routeGroups, groupQuery, strategyFilter, providerMeta]);
 
   const enabledGroupCount = useMemo(
     () => routeGroups.filter((g) => g.enabled).length,
@@ -622,10 +652,18 @@ export function RoutingView({
         members: group.members,
         enabled: group.enabled,
       });
-      notify("success", `「${group.name}」调度策略已更新`, STRATEGY_DESC[nextStrategy]);
+      notify(
+        "success",
+        tr(`「${group.name}」调度策略已更新`, `Updated "${group.name}" strategy`),
+        strategyDesc[nextStrategy],
+      );
       await mutateAndSync();
     } catch (err) {
-      notify("error", "策略更新失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("策略更新失败", "Failed to update strategy"),
+        err instanceof Error ? err.message : undefined,
+      );
     } finally {
       setSavingGroupSlug(null);
     }
@@ -646,11 +684,17 @@ export function RoutingView({
       });
       notify(
         "success",
-        nextEnabled ? `已启用路由组「${group.name}」` : `已停用路由组「${group.name}」`,
+        nextEnabled
+          ? tr(`已启用路由组「${group.name}」`, `Enabled route group "${group.name}"`)
+          : tr(`已停用路由组「${group.name}」`, `Disabled route group "${group.name}"`),
       );
       await mutateAndSync();
     } catch (err) {
-      notify("error", "切换状态失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("切换状态失败", "Failed to toggle route group"),
+        err instanceof Error ? err.message : undefined,
+      );
     } finally {
       setSavingGroupSlug(null);
     }
@@ -661,18 +705,22 @@ export function RoutingView({
     if (!draft) return;
 
     const cleanSlug = draft.is_default ? "default" : draft.slug.trim();
-    const cleanName = draft.name.trim() || (draft.is_default ? "默认路由组" : "");
+    const cleanName = draft.name.trim() || (draft.is_default ? tr("默认路由组", "Default Route Group") : "");
     if (!cleanSlug) {
-      notify("error", "请填写路由组标识 (slug)", "例如：group/cn-fast 或 tts-lowcost");
+      notify(
+        "error",
+        tr("请填写路由组标识 (slug)", "Please enter a route group slug"),
+        tr("例如：group/cn-fast 或 tts-lowcost", "e.g. group/cn-fast or tts-lowcost"),
+      );
       return;
     }
     if (!cleanName) {
-      notify("error", "请填写路由组名称");
+      notify("error", tr("请填写路由组名称", "Please enter a route group name"));
       return;
     }
     const enabledCount = draft.members.filter((m) => m.enabled).length;
     if (enabledCount === 0) {
-      notify("error", "请至少启用一个成员供应商");
+      notify("error", tr("请至少启用一个成员供应商", "Enable at least one member provider"));
       return;
     }
 
@@ -698,7 +746,9 @@ export function RoutingView({
       setGroupSaveState("success");
       notify(
         "success",
-        draft.is_default ? "默认路由组与全局默认参数已热更新" : `路由组「${cleanName}」已保存`,
+        draft.is_default
+          ? tr("默认路由组与全局默认参数已热更新", "Default route group & protocol defaults updated")
+          : tr(`路由组「${cleanName}」已保存`, `Saved route group "${cleanName}"`),
       );
       await mutateAndSync();
       setTimeout(() => {
@@ -707,7 +757,11 @@ export function RoutingView({
       }, 350);
     } catch (err) {
       setGroupSaveState("error");
-      notify("error", "保存路由组失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("保存路由组失败", "Failed to save route group"),
+        err instanceof Error ? err.message : undefined,
+      );
       setTimeout(() => setGroupSaveState("idle"), 1500);
     }
   };
@@ -716,12 +770,16 @@ export function RoutingView({
     setDeletingGroup(true);
     try {
       await api.deleteRouteGroup(slug);
-      notify("success", `已删除路由组「${slug}」`);
+      notify("success", tr(`已删除路由组「${slug}」`, `Deleted route group "${slug}"`));
       setDrawerOpen(false);
       setConfirmDeleteSlug(null);
       await mutateAndSync();
     } catch (err) {
-      notify("error", "删除路由组失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("删除路由组失败", "Failed to delete route group"),
+        err instanceof Error ? err.message : undefined,
+      );
     } finally {
       setDeletingGroup(false);
     }
@@ -752,7 +810,10 @@ export function RoutingView({
   const handleUpsertAlias = async (e: FormEvent) => {
     e.preventDefault();
     if (!aliasName.trim() || !aliasTargetModel.trim()) {
-      notify("error", "请填写客户端别名与目标上游模型");
+      notify(
+        "error",
+        tr("请填写客户端别名与目标上游模型", "Provide both client alias and upstream model"),
+      );
       return;
     }
     setAliasSaveState("loading");
@@ -767,12 +828,16 @@ export function RoutingView({
       setAliasName("");
       setAliasTargetVoice("");
       setAliasSaveState("success");
-      notify("success", "模型别名映射已保存");
+      notify("success", tr("模型别名映射已保存", "Model alias saved"));
       await mutateAndSync();
       setTimeout(() => setAliasSaveState("idle"), 1200);
     } catch (err) {
       setAliasSaveState("error");
-      notify("error", "保存别名失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("保存别名失败", "Failed to save alias"),
+        err instanceof Error ? err.message : undefined,
+      );
       setTimeout(() => setAliasSaveState("idle"), 1500);
     }
   };
@@ -780,10 +845,14 @@ export function RoutingView({
   const handleDeleteAlias = async (alias: string) => {
     try {
       await api.deleteAlias(alias);
-      notify("success", `已删除别名「${alias}」`);
+      notify("success", tr(`已删除别名「${alias}」`, `Deleted alias "${alias}"`));
       await mutateAndSync();
     } catch (err) {
-      notify("error", "删除别名失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("删除别名失败", "Failed to delete alias"),
+        err instanceof Error ? err.message : undefined,
+      );
     }
   };
 
@@ -803,21 +872,21 @@ export function RoutingView({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <TabsList className="border border-border bg-card">
             <TabsTrigger value="groups" icon={<Layers className="h-3.5 w-3.5" />}>
-              路由组 Groups
+              {tr("路由组 Groups", "Route Groups")}
             </TabsTrigger>
             <TabsTrigger value="live" icon={<Activity className="h-3.5 w-3.5" />}>
-              实时决策 Live
+              {tr("实时决策 Live", "Live Routing")}
             </TabsTrigger>
           </TabsList>
 
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <span className="hidden sm:inline">默认链</span>
+            <span className="hidden sm:inline">{tr("默认链", "Default chain")}</span>
             <div className="inline-flex items-center gap-1 rounded-[8px] border border-border bg-card px-2 py-1">
               {defaultChainMembers.map((m, idx) => (
                 <span key={m.protocol} className="inline-flex items-center gap-1">
                   {idx > 0 ? <ArrowRight className="h-3 w-3 text-muted-foreground/60" /> : null}
                   <span className="mono text-[11px] font-medium text-foreground">
-                    {PROVIDER_META[m.protocol]?.short ?? m.protocol}
+                    {providerMeta[m.protocol]?.short ?? m.protocol}
                   </span>
                 </span>
               ))}
@@ -833,7 +902,7 @@ export function RoutingView({
               <Input
                 value={groupQuery}
                 onChange={setGroupQuery}
-                placeholder="筛选路由组与模型…"
+                placeholder={tr("筛选路由组与模型…", "Filter route groups & models…")}
                 leftIcon={<Search className="h-3.5 w-3.5" />}
                 className="w-full sm:w-64"
                 classNames={{
@@ -853,18 +922,21 @@ export function RoutingView({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all" className="text-xs">
-                    全部策略
+                    {tr("全部策略", "All Strategies")}
                   </SelectItem>
                   <SelectItem value="priority" className="text-xs">
-                    按顺序 (priority)
+                    {strategyDesc.priority}
                   </SelectItem>
                   <SelectItem value="quota_first" className="text-xs">
-                    额度优先 (quota_first)
+                    {strategyDesc.quota_first}
                   </SelectItem>
                 </SelectContent>
               </Select>
               <span className="text-xs text-muted-foreground tabular px-1">
-                {routeGroups.length} 个路由组 · {enabledGroupCount} 个已启用
+                {tr(
+                  `${routeGroups.length} 个路由组 · ${enabledGroupCount} 个已启用`,
+                  `${routeGroups.length} groups · ${enabledGroupCount} enabled`,
+                )}
               </span>
             </div>
 
@@ -876,14 +948,17 @@ export function RoutingView({
               className="h-8 rounded-[8px] px-3 text-xs font-medium shrink-0"
             >
               <Plus className="h-3.5 w-3.5" />
-              新建路由组
+              {tr("新建路由组", "New Route Group")}
             </Button>
           </div>
 
           {/* Route Group Cards List */}
           {filteredGroups.length === 0 ? (
             <div className="rounded-[12px] border border-dashed border-border bg-card py-10 text-center text-xs text-muted-foreground">
-              未找到匹配的路由组，可清空筛选条件或点击右上角「新建路由组」
+              {tr(
+                "未找到匹配的路由组，可清空筛选条件或点击右上角「新建路由组」",
+                'No matching route groups found. Clear filters or click "New Route Group".',
+              )}
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -893,13 +968,25 @@ export function RoutingView({
                   gemini: "G",
                   minimax: "M",
                   openai: "O",
-                  xiaomi_mimo: "米",
+                  xiaomi_mimo: lang === "en" ? "Mi" : "米",
                 };
                 const avatarMembers = enabledMembers.map((m) => ({
                   id: m.protocol,
-                  name: PROVIDER_META[m.protocol]?.label ?? m.protocol,
+                  name: providerMeta[m.protocol]?.label ?? m.protocol,
                   short: PROTOCOL_GLYPH[m.protocol] ?? "?",
                 }));
+
+                const displayGroupName =
+                  group.is_default && group.name === "默认路由组"
+                    ? tr("默认路由组", "Default Route Group")
+                    : group.name;
+                const displayGroupDesc =
+                  group.description === "全局默认优先级链与各协议标准模型 / 音色配置"
+                    ? tr(
+                        "全局默认优先级链与各协议标准模型 / 音色配置",
+                        "Global default priority chain & per-protocol TTS/STT models and voices",
+                      )
+                    : group.description;
 
                 return (
                   <Card
@@ -916,19 +1003,19 @@ export function RoutingView({
                           <AvatarGroup
                             size="sm"
                             max={4}
-                            label={`${group.name} 成员供应商`}
+                            label={tr(`${displayGroupName} 成员供应商`, `${displayGroupName} members`)}
                             members={avatarMembers}
                           />
                         ) : null}
                         <CardTitle className="text-sm font-semibold truncate">
-                          {group.name}
+                          {displayGroupName}
                         </CardTitle>
                         <span className="mono text-[11px] px-1.5 py-0.5 rounded-[6px] border border-border bg-background text-muted-foreground">
                           {group.slug}
                         </span>
                         {group.is_default ? (
                           <AnimatedBadge status="info" size="sm" showIcon={false}>
-                            默认
+                            {tr("默认", "Default")}
                           </AnimatedBadge>
                         ) : null}
                         <div className="hidden md:inline-flex items-center gap-1 ml-0.5">
@@ -941,17 +1028,23 @@ export function RoutingView({
                                 <span className="text-[10px] text-muted-foreground/60">→</span>
                               ) : null}
                               <span className="mono text-[10px] px-1.5 py-0.5 rounded bg-muted text-foreground">
-                                {PROVIDER_META[m.protocol]?.short ?? m.protocol}
+                                {providerMeta[m.protocol]?.short ?? m.protocol}
                               </span>
                             </span>
                           ))}
                         </div>
                       </div>
                       <CardDescription className="text-xs leading-normal">
-                        {group.description ||
+                        {displayGroupDesc ||
                           (group.is_default
-                            ? "客户端传标准 tts-1 / whisper-1 时命中此默认链；编辑此处即直接修改全局协议默认参数与回退"
-                            : `客户端传 model="${group.slug}" 或 "${group.slug.startsWith("group/") ? group.slug.slice(6) : `group/${group.slug}`}" 时命中此路由组`)}
+                            ? tr(
+                                "客户端传标准 tts-1 / whisper-1 时命中此默认链；编辑此处即直接修改全局协议默认参数与回退",
+                                "Standard tts-1 / whisper-1 requests match this default chain; edit here to configure global defaults & fallback",
+                              )
+                            : tr(
+                                `客户端传 model="${group.slug}" 或 "${group.slug.startsWith("group/") ? group.slug.slice(6) : `group/${group.slug}`}" 时命中此路由组`,
+                                `Matches requests with model="${group.slug}" or "${group.slug.startsWith("group/") ? group.slug.slice(6) : `group/${group.slug}`}"`,
+                              ))}
                       </CardDescription>
 
                       <CardAction className="flex-wrap gap-1.5 self-start md:justify-self-end">
@@ -965,7 +1058,7 @@ export function RoutingView({
                               disabled={savingGroupSlug === group.slug}
                               className="h-7 rounded-[7px] px-2.5 text-xs gap-1 bg-background"
                             >
-                              <span>{STRATEGY_LABEL[group.strategy]}</span>
+                              <span>{strategyLabel[group.strategy]}</span>
                               <ChevronDown className="h-3 w-3 opacity-60" />
                             </Button>
                           </DropdownMenuTrigger>
@@ -984,14 +1077,14 @@ export function RoutingView({
                                 closeOnSelect
                                 className="text-xs"
                               >
-                                按顺序 (priority)
+                                {strategyDesc.priority}
                               </DropdownMenuRadioItem>
                               <DropdownMenuRadioItem
                                 value="quota_first"
                                 closeOnSelect
                                 className="text-xs"
                               >
-                                额度优先 (quota_first)
+                                {strategyDesc.quota_first}
                               </DropdownMenuRadioItem>
                             </DropdownMenuRadioGroup>
                           </DropdownMenuContent>
@@ -1005,7 +1098,7 @@ export function RoutingView({
                               : "border-border bg-muted text-muted-foreground",
                           )}
                         >
-                          {group.fallback_enabled ? "自动回退" : "不回退"}
+                          {group.fallback_enabled ? tr("自动回退", "Fallback") : tr("不回退", "No fallback")}
                         </span>
 
                         <Button
@@ -1017,14 +1110,14 @@ export function RoutingView({
                           className="h-7 rounded-[7px] px-2.5 text-xs gap-1 bg-background"
                         >
                           <Pencil className="h-3 w-3" />
-                          编辑
+                          {tr("编辑", "Edit")}
                         </Button>
 
                         <Switch
                           sound={false}
                           checked={group.enabled}
                           disabled={group.is_default || savingGroupSlug === group.slug}
-                          ariaLabel={`切换路由组 ${group.name} 启用状态`}
+                          ariaLabel={tr(`切换路由组 ${displayGroupName} 启用状态`, `Toggle ${displayGroupName}`)}
                           onCheckedChange={(checked) =>
                             void handleQuickToggleGroup(group, checked)
                           }
@@ -1036,13 +1129,16 @@ export function RoutingView({
                     <CardContent>
                       {enabledMembers.length === 0 ? (
                         <div className="rounded-[8px] border border-dashed border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
-                          该路由组尚未启用任何成员供应商，请点击「编辑」开启成员
+                          {tr(
+                            "该路由组尚未启用任何成员供应商，请点击「编辑」开启成员",
+                            'No providers enabled in this route group. Click "Edit" to enable members.',
+                          )}
                         </div>
                       ) : (
                         <div className="divide-y divide-border rounded-[9px] border border-border bg-background">
                           {enabledMembers.map((member, idx) => {
                             const summary = summaryMap.get(member.protocol);
-                            const meta = PROVIDER_META[member.protocol];
+                            const meta = providerMeta[member.protocol];
                             const spent = summary?.spent_usd ?? 0;
                             const limit = summary?.limit_usd ?? 0;
                             const remaining = summary?.remaining_usd ?? 0;
@@ -1054,7 +1150,7 @@ export function RoutingView({
                               member.tts_model || summary?.tts_model || meta.defaultTts;
                             const sttVal =
                               member.stt_model || summary?.stt_model || meta.defaultStt;
-                            const voiceVal = member.voice || "默认";
+                            const voiceVal = member.voice || tr("默认", "Default");
 
                             return (
                               <div
@@ -1069,7 +1165,7 @@ export function RoutingView({
                                     {meta.short}
                                   </span>
                                   <span className="font-medium text-foreground whitespace-nowrap">
-                                    {summary?.label ?? meta.label}
+                                    {meta.label}
                                   </span>
                                   {summary ? (
                                     <span
@@ -1088,7 +1184,7 @@ export function RoutingView({
                                             : "bg-[var(--status-warn-fg)]",
                                         )}
                                       />
-                                      {activeCh}/{totalCh} 通道
+                                      {activeCh}/{totalCh} {tr("通道", "ch")}
                                     </span>
                                   ) : null}
                                   <div className="flex flex-wrap items-center gap-1">
@@ -1099,7 +1195,7 @@ export function RoutingView({
                                       STT {sttVal}
                                     </span>
                                     <span className="mono text-[11px] px-1.5 py-0.5 rounded-[5px] border border-border bg-card text-muted-foreground">
-                                      音色 {voiceVal}
+                                      {tr("音色", "Voice")} {voiceVal}
                                     </span>
                                   </div>
                                 </div>
@@ -1124,13 +1220,19 @@ export function RoutingView({
                                       </div>
                                       <span className="mono text-[11px] text-muted-foreground tabular whitespace-nowrap">
                                         {limit > 0
-                                          ? `剩余 ${formatUsd(remaining)} / ${formatUsd(limit)}`
-                                          : `已用 ${formatUsd(spent)} · 不封顶`}
+                                          ? tr(
+                                              `剩余 ${formatUsd(remaining)} / ${formatUsd(limit)}`,
+                                              `Left ${formatUsd(remaining)} / ${formatUsd(limit)}`,
+                                            )
+                                          : tr(
+                                              `已用 ${formatUsd(spent)} · 不封顶`,
+                                              `Spent ${formatUsd(spent)} · Uncapped`,
+                                            )}
                                       </span>
                                     </>
                                   ) : (
                                     <span className="text-[11px] text-muted-foreground">
-                                      等待额度数据…
+                                      {tr("等待额度数据…", "Loading quota…")}
                                     </span>
                                   )}
                                 </div>
@@ -1157,14 +1259,17 @@ export function RoutingView({
                 <div className="text-left min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-semibold text-foreground">
-                      模型别名映射 (Model Aliases)
+                      {tr("模型别名映射 (Model Aliases)", "Model Aliases")}
                     </span>
                     <span className="mono text-[11px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground tabular">
                       {aliases.length}
                     </span>
                   </div>
                   <p className="text-xs text-muted-foreground font-normal truncate">
-                    将客户端传入的自定义模型名精确映射到任意上游协议、模型与音色
+                    {tr(
+                      "将客户端传入的自定义模型名精确映射到任意上游协议、模型与音色",
+                      "Map custom client model names to a specific upstream protocol, model, and voice",
+                    )}
                   </p>
                 </div>
               </div>
@@ -1174,7 +1279,10 @@ export function RoutingView({
             <CollapsibleContent contentClassName="px-4 pb-4 pt-1 space-y-3">
               {aliases.length === 0 ? (
                 <div className="rounded-[8px] border border-dashed border-border bg-background py-3 text-center text-xs text-muted-foreground">
-                  暂无别名规则，例如可将 <code className="mono">tts-hd-cn</code> 映射到 MiMo
+                  {tr(
+                    "暂无别名规则，例如可将 tts-hd-cn 映射到 MiMo",
+                    "No alias rules yet — e.g. map tts-hd-cn to Xiaomi MiMo",
+                  )}
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
@@ -1187,7 +1295,7 @@ export function RoutingView({
                         <span className="mono font-medium text-foreground">{a.alias}</span>
                         <span className="text-muted-foreground">→</span>
                         <span className="mono text-[10px] px-1.5 py-0.5 rounded bg-muted text-foreground">
-                          {PROVIDER_META[a.target_protocol]?.short ?? a.target_protocol}
+                          {providerMeta[a.target_protocol]?.short ?? a.target_protocol}
                         </span>
                         <span className="mono text-muted-foreground truncate">
                           {a.target_model}
@@ -1199,7 +1307,7 @@ export function RoutingView({
                         variant="ghost"
                         size="icon"
                         sound={false}
-                        aria-label={`删除别名 ${a.alias}`}
+                        aria-label={tr(`删除别名 ${a.alias}`, `Delete alias ${a.alias}`)}
                         onClick={() => void handleDeleteAlias(a.alias)}
                         className="h-7 w-7 rounded-[6px] text-muted-foreground hover:text-destructive shrink-0"
                       >
@@ -1215,7 +1323,7 @@ export function RoutingView({
                 className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 pt-2 border-t border-border items-end"
               >
                 <Input
-                  label="客户端模型名"
+                  label={tr("客户端模型名", "Client Model Alias")}
                   placeholder="tts-hd-cn"
                   value={aliasName}
                   onChange={setAliasName}
@@ -1226,7 +1334,9 @@ export function RoutingView({
                   }}
                 />
                 <div className="space-y-1">
-                  <span className="block text-[11px] text-muted-foreground">目标协议</span>
+                  <span className="block text-[11px] text-muted-foreground">
+                    {tr("目标协议", "Target Protocol")}
+                  </span>
                   <Select
                     value={aliasProtocol}
                     onValueChange={handleAliasProtocolChange}
@@ -1238,14 +1348,14 @@ export function RoutingView({
                     <SelectContent>
                       {CANONICAL_PROTOCOLS.map((p) => (
                         <SelectItem key={p} value={p} className="text-xs">
-                          {PROVIDER_META[p].label}
+                          {providerMeta[p].label}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </div>
                 <Input
-                  label="上游模型"
+                  label={tr("上游模型", "Upstream Model")}
                   placeholder="mimo-v2.5-tts"
                   value={aliasTargetModel}
                   onChange={setAliasTargetModel}
@@ -1256,8 +1366,8 @@ export function RoutingView({
                   }}
                 />
                 <Input
-                  label="默认音色（可选）"
-                  placeholder="冰糖 / coral"
+                  label={tr("默认音色（可选）", "Default Voice (optional)")}
+                  placeholder={tr("冰糖 / coral", "coral / female-shaonv")}
                   value={aliasTargetVoice}
                   onChange={setAliasTargetVoice}
                   classNames={{
@@ -1273,12 +1383,12 @@ export function RoutingView({
                   state={aliasSaveState}
                   sound={false}
                   icon={<Plus className="h-3.5 w-3.5" />}
-                  loadingText="保存中…"
-                  successText="已添加"
-                  errorText="失败"
+                  loadingText={tr("保存中…", "Saving…")}
+                  successText={tr("已添加", "Saved")}
+                  errorText={tr("失败", "Failed")}
                   className="h-8 rounded-[8px] text-xs w-full"
                 >
-                  添加 / 更新别名
+                  {tr("添加 / 更新别名", "Save Alias")}
                 </StatefulButton>
               </form>
             </CollapsibleContent>
@@ -1292,7 +1402,7 @@ export function RoutingView({
             <div className="space-y-1.5 min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm font-semibold text-foreground">
-                  voice-gateway 路由器
+                  {tr("voice-gateway 路由器", "voice-gateway Router")}
                 </span>
                 <div className="inline-flex items-center gap-1 rounded-[7px] border border-border bg-background px-2 py-0.5">
                   {defaultChainMembers.map((m, idx) => (
@@ -1301,13 +1411,13 @@ export function RoutingView({
                         <span className="text-[10px] text-muted-foreground">→</span>
                       ) : null}
                       <span className="mono text-[11px] font-medium text-foreground">
-                        {PROVIDER_META[m.protocol]?.short ?? m.protocol}
+                        {providerMeta[m.protocol]?.short ?? m.protocol}
                       </span>
                     </span>
                   ))}
                 </div>
                 <span className="mono text-[11px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
-                  {defaultGroup ? STRATEGY_LABEL[defaultGroup.strategy] : "按顺序"}
+                  {defaultGroup ? strategyLabel[defaultGroup.strategy] : strategyLabel.priority}
                 </span>
                 <span
                   className={cn(
@@ -1318,8 +1428,8 @@ export function RoutingView({
                   )}
                 >
                   {(defaultGroup?.fallback_enabled ?? settings?.fallback_enabled ?? true)
-                    ? "自动回退开启"
-                    : "回退已关闭"}
+                    ? tr("自动回退开启", "Fallback Enabled")
+                    : tr("回退已关闭", "Fallback Off")}
                 </span>
               </div>
 
@@ -1328,31 +1438,43 @@ export function RoutingView({
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--status-ok-fg)] opacity-60" />
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-[var(--status-ok-fg)]" />
                 </span>
-                <span>实时 · 最近路由与改道决策</span>
+                <span>{tr("实时 · 最近路由与改道决策", "Live · Recent routing & fallback decisions")}</span>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-4">
               <div className="flex items-center gap-4 border-r border-border pr-4">
                 <div>
-                  <div className="text-[11px] text-muted-foreground">24h 请求</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {tr("24h 请求", "24h Requests")}
+                  </div>
                   <div className="text-base font-semibold mono tabular text-foreground">
                     <DigitSwap value={overview?.calls_24h ?? 0} />
-                    <span className="text-xs font-normal text-muted-foreground ml-1">请求</span>
+                    <span className="text-xs font-normal text-muted-foreground ml-1">
+                      {tr("请求", "reqs")}
+                    </span>
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-muted-foreground">24h 改道</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {tr("24h 改道", "24h Fallbacks")}
+                  </div>
                   <div className="text-base font-semibold mono tabular text-[var(--status-warn-fg)]">
                     <DigitSwap value={overview?.fallback_24h ?? 0} />
-                    <span className="text-xs font-normal text-muted-foreground ml-1">改道</span>
+                    <span className="text-xs font-normal text-muted-foreground ml-1">
+                      {tr("改道", "swaps")}
+                    </span>
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-muted-foreground">24h 异常</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {tr("24h 异常", "24h Errors")}
+                  </div>
                   <div className="text-base font-semibold mono tabular text-[var(--status-err-fg)]">
                     <DigitSwap value={overview?.errors_24h ?? 0} />
-                    <span className="text-xs font-normal text-muted-foreground ml-1">异常</span>
+                    <span className="text-xs font-normal text-muted-foreground ml-1">
+                      {tr("异常", "errs")}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -1367,7 +1489,7 @@ export function RoutingView({
                 className="h-8 rounded-[8px] px-2.5 text-xs bg-background"
               >
                 <RefreshCw className={cn("h-3.5 w-3.5", liveLogsLoading && "animate-spin")} />
-                刷新
+                {tr("刷新", "Refresh")}
               </Button>
             </div>
           </div>
@@ -1379,17 +1501,22 @@ export function RoutingView({
               <CardHeader className="gap-1">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <CardTitle className="text-sm font-semibold">最近路由请求流水</CardTitle>
+                    <CardTitle className="text-sm font-semibold">
+                      {tr("最近路由请求流水", "Recent Routing Decisions")}
+                    </CardTitle>
                     <CardDescription className="text-xs">
-                      点击任意一行可查看完整上游尝试轨迹与延迟详情
+                      {tr(
+                        "点击任意一行可查看完整上游尝试轨迹与延迟详情",
+                        "Click any row to inspect upstream attempt trace & latency",
+                      )}
                     </CardDescription>
                   </div>
                   <div className="inline-flex items-center gap-1 rounded-[8px] border border-border bg-background p-0.5">
                     {(
                       [
-                        { id: "all", label: "全部" },
-                        { id: "fallback", label: "仅改道回退" },
-                        { id: "error", label: "仅失败" },
+                        { id: "all", label: tr("全部", "All") },
+                        { id: "fallback", label: tr("仅改道回退", "Fallbacks") },
+                        { id: "error", label: tr("仅失败", "Errors") },
                       ] as const
                     ).map((f) => (
                       <button
@@ -1413,14 +1540,16 @@ export function RoutingView({
               <CardContent>
                 {displayedLiveLogs.length === 0 ? (
                   <div className="rounded-[9px] border border-dashed border-border bg-background py-10 text-center text-xs text-muted-foreground">
-                    {liveLogsLoading ? "正在加载最近路由流水…" : "当前筛选条件下暂无路由流水记录"}
+                    {liveLogsLoading
+                      ? tr("正在加载最近路由流水…", "Loading recent routing feed…")
+                      : tr("当前筛选条件下暂无路由流水记录", "No routing decisions match this filter")}
                   </div>
                 ) : (
                   <div className="divide-y divide-border rounded-[9px] border border-border bg-background overflow-hidden">
                     {displayedLiveLogs.map((log) => {
-                      const st = getLogStatusInfo(log);
+                      const st = getLogStatusInfo(log, lang);
                       const providerShort =
-                        PROVIDER_META[log.provider as ProtocolKind]?.short ?? log.provider;
+                        providerMeta[log.provider as ProtocolKind]?.short ?? log.provider;
                       return (
                         <button
                           key={log.id}
@@ -1465,7 +1594,7 @@ export function RoutingView({
                           <div className="flex items-center gap-2.5 shrink-0 ml-auto">
                             {log.fallback_used ? (
                               <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--status-warn-bd)] bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)] font-medium">
-                                改道
+                                {tr("改道", "Fallback")}
                               </span>
                             ) : null}
                             <span className="mono text-[11px] text-muted-foreground tabular w-14 text-right">
@@ -1486,15 +1615,20 @@ export function RoutingView({
             {/* Right: Provider & Channel Live Quota Board */}
             <Card size="compact" className="rounded-[12px] border-border bg-card gap-3 py-4">
               <CardHeader className="gap-1">
-                <CardTitle className="text-sm font-semibold">供应商与通道实时额度</CardTitle>
+                <CardTitle className="text-sm font-semibold">
+                  {tr("供应商与通道实时额度", "Live Provider & Channel Quotas")}
+                </CardTitle>
                 <CardDescription className="text-xs">
-                  按协议池实时聚合的月度消耗与通道健康状态
+                  {tr(
+                    "按协议池实时聚合的月度消耗与通道健康状态",
+                    "Monthly spend & channel health aggregated by protocol pool",
+                  )}
                 </CardDescription>
               </CardHeader>
 
               <CardContent className="space-y-3">
                 {CANONICAL_PROTOCOLS.map((proto) => {
-                  const meta = PROVIDER_META[proto];
+                  const meta = providerMeta[proto];
                   const summary = summaryMap.get(proto);
                   const protoChannels = channels.filter((c) => c.protocol === proto);
                   const spent = summary?.spent_usd ?? 0;
@@ -1518,11 +1652,11 @@ export function RoutingView({
                             {meta.short}
                           </span>
                           <span className="text-xs font-semibold text-foreground truncate">
-                            {summary?.label ?? meta.label}
+                            {meta.label}
                           </span>
                         </div>
                         <span className="mono text-[11px] text-muted-foreground tabular shrink-0">
-                          {activeCount}/{totalCount} 通道
+                          {activeCount}/{totalCount} {tr("通道", "ch")}
                         </span>
                       </div>
 
@@ -1543,11 +1677,16 @@ export function RoutingView({
                           />
                         </div>
                         <div className="flex items-center justify-between text-[11px] text-muted-foreground mono tabular">
-                          <span>已用 {formatUsd(spent)}</span>
+                          <span>
+                            {tr("已用", "Spent")} {formatUsd(spent)}
+                          </span>
                           <span>
                             {limit > 0
-                              ? `剩余 ${formatUsd(remaining)} / ${formatUsd(limit)}`
-                              : "不封顶"}
+                              ? tr(
+                                  `剩余 ${formatUsd(remaining)} / ${formatUsd(limit)}`,
+                                  `Left ${formatUsd(remaining)} / ${formatUsd(limit)}`,
+                                )
+                              : tr("不封顶", "Uncapped")}
                           </span>
                         </div>
                       </div>
@@ -1587,7 +1726,7 @@ export function RoutingView({
                         </div>
                       ) : (
                         <div className="text-[11px] text-muted-foreground pt-1 border-t border-border/70">
-                          暂未配置通道
+                          {tr("暂未配置通道", "No channels configured")}
                         </div>
                       )}
                     </div>
@@ -1610,7 +1749,11 @@ export function RoutingView({
           }
         }}
         side="right"
-        ariaLabel={drawerMode === "create" ? "新建路由组" : "编辑路由组"}
+        ariaLabel={
+          drawerMode === "create"
+            ? tr("新建路由组", "New Route Group")
+            : tr("编辑路由组", "Edit Route Group")
+        }
         className="w-[620px] max-w-[95vw] p-0"
       >
         {draft ? (
@@ -1620,21 +1763,27 @@ export function RoutingView({
                 <div className="flex items-center gap-2">
                   <h2 className="text-sm font-semibold text-foreground truncate">
                     {drawerMode === "create"
-                      ? "新建路由组"
+                      ? tr("新建路由组", "New Route Group")
                       : draft.is_default
-                        ? "编辑默认路由组 (default)"
-                        : `编辑路由组 · ${draft.slug}`}
+                        ? tr("编辑默认路由组 (default)", "Edit Default Route Group (default)")
+                        : tr(`编辑路由组 · ${draft.slug}`, `Edit Route Group · ${draft.slug}`)}
                   </h2>
                   {draft.is_default ? (
                     <AnimatedBadge status="info" size="sm" showIcon={false}>
-                      默认
+                      {tr("默认", "Default")}
                     </AnimatedBadge>
                   ) : null}
                 </div>
                 <p className="text-xs text-muted-foreground mt-0.5">
                   {draft.is_default
-                    ? "保存后直接同步全局通道顺序、自动回退与各协议默认 TTS / STT 模型和音色"
-                    : "配置调用标识 (slug)、调度策略与成员协议覆盖参数，保存即热生效"}
+                    ? tr(
+                        "保存后直接同步全局通道顺序、自动回退与各协议默认 TTS / STT 模型和音色",
+                        "Updates global chain order, automatic fallback, and default TTS/STT models & voices immediately",
+                      )
+                    : tr(
+                        "配置调用标识 (slug)、调度策略与成员协议覆盖参数，保存即热生效",
+                        "Configure slug, scheduling strategy, and per-protocol overrides (hot-reloaded on save)",
+                      )}
                 </p>
               </div>
               <Button
@@ -1642,7 +1791,7 @@ export function RoutingView({
                 variant="ghost"
                 size="icon"
                 sound={false}
-                aria-label="关闭抽屉"
+                aria-label={tr("关闭抽屉", "Close drawer")}
                 onClick={() => setDrawerOpen(false)}
                 className="h-8 w-8 rounded-[8px] shrink-0"
               >
@@ -1653,7 +1802,7 @@ export function RoutingView({
             <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <Input
-                  label="路由组标识 (slug)"
+                  label={tr("路由组标识 (slug)", "Group Slug")}
                   placeholder="group/cn-fast"
                   value={draft.slug}
                   disabled={drawerMode === "edit" || draft.is_default}
@@ -1665,8 +1814,8 @@ export function RoutingView({
                   }}
                 />
                 <Input
-                  label="显示名称"
-                  placeholder="中文低延迟组"
+                  label={tr("显示名称", "Display Name")}
+                  placeholder={tr("中文低延迟组", "Low-Latency CN Group")}
                   value={draft.name}
                   onChange={(val) => setDraft((prev) => (prev ? { ...prev, name: val } : prev))}
                   classNames={{
@@ -1678,8 +1827,11 @@ export function RoutingView({
               </div>
 
               <Input
-                label="备注说明（可选）"
-                placeholder="例如：优先走国内低延迟 MiMo / MiniMax，额度耗尽自动回退 Gemini"
+                label={tr("备注说明（可选）", "Description (optional)")}
+                placeholder={tr(
+                  "例如：优先走国内低延迟 MiMo / MiniMax，额度耗尽自动回退 Gemini",
+                  "e.g. Prefer MiMo / MiniMax first, fall back to Gemini on quota limit",
+                )}
                 value={draft.description}
                 onChange={(val) =>
                   setDraft((prev) => (prev ? { ...prev, description: val } : prev))
@@ -1694,7 +1846,7 @@ export function RoutingView({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center rounded-[10px] border border-border bg-card p-3">
                 <div className={cn("space-y-1 relative", openSelectKey === "drawer-strategy" && "z-30")}>
                   <span className="block text-xs font-medium text-muted-foreground">
-                    调度策略
+                    {tr("调度策略", "Strategy")}
                   </span>
                   <Select
                     value={draft.strategy}
@@ -1714,10 +1866,10 @@ export function RoutingView({
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="priority" className="text-xs">
-                        按顺序 (priority)
+                        {strategyDesc.priority}
                       </SelectItem>
                       <SelectItem value="quota_first" className="text-xs">
-                        额度优先 (quota_first)
+                        {strategyDesc.quota_first}
                       </SelectItem>
                     </SelectContent>
                   </Select>
@@ -1732,7 +1884,7 @@ export function RoutingView({
                         prev ? { ...prev, fallback_enabled: checked } : prev,
                       )
                     }
-                    label="允许跨协议自动回退"
+                    label={tr("允许跨协议自动回退", "Allow cross-protocol fallback")}
                   />
                   {!draft.is_default ? (
                     <Switch
@@ -1741,7 +1893,7 @@ export function RoutingView({
                       onCheckedChange={(checked) =>
                         setDraft((prev) => (prev ? { ...prev, enabled: checked } : prev))
                       }
-                      label="启用该路由组"
+                      label={tr("启用该路由组", "Enable route group")}
                     />
                   ) : null}
                 </div>
@@ -1751,10 +1903,13 @@ export function RoutingView({
                 <div className="flex items-center justify-between">
                   <div>
                     <div className="text-xs font-semibold text-foreground">
-                      成员供应商优先级与参数覆盖
+                      {tr("成员供应商优先级与参数覆盖", "Member Priority & Overrides")}
                     </div>
                     <p className="text-[11px] text-muted-foreground">
-                      拖动左侧手柄调整优先顺序，可单独开关成员及覆盖 TTS / STT 模型与音色
+                      {tr(
+                        "拖动左侧手柄调整优先顺序，可单独开关成员及覆盖 TTS / STT 模型与音色",
+                        "Drag handles to reorder priority; toggle members and override TTS/STT models or voices",
+                      )}
                     </p>
                   </div>
                 </div>
@@ -1764,38 +1919,41 @@ export function RoutingView({
                   onItemsChange={(next) =>
                     setDraft((prev) => (prev ? { ...prev, members: next } : prev))
                   }
-                  getItemLabel={(item) => PROVIDER_META[item.protocol].label}
-                  label="成员供应商优先级"
+                  getItemLabel={(item) => providerMeta[item.protocol].label}
+                  label={tr("成员供应商优先级", "Member Provider Order")}
                   labels={{
-                    reorder: "拖动或用上下方向键调整 {item} 优先级",
-                    undo: "撤销顺序",
+                    reorder: tr("拖动或用上下方向键调整 {item} 优先级", "Drag or use arrows to reorder {item}"),
+                    undo: tr("撤销顺序", "Undo"),
                   }}
                   className="max-w-none space-y-2"
                 >
                   {(items) => (
                     <>
                       <SortableListGroup
-                        aria-label="成员供应商优先级"
+                        aria-label={tr("成员供应商优先级", "Member Provider Order")}
                         className="max-w-none space-y-2"
                       >
                         {items.map((member, idx) => {
-                          const meta = PROVIDER_META[member.protocol];
+                          const meta = providerMeta[member.protocol];
                           const summary = summaryMap.get(member.protocol);
                           const ttsOptions = getProtocolModelOptions(
                             member.protocol,
                             "tts",
                             summary,
                             settings,
+                            lang,
                           );
                           const sttOptions = getProtocolModelOptions(
                             member.protocol,
                             "stt",
                             summary,
                             settings,
+                            lang,
                           );
                           const voiceOptions = getProtocolVoiceOptions(
                             member.protocol,
                             summary,
+                            lang,
                           );
 
                           return (
@@ -1818,12 +1976,13 @@ export function RoutingView({
                                   </span>
                                   <SortableListItemContent className="min-w-0">
                                     <span className="text-xs font-semibold text-foreground">
-                                      {summary?.label ?? meta.label}
+                                      {meta.label}
                                     </span>
                                   </SortableListItemContent>
                                   {summary ? (
                                     <span className="mono text-[11px] text-muted-foreground tabular hidden sm:inline">
-                                      {summary.active_channels}/{summary.total_channels} 通道
+                                      {summary.active_channels}/{summary.total_channels}{" "}
+                                      {tr("通道", "ch")}
                                     </span>
                                   ) : null}
                                 </div>
@@ -1831,7 +1990,7 @@ export function RoutingView({
                                 <Switch
                                   sound={false}
                                   checked={member.enabled}
-                                  ariaLabel={`启用 ${meta.label}`}
+                                  ariaLabel={tr(`启用 ${meta.label}`, `Enable ${meta.label}`)}
                                   onCheckedChange={(checked) =>
                                     updateDraftMember(member.protocol, { enabled: checked })
                                   }
@@ -1842,7 +2001,7 @@ export function RoutingView({
                               {member.enabled ? (
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pl-1 pt-1 border-t border-border/70">
                                   <OptionOrCustomField
-                                    label="TTS 模型"
+                                    label={tr("TTS 模型", "TTS Model")}
                                     value={member.tts_model}
                                     options={ttsOptions}
                                     placeholder={meta.defaultTts}
@@ -1855,7 +2014,7 @@ export function RoutingView({
                                     }
                                   />
                                   <OptionOrCustomField
-                                    label="STT 模型"
+                                    label={tr("STT 模型", "STT Model")}
                                     value={member.stt_model}
                                     options={sttOptions}
                                     placeholder={meta.defaultStt}
@@ -1868,12 +2027,12 @@ export function RoutingView({
                                     }
                                   />
                                   <OptionOrCustomField
-                                    label="默认音色"
+                                    label={tr("默认音色", "Default Voice")}
                                     value={member.voice}
                                     options={voiceOptions}
                                     placeholder={meta.defaultVoice}
                                     allowEmptyDefault={!draft.is_default}
-                                    emptyLabel="跟随协议默认"
+                                    emptyLabel={tr("跟随协议默认", "Protocol default")}
                                     open={openSelectKey === `${member.protocol}-voice`}
                                     onOpenChange={(open) =>
                                       setOpenSelectKey(
@@ -1885,8 +2044,14 @@ export function RoutingView({
                                     }
                                   />
                                   <Input
-                                    label="默认风格指令 (instructions，可选)"
-                                    placeholder="例如：温柔自然，语速适中"
+                                    label={tr(
+                                      "默认风格指令 (instructions，可选)",
+                                      "Default Instructions (optional)",
+                                    )}
+                                    placeholder={tr(
+                                      "例如：温柔自然，语速适中",
+                                      "e.g. Warm, natural tone at medium speed",
+                                    )}
                                     value={member.instructions}
                                     onChange={(val) =>
                                       updateDraftMember(member.protocol, { instructions: val })
@@ -1924,7 +2089,7 @@ export function RoutingView({
                         onClick={() => void handleDeleteGroup(draft.slug)}
                         className="h-8 rounded-[8px] px-2.5 text-xs border-destructive/40 text-destructive hover:bg-destructive/10"
                       >
-                        {deletingGroup ? "删除中…" : "确认删除"}
+                        {deletingGroup ? tr("删除中…", "Deleting…") : tr("确认删除", "Confirm Delete")}
                       </Button>
                       <Button
                         type="button"
@@ -1935,7 +2100,7 @@ export function RoutingView({
                         onClick={() => setConfirmDeleteSlug(null)}
                         className="h-8 rounded-[8px] px-2 text-xs"
                       >
-                        取消
+                        {tr("取消", "Cancel")}
                       </Button>
                     </div>
                   ) : (
@@ -1948,7 +2113,7 @@ export function RoutingView({
                       className="h-8 rounded-[8px] px-2.5 text-xs text-muted-foreground hover:text-destructive"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                      删除路由组
+                      {tr("删除路由组", "Delete Group")}
                     </Button>
                   )
                 ) : null}
@@ -1963,19 +2128,19 @@ export function RoutingView({
                   onClick={() => setDrawerOpen(false)}
                   className="h-8 rounded-[8px] px-3 text-xs"
                 >
-                  取消
+                  {tr("取消", "Cancel")}
                 </Button>
                 <StatefulButton
                   type="submit"
                   size="sm"
                   state={groupSaveState}
                   sound={false}
-                  loadingText="保存中…"
-                  successText="已热生效"
-                  errorText="保存失败"
+                  loadingText={tr("保存中…", "Saving…")}
+                  successText={tr("已热生效", "Saved")}
+                  errorText={tr("保存失败", "Failed")}
                   className="h-8 rounded-[8px] px-4 text-xs font-medium"
                 >
-                  {draft.is_default ? "保存默认路由" : "保存路由组"}
+                  {draft.is_default ? tr("保存默认路由", "Save Default Route") : tr("保存路由组", "Save Group")}
                 </StatefulButton>
               </div>
             </div>

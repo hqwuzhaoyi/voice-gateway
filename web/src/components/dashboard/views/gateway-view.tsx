@@ -32,6 +32,7 @@ import {
   type GatewayTokenItem,
   type ProviderSummaryItem,
 } from "@/lib/api";
+import { useAppI18n, type AppLocale } from "@/lib/app-i18n";
 import { cn } from "@/lib/utils";
 import { formatTs, formatUsd } from "../types";
 
@@ -52,30 +53,34 @@ type CatalogProviderFilter =
   | "group_alias";
 type CatalogSubTab = "models" | "voices";
 
-const PROTOCOL_BADGE: Record<string, { short: string; label: string }> = {
-  "voice-gateway": { short: "AUTO", label: "通用路由" },
-  openai: { short: "OAI", label: "OpenAI" },
-  gemini: { short: "GEM", label: "Gemini" },
-  minimax: { short: "MM", label: "MiniMax" },
-  xiaomi_mimo: { short: "MiMo", label: "小米 MiMo" },
-  group: { short: "GROUP", label: "路由组" },
-  alias: { short: "ALIAS", label: "自定义别名" },
-};
+function getProtocolBadges(lang: AppLocale): Record<string, { short: string; label: string }> {
+  return {
+    "voice-gateway": { short: "AUTO", label: lang === "en" ? "Auto Route" : "通用路由" },
+    openai: { short: "OAI", label: "OpenAI" },
+    gemini: { short: "GEM", label: "Gemini" },
+    minimax: { short: "MM", label: "MiniMax" },
+    xiaomi_mimo: { short: "MiMo", label: lang === "en" ? "Xiaomi MiMo" : "小米 MiMo" },
+    group: { short: "GROUP", label: lang === "en" ? "Route Group" : "路由组" },
+    alias: { short: "ALIAS", label: lang === "en" ? "Custom Alias" : "自定义别名" },
+  };
+}
 
-const CATALOG_PROVIDER_FILTERS: { id: CatalogProviderFilter; label: string }[] = [
-  { id: "all", label: "全部" },
-  { id: "gemini", label: "Gemini" },
-  { id: "openai", label: "OpenAI" },
-  { id: "minimax", label: "MiniMax" },
-  { id: "xiaomi_mimo", label: "小米 MiMo" },
-  { id: "group_alias", label: "路由组 & 别名" },
-];
+function getCatalogFilters(lang: AppLocale): { id: CatalogProviderFilter; label: string }[] {
+  return [
+    { id: "all", label: lang === "en" ? "All" : "全部" },
+    { id: "gemini", label: "Gemini" },
+    { id: "openai", label: "OpenAI" },
+    { id: "minimax", label: "MiniMax" },
+    { id: "xiaomi_mimo", label: lang === "en" ? "Xiaomi MiMo" : "小米 MiMo" },
+    { id: "group_alias", label: lang === "en" ? "Groups & Aliases" : "路由组 & 别名" },
+  ];
+}
 
-const GENDER_LABELS: Record<string, string> = {
-  female: "女声",
-  male: "男声",
-  neutral: "中性",
-};
+function getGenderLabels(lang: AppLocale): Record<string, string> {
+  return lang === "en"
+    ? { female: "Female", male: "Male", neutral: "Neutral" }
+    : { female: "女声", male: "男声", neutral: "中性" };
+}
 
 function formatCompactTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0";
@@ -84,9 +89,16 @@ function formatCompactTokens(n: number): string {
   return String(n);
 }
 
-function formatUsageSegment(label: string, reqs: number, toks: number, usd: number): string {
+function formatUsageSegment(
+  label: string,
+  reqs: number,
+  toks: number,
+  usd: number,
+  lang: AppLocale,
+): string {
   if (reqs <= 0) return `${label} —`;
-  return `${label} ${reqs} 次 · ${formatCompactTokens(toks)} tok · ${formatUsd(usd, 4)}`;
+  const unit = lang === "en" ? "reqs" : "次";
+  return `${label} ${reqs} ${unit} · ${formatCompactTokens(toks)} tok · ${formatUsd(usd, 4)}`;
 }
 
 export function GatewayView({
@@ -95,6 +107,10 @@ export function GatewayView({
   onDataChanged,
   notify,
 }: GatewayViewProps) {
+  const { lang, tr } = useAppI18n();
+  const protocolBadge = getProtocolBadges(lang);
+  const catalogFilters = getCatalogFilters(lang);
+  const genderLabels = getGenderLabels(lang);
   const [originHost, setOriginHost] = useState("192.168.2.27");
   const [effectivePort, setEffectivePort] = useState(data.listen_port);
   const [addrMode, setAddrMode] = useState<AddrMode>("lan");
@@ -162,10 +178,10 @@ export function GatewayView({
     try {
       await api.updateSettings({ gateway_public_url: publicUrlDraft.trim() });
       setEditingPublicUrl(false);
-      notify("success", "公网入口地址已保存");
+      notify("success", tr("公网入口地址已保存", "Public URL saved"));
       await onDataChanged();
     } catch (err) {
-      notify("error", "保存失败", err instanceof Error ? err.message : undefined);
+      notify("error", tr("保存失败", "Save failed"), err instanceof Error ? err.message : undefined);
     } finally {
       setSavingPublicUrl(false);
     }
@@ -174,7 +190,10 @@ export function GatewayView({
   const handleCreateToken = async (e: FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) {
-      notify("error", "请填写客户端密钥名称（如 OpenClaw / Memos）");
+      notify(
+        "error",
+        tr("请填写客户端密钥名称（如 OpenClaw / Memos）", "Enter a client token name (e.g. OpenClaw / Memos)"),
+      );
       return;
     }
     setCreateState("loading");
@@ -189,12 +208,12 @@ export function GatewayView({
       setNewName("");
       setNewNote("");
       setShowCreateForm(false);
-      notify("success", `已创建网关密钥「${res.token.name}」`);
+      notify("success", tr(`已创建网关密钥「${res.token.name}」`, `Token "${res.token.name}" created`));
       await onDataChanged();
       setTimeout(() => setCreateState("idle"), 1000);
     } catch (err) {
       setCreateState("error");
-      notify("error", "创建密钥失败", err instanceof Error ? err.message : undefined);
+      notify("error", tr("创建密钥失败", "Failed to create token"), err instanceof Error ? err.message : undefined);
       setTimeout(() => setCreateState("idle"), 1500);
     }
   };
@@ -206,7 +225,7 @@ export function GatewayView({
         try {
           await navigator.clipboard.writeText(res.secret);
           setCopiedTokenId(tok.id);
-          notify("success", `已复制密钥「${tok.name}」`);
+          notify("success", tr(`已复制密钥「${tok.name}」`, `Copied token "${tok.name}"`));
           setTimeout(() => {
             setCopiedTokenId((cur) => (cur === tok.id ? null : cur));
           }, 1800);
@@ -220,19 +239,28 @@ export function GatewayView({
         secret: res.secret,
         reason: "fallback",
       });
-      notify("info", `已在上方展示「${tok.name}」明文密钥`, "可直接点击右侧复制按钮");
+      notify(
+        "info",
+        tr(`已在上方展示「${tok.name}」明文密钥`, `Showing "${tok.name}" token secret above`),
+        tr("可直接点击右侧复制按钮", "Click Copy on the right"),
+      );
     } catch (err) {
-      notify("error", "读取密钥失败", err instanceof Error ? err.message : undefined);
+      notify("error", tr("读取密钥失败", "Failed to reveal token"), err instanceof Error ? err.message : undefined);
     }
   };
 
   const handleToggleToken = async (tok: GatewayTokenItem, nextEnabled: boolean) => {
     try {
       await api.updateToken(tok.id, { enabled: nextEnabled });
-      notify("success", nextEnabled ? `已启用「${tok.name}」` : `已停用「${tok.name}」`);
+      notify(
+        "success",
+        nextEnabled
+          ? tr(`已启用「${tok.name}」`, `Enabled "${tok.name}"`)
+          : tr(`已停用「${tok.name}」`, `Disabled "${tok.name}"`),
+      );
       await onDataChanged();
     } catch (err) {
-      notify("error", "状态更新失败", err instanceof Error ? err.message : undefined);
+      notify("error", tr("状态更新失败", "Status update failed"), err instanceof Error ? err.message : undefined);
     }
   };
 
@@ -248,10 +276,14 @@ export function GatewayView({
       if (snippetTokenId === String(tok.id)) {
         setSnippetSecret(res.secret);
       }
-      notify("success", `已轮换「${tok.name}」密钥`, "旧密钥已立即失效");
+      notify(
+        "success",
+        tr(`已轮换「${tok.name}」密钥`, `Rotated "${tok.name}"`),
+        tr("旧密钥已立即失效", "Previous token revoked immediately"),
+      );
       await onDataChanged();
     } catch (err) {
-      notify("error", "轮换失败", err instanceof Error ? err.message : undefined);
+      notify("error", tr("轮换失败", "Rotation failed"), err instanceof Error ? err.message : undefined);
     }
   };
 
@@ -263,10 +295,10 @@ export function GatewayView({
         setSnippetTokenId("__env__");
         setSnippetSecret("$GATEWAY_API_KEY");
       }
-      notify("success", `已删除网关密钥「${tok.name}」`);
+      notify("success", tr(`已删除网关密钥「${tok.name}」`, `Deleted token "${tok.name}"`));
       await onDataChanged();
     } catch (err) {
-      notify("error", "删除失败", err instanceof Error ? err.message : undefined);
+      notify("error", tr("删除失败", "Delete failed"), err instanceof Error ? err.message : undefined);
     }
   };
 
@@ -282,7 +314,7 @@ export function GatewayView({
       const res = await api.revealToken(idNum);
       setSnippetSecret(res.secret);
     } catch (err) {
-      notify("error", "填充密钥失败", err instanceof Error ? err.message : undefined);
+      notify("error", tr("填充密钥失败", "Failed to load token"), err instanceof Error ? err.message : undefined);
     }
   };
 
@@ -343,7 +375,7 @@ export function GatewayView({
         return false;
       }
       if (!q) return true;
-      const genderLabel = GENDER_LABELS[v.gender] ?? v.gender;
+      const genderLabel = genderLabels[v.gender] ?? v.gender;
       return (
         v.id.toLowerCase().includes(q) ||
         v.label.toLowerCase().includes(q) ||
@@ -354,7 +386,7 @@ export function GatewayView({
         genderLabel.toLowerCase().includes(q)
       );
     });
-  }, [allVoices, providerFilter, modelQuery]);
+  }, [allVoices, providerFilter, modelQuery, genderLabels]);
 
   const allModelIdsText = filteredModels.map((m) => m.id).join("\n");
   const allVoiceIdsText = filteredVoices.map((v) => v.id).join("\n");
@@ -389,10 +421,10 @@ export function GatewayView({
   -H "Authorization: Bearer ${snippetSecret}" \\
   -H "OpenAI-Beta: realtime=v1"`;
 
-  const curlRealtimeTrans = `# URL（实时转写 intent 或浏览器子协议鉴权）
+  const curlRealtimeTrans = `# ${tr("URL（实时转写 intent 或浏览器子协议鉴权）", "URL (realtime transcription intent or subprotocol auth)")}
 ${wsBase}/v1/realtime?intent=transcription
 
-# 浏览器 WebSocket 无法传 Header 时可用 Sec-WebSocket-Protocol:
+# ${tr("浏览器 WebSocket 无法传 Header 时可用 Sec-WebSocket-Protocol:", "When browser WebSocket cannot send custom headers, use Sec-WebSocket-Protocol:")}
 # realtime, openai-insecure-api-key.${snippetSecret}`;
 
   return (
@@ -406,14 +438,19 @@ ${wsBase}/v1/realtime?intent=transcription
             </div>
             <div className="min-w-0 space-y-0.5">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-sm font-semibold text-foreground">语音网关</h2>
+                <h2 className="text-sm font-semibold text-foreground">
+                  {tr("语音网关", "Voice Gateway")}
+                </h2>
                 <AnimatedBadge size="sm" status="success">
-                  运行中
+                  {tr("运行中", "Running")}
                 </AnimatedBadge>
                 <span className="mono text-[11px] text-muted-foreground">v{data.version}</span>
               </div>
               <p className="text-xs text-muted-foreground">
-                {data.models.length} 个模型 · 4 种协议，一个地址 · {data.active_channels}/{data.total_channels} 上游通道活跃
+                {tr(
+                  `${data.models.length} 个模型 · 4 种协议，一个地址 · ${data.active_channels}/${data.total_channels} 上游通道活跃`,
+                  `${data.models.length} models · 4 protocols, one gateway · ${data.active_channels}/${data.total_channels} upstream channels active`,
+                )}
               </p>
             </div>
           </div>
@@ -426,13 +463,13 @@ ${wsBase}/v1/realtime?intent=transcription
           >
             <TabsList className="h-8">
               <TabsTrigger value="lan" className="text-xs px-2.5 py-1">
-                局域网
+                {tr("局域网", "LAN")}
               </TabsTrigger>
               <TabsTrigger value="local" className="text-xs px-2.5 py-1">
-                本机
+                {tr("本机", "Local")}
               </TabsTrigger>
               <TabsTrigger value="public" className="text-xs px-2.5 py-1">
-                公网
+                {tr("公网", "Public")}
               </TabsTrigger>
             </TabsList>
           </Tabs>
@@ -453,7 +490,7 @@ ${wsBase}/v1/realtime?intent=transcription
               value={`${activeBase}/v1`}
               showLabel
               sound={false}
-              labels={{ copy: "复制 URL", copied: "已复制" }}
+              labels={{ copy: tr("复制 URL", "Copy URL"), copied: tr("已复制", "Copied") }}
               className="h-7 px-2.5 rounded-[7px] text-xs shrink-0"
             />
           </div>
@@ -462,7 +499,7 @@ ${wsBase}/v1/realtime?intent=transcription
           <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-3 min-w-0">
               <span className="text-xs text-muted-foreground w-44 shrink-0">
-                网关根地址 (Gemini / MiniMax)
+                {tr("网关根地址 (Gemini / MiniMax)", "Gateway Origin (Gemini / MiniMax)")}
               </span>
               <span className="mono text-xs text-foreground truncate">
                 {activeBase}
@@ -472,7 +509,7 @@ ${wsBase}/v1/realtime?intent=transcription
               value={activeBase}
               showLabel
               sound={false}
-              labels={{ copy: "复制根地址", copied: "已复制" }}
+              labels={{ copy: tr("复制根地址", "Copy Origin"), copied: tr("已复制", "Copied") }}
               className="h-7 px-2.5 rounded-[7px] text-xs shrink-0"
             />
           </div>
@@ -491,7 +528,7 @@ ${wsBase}/v1/realtime?intent=transcription
               value={`${wsBase}/v1/realtime`}
               showLabel
               sound={false}
-              labels={{ copy: "复制 WS URL", copied: "已复制" }}
+              labels={{ copy: tr("复制 WS URL", "Copy WS URL"), copied: tr("已复制", "Copied") }}
               className="h-7 px-2.5 rounded-[7px] text-xs shrink-0"
             />
           </div>
@@ -502,7 +539,7 @@ ${wsBase}/v1/realtime?intent=transcription
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-3 min-w-0 flex-1">
                   <span className="text-xs text-muted-foreground w-44 shrink-0">
-                    公网域名 (CF Tunnel)
+                    {tr("公网域名 (CF Tunnel)", "Public Domain (Tunnel)")}
                   </span>
                   {!editingPublicUrl ? (
                     publicBase ? (
@@ -511,7 +548,10 @@ ${wsBase}/v1/realtime?intent=transcription
                       </span>
                     ) : (
                       <span className="text-xs text-muted-foreground">
-                        尚未设置（可填如 https://voice-gateway.example.com）
+                        {tr(
+                          "尚未设置（可填如 https://voice-gateway.example.com）",
+                          "Not configured (e.g. https://voice-gateway.example.com)",
+                        )}
                       </span>
                     )
                   ) : null}
@@ -524,7 +564,7 @@ ${wsBase}/v1/realtime?intent=transcription
                         value={`${publicBase}/v1`}
                         showLabel
                         sound={false}
-                        labels={{ copy: "复制 /v1", copied: "已复制" }}
+                        labels={{ copy: tr("复制 /v1", "Copy /v1"), copied: tr("已复制", "Copied") }}
                         className="h-7 px-2.5 rounded-[7px] text-xs"
                       />
                     ) : null}
@@ -537,7 +577,7 @@ ${wsBase}/v1/realtime?intent=transcription
                       className="h-7 px-2 rounded-[7px] text-xs"
                     >
                       <Pencil className="h-3 w-3" />
-                      {publicBase ? "修改" : "配置公网地址"}
+                      {publicBase ? tr("修改", "Edit") : tr("配置公网地址", "Set Public URL")}
                     </Button>
                   </div>
                 ) : null}
@@ -567,7 +607,7 @@ ${wsBase}/v1/realtime?intent=transcription
                     disabled={savingPublicUrl}
                     className="h-8 px-3 rounded-[7px] text-xs"
                   >
-                    {savingPublicUrl ? "保存中…" : "保存"}
+                    {savingPublicUrl ? tr("保存中…", "Saving…") : tr("保存", "Save")}
                   </Button>
                   <Button
                     type="button"
@@ -580,14 +620,19 @@ ${wsBase}/v1/realtime?intent=transcription
                     }}
                     className="h-8 px-2.5 rounded-[7px] text-xs"
                   >
-                    取消
+                    {tr("取消", "Cancel")}
                   </Button>
                 </form>
               ) : null}
             </div>
           ) : (
             <div className="px-3.5 py-2 flex items-center justify-between gap-2 text-xs text-muted-foreground">
-              <span>已挂载公网域名（如 Cloudflare Tunnel）？</span>
+              <span>
+                {tr(
+                  "已挂载公网域名（如 Cloudflare Tunnel）？",
+                  "Have a public domain (e.g. Cloudflare Tunnel)?",
+                )}
+              </span>
               <Button
                 type="button"
                 variant="ghost"
@@ -597,7 +642,7 @@ ${wsBase}/v1/realtime?intent=transcription
                 className="h-7 px-2 rounded-[7px] text-xs whitespace-nowrap shrink-0"
               >
                 <Pencil className="h-3 w-3 shrink-0" />
-                设置公网地址
+                {tr("设置公网地址", "Set Public URL")}
               </Button>
             </div>
           )}
@@ -608,9 +653,14 @@ ${wsBase}/v1/realtime?intent=transcription
       <section className="rounded-[10px] border border-border bg-card p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold text-foreground">网关密钥</h2>
+            <h2 className="text-sm font-semibold text-foreground">
+              {tr("网关密钥", "Gateway Tokens")}
+            </h2>
             <p className="text-xs text-muted-foreground">
-              为每个客户端创建独立网关密钥，按客户端分别统计调用次数、Token 与费用并支持一键复制或吊销
+              {tr(
+                "为每个客户端创建独立网关密钥，按客户端分别统计调用次数、Token 与费用并支持一键复制或吊销",
+                "Issue per-client API keys with isolated request, token, and spend attribution.",
+              )}
             </p>
           </div>
           <Button
@@ -622,7 +672,7 @@ ${wsBase}/v1/realtime?intent=transcription
             className="h-8 px-3 rounded-[8px] text-xs"
           >
             <Plus className="h-3.5 w-3.5" />
-            添加网关密钥
+            {tr("添加网关密钥", "New Token")}
           </Button>
         </div>
 
@@ -633,8 +683,8 @@ ${wsBase}/v1/realtime?intent=transcription
           >
             <div className="flex-1 min-w-[180px]">
               <Input
-                label="客户端名称"
-                placeholder="例如 OpenClaw / Memos / Alma"
+                label={tr("客户端名称", "Client Name")}
+                placeholder={tr("例如 OpenClaw / Memos / Alma", "e.g. OpenClaw / Memos / Alma")}
                 value={newName}
                 onChange={setNewName}
                 classNames={{
@@ -646,8 +696,8 @@ ${wsBase}/v1/realtime?intent=transcription
             </div>
             <div className="flex-1 min-w-[180px]">
               <Input
-                label="备注（可选）"
-                placeholder="例如 家庭笔记本语音插件"
+                label={tr("备注（可选）", "Note (optional)")}
+                placeholder={tr("例如 家庭笔记本语音插件", "e.g. MacBook voice plugin")}
                 value={newNote}
                 onChange={setNewNote}
                 classNames={{
@@ -663,12 +713,12 @@ ${wsBase}/v1/realtime?intent=transcription
                 size="sm"
                 state={createState}
                 sound={false}
-                loadingText="生成中…"
-                successText="已生成"
-                errorText="失败"
+                loadingText={tr("生成中…", "Creating…")}
+                successText={tr("已生成", "Created")}
+                errorText={tr("失败", "Failed")}
                 className="h-8 px-3.5 rounded-[7px] text-xs"
               >
-                创建密钥
+                {tr("创建密钥", "Create Token")}
               </StatefulButton>
               {data.tokens.length > 0 ? (
                 <Button
@@ -679,7 +729,7 @@ ${wsBase}/v1/realtime?intent=transcription
                   onClick={() => setShowCreateForm(false)}
                   className="h-8 px-2.5 rounded-[7px] text-xs"
                 >
-                  取消
+                  {tr("取消", "Cancel")}
                 </Button>
               ) : null}
             </div>
@@ -692,10 +742,10 @@ ${wsBase}/v1/realtime?intent=transcription
               <div className="flex items-center gap-2 text-xs">
                 <AnimatedBadge size="sm" status="success">
                   {revealedBanner.reason === "created"
-                    ? "新建密钥已就绪"
+                    ? tr("新建密钥已就绪", "Token Ready")
                     : revealedBanner.reason === "rotated"
-                      ? "密钥已轮换"
-                      : "明文密钥"}
+                      ? tr("密钥已轮换", "Token Rotated")
+                      : tr("明文密钥", "Secret Key")}
                 </AnimatedBadge>
                 <span className="font-medium text-foreground">{revealedBanner.name}</span>
               </div>
@@ -708,7 +758,7 @@ ${wsBase}/v1/realtime?intent=transcription
                 value={revealedBanner.secret}
                 showLabel
                 sound={false}
-                labels={{ copy: "复制密钥", copied: "已复制" }}
+                labels={{ copy: tr("复制密钥", "Copy Token"), copied: tr("已复制", "Copied") }}
                 className="h-7 px-2.5 rounded-[7px] text-xs"
               />
               <Button
@@ -716,7 +766,7 @@ ${wsBase}/v1/realtime?intent=transcription
                 variant="ghost"
                 size="icon"
                 sound={false}
-                aria-label="关闭密钥提示"
+                aria-label={tr("关闭密钥提示", "Dismiss token banner")}
                 onClick={() => setRevealedBanner(null)}
                 className="h-7 w-7 rounded-[7px]"
               >
@@ -728,7 +778,10 @@ ${wsBase}/v1/realtime?intent=transcription
 
         {data.tokens.length === 0 ? (
           <div className="rounded-[8px] border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
-            尚未创建独立的客户端网关密钥。上方填写名称即可一键生成 <code className="mono">sk-vg-...</code> 密钥。
+            {tr(
+              "尚未创建独立的客户端网关密钥。上方填写名称即可一键生成 sk-vg-... 密钥。",
+              "No client gateway tokens yet. Enter a name above to issue an sk-vg-... key.",
+            )}
           </div>
         ) : (
           <div className="rounded-[8px] border border-border bg-background divide-y divide-border">
@@ -755,7 +808,7 @@ ${wsBase}/v1/realtime?intent=transcription
                       <button
                         type="button"
                         onClick={() => void handleCopyTokenSecret(tok)}
-                        title="点击复制完整密钥"
+                        title={tr("点击复制完整密钥", "Click to copy full key")}
                         className="inline-flex items-center gap-1.5 mono text-[11px] px-2 py-0.5 rounded-[6px] border border-border bg-card text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
                         <span>{tok.masked_token}</span>
@@ -767,7 +820,7 @@ ${wsBase}/v1/realtime?intent=transcription
                       </button>
                       {!tok.enabled ? (
                         <AnimatedBadge size="sm" status="neutral">
-                          已停用
+                          {tr("已停用", "Disabled")}
                         </AnimatedBadge>
                       ) : null}
                       {tok.note ? (
@@ -779,16 +832,18 @@ ${wsBase}/v1/realtime?intent=transcription
 
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 mono tabular text-[11px] text-muted-foreground pl-4">
                       <span>
-                        {formatUsageSegment("今天", tok.today_requests, tok.today_tokens, tok.today_spent_usd)}
+                        {formatUsageSegment(tr("今天", "Today"), tok.today_requests, tok.today_tokens, tok.today_spent_usd, lang)}
                       </span>
                       <span>
-                        {formatUsageSegment("本月", tok.month_requests, tok.month_tokens, tok.month_spent_usd)}
+                        {formatUsageSegment(tr("本月", "Month"), tok.month_requests, tok.month_tokens, tok.month_spent_usd, lang)}
                       </span>
                       <span>
-                        {formatUsageSegment("累计", tok.total_requests, tok.total_tokens, tok.total_spent_usd)}
+                        {formatUsageSegment(tr("累计", "Total"), tok.total_requests, tok.total_tokens, tok.total_spent_usd, lang)}
                       </span>
                       {tok.last_used_at > 0 ? (
-                        <span>最近调用 {formatTs(tok.last_used_at)}</span>
+                        <span>
+                          {tr("最近调用", "Last used")} {formatTs(tok.last_used_at)}
+                        </span>
                       ) : null}
                     </div>
                   </div>
@@ -798,7 +853,7 @@ ${wsBase}/v1/realtime?intent=transcription
                       checked={tok.enabled}
                       onCheckedChange={(v) => void handleToggleToken(tok, v)}
                       sound={false}
-                      aria-label={`切换密钥 ${tok.name} 启用状态`}
+                      aria-label={tr(`切换密钥 ${tok.name} 启用状态`, `Toggle token ${tok.name}`)}
                     />
 
                     {isRotating ? (
@@ -811,7 +866,7 @@ ${wsBase}/v1/realtime?intent=transcription
                           onClick={() => void handleRotateToken(tok)}
                           className="h-7 px-2 rounded-[6px] text-xs"
                         >
-                          确认轮换
+                          {tr("确认轮换", "Confirm Rotate")}
                         </Button>
                         <Button
                           type="button"
@@ -821,7 +876,7 @@ ${wsBase}/v1/realtime?intent=transcription
                           onClick={() => setConfirmRotateId(null)}
                           className="h-7 px-2 rounded-[6px] text-xs"
                         >
-                          取消
+                          {tr("取消", "Cancel")}
                         </Button>
                       </div>
                     ) : (
@@ -837,7 +892,7 @@ ${wsBase}/v1/realtime?intent=transcription
                         className="h-7 px-2 rounded-[6px] text-xs text-muted-foreground hover:text-foreground"
                       >
                         <RefreshCw className="h-3 w-3" />
-                        轮换
+                        {tr("轮换", "Rotate")}
                       </Button>
                     )}
 
@@ -851,7 +906,7 @@ ${wsBase}/v1/realtime?intent=transcription
                           onClick={() => void handleDeleteToken(tok)}
                           className="h-7 px-2 rounded-[6px] text-xs text-destructive border-destructive/40"
                         >
-                          确认删除
+                          {tr("确认删除", "Confirm Delete")}
                         </Button>
                         <Button
                           type="button"
@@ -861,7 +916,7 @@ ${wsBase}/v1/realtime?intent=transcription
                           onClick={() => setConfirmDeleteId(null)}
                           className="h-7 px-2 rounded-[6px] text-xs"
                         >
-                          取消
+                          {tr("取消", "Cancel")}
                         </Button>
                       </div>
                     ) : (
@@ -877,7 +932,7 @@ ${wsBase}/v1/realtime?intent=transcription
                         className="h-7 px-2 rounded-[6px] text-xs text-muted-foreground hover:text-destructive"
                       >
                         <Trash2 className="h-3 w-3" />
-                        删除
+                        {tr("删除", "Delete")}
                       </Button>
                     )}
                   </div>
@@ -891,7 +946,10 @@ ${wsBase}/v1/realtime?intent=transcription
           <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
             <KeyRound className="h-3.5 w-3.5 shrink-0" />
             <span>
-              当前仍兼容环境变量 <code className="mono">GATEWAY_API_KEY</code> 主密钥，现有服务无需立刻改动；建议逐步为不同客户端分发独立密钥。
+              {tr(
+                "当前仍兼容环境变量 GATEWAY_API_KEY 主密钥，现有服务无需立刻改动；建议逐步为不同客户端分发独立密钥。",
+                "Legacy env GATEWAY_API_KEY remains active for existing clients; issue per-client keys for isolated metrics.",
+              )}
             </span>
           </div>
         ) : null}
@@ -901,9 +959,14 @@ ${wsBase}/v1/realtime?intent=transcription
       <section className="rounded-[10px] border border-border bg-card p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold text-foreground">快速接入</h2>
+            <h2 className="text-sm font-semibold text-foreground">
+              {tr("快速接入", "Quick Connect")}
+            </h2>
             <p className="text-xs text-muted-foreground">
-              地址与密钥选好后直接复制命令测试；支持 OpenAI / Gemini / MiniMax / 小米 MiMo 4 种入站格式
+              {tr(
+                "地址与密钥选好后直接复制命令测试；支持 OpenAI / Gemini / MiniMax / 小米 MiMo 4 种入站格式",
+                "Pick an origin and key, then copy runnable commands across OpenAI, Gemini, MiniMax, and MiMo protocols.",
+              )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -914,17 +977,17 @@ ${wsBase}/v1/realtime?intent=transcription
                 sound={false}
               >
                 <SelectTrigger className="h-7 rounded-[7px] px-2.5 text-xs min-w-[160px]">
-                  <SelectValue placeholder="示例密钥" />
+                  <SelectValue placeholder={tr("示例密钥", "Token")} />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__env__" className="text-xs">
-                    变量占位 $GATEWAY_API_KEY
+                    {tr("变量占位 $GATEWAY_API_KEY", "Env placeholder $GATEWAY_API_KEY")}
                   </SelectItem>
                   {data.tokens
                     .filter((t) => t.enabled)
                     .map((t) => (
                       <SelectItem key={t.id} value={String(t.id)} className="text-xs">
-                        代入密钥：{t.name}
+                        {tr("代入密钥：", "Inject: ")}{t.name}
                       </SelectItem>
                     ))}
                 </SelectContent>
@@ -934,7 +997,10 @@ ${wsBase}/v1/realtime?intent=transcription
               value={`${activeBase}/v1`}
               showLabel
               sound={false}
-              labels={{ copy: `${activeBase}/v1`, copied: "已复制 Base URL" }}
+              labels={{
+                copy: `${activeBase}/v1`,
+                copied: tr("已复制 Base URL", "Copied Base URL"),
+              }}
               className="h-7 px-2.5 rounded-[7px] text-xs mono"
             />
           </div>
@@ -963,12 +1029,14 @@ ${wsBase}/v1/realtime?intent=transcription
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-muted-foreground">TTS 语音合成 (/v1/audio/speech)</span>
+                  <span className="text-xs font-medium text-muted-foreground">
+                    {tr("TTS 语音合成 (/v1/audio/speech)", "TTS Speech (/v1/audio/speech)")}
+                  </span>
                   <CopyButton
                     value={curlOpenAiTts}
                     showLabel
                     sound={false}
-                    labels={{ copy: "复制", copied: "已复制" }}
+                    labels={{ copy: tr("复制", "Copy"), copied: tr("已复制", "Copied") }}
                     className="h-7 px-2.5 rounded-[7px] text-xs"
                   />
                 </div>
@@ -979,12 +1047,14 @@ ${wsBase}/v1/realtime?intent=transcription
 
               <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-muted-foreground">STT 语音转写 (/v1/audio/transcriptions)</span>
+                  <span className="text-xs font-medium text-muted-foreground">
+                    {tr("STT 语音转写 (/v1/audio/transcriptions)", "STT Transcription (/v1/audio/transcriptions)")}
+                  </span>
                   <CopyButton
                     value={curlOpenAiStt}
                     showLabel
                     sound={false}
-                    labels={{ copy: "复制", copied: "已复制" }}
+                    labels={{ copy: tr("复制", "Copy"), copied: tr("已复制", "Copied") }}
                     className="h-7 px-2.5 rounded-[7px] text-xs"
                   />
                 </div>
@@ -999,13 +1069,16 @@ ${wsBase}/v1/realtime?intent=transcription
             <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-muted-foreground">
-                  Gemini 原生 :generateContent（也支持 :streamGenerateContent?alt=sse）
+                  {tr(
+                    "Gemini 原生 :generateContent（也支持 :streamGenerateContent?alt=sse）",
+                    "Gemini Native :generateContent (also supports :streamGenerateContent?alt=sse)",
+                  )}
                 </span>
                 <CopyButton
                   value={curlGeminiTts}
                   showLabel
                   sound={false}
-                  labels={{ copy: "复制", copied: "已复制" }}
+                  labels={{ copy: tr("复制", "Copy"), copied: tr("已复制", "Copied") }}
                   className="h-7 px-2.5 rounded-[7px] text-xs"
                 />
               </div>
@@ -1019,13 +1092,16 @@ ${wsBase}/v1/realtime?intent=transcription
             <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-muted-foreground">
-                  MiniMax 原生 /v1/t2a_v2（支持 stream: true Hex SSE）
+                  {tr(
+                    "MiniMax 原生 /v1/t2a_v2（支持 stream: true Hex SSE）",
+                    "MiniMax Native /v1/t2a_v2 (supports stream: true Hex SSE)",
+                  )}
                 </span>
                 <CopyButton
                   value={curlMinimaxTts}
                   showLabel
                   sound={false}
-                  labels={{ copy: "复制", copied: "已复制" }}
+                  labels={{ copy: tr("复制", "Copy"), copied: tr("已复制", "Copied") }}
                   className="h-7 px-2.5 rounded-[7px] text-xs"
                 />
               </div>
@@ -1039,13 +1115,16 @@ ${wsBase}/v1/realtime?intent=transcription
             <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-muted-foreground">
-                  小米 MiMo /v1/chat/completions audio SSE 流式
+                  {tr(
+                    "小米 MiMo /v1/chat/completions audio SSE 流式",
+                    "Xiaomi MiMo /v1/chat/completions audio SSE stream",
+                  )}
                 </span>
                 <CopyButton
                   value={curlMimoSse}
                   showLabel
                   sound={false}
-                  labels={{ copy: "复制", copied: "已复制" }}
+                  labels={{ copy: tr("复制", "Copy"), copied: tr("已复制", "Copied") }}
                   className="h-7 px-2.5 rounded-[7px] text-xs"
                 />
               </div>
@@ -1060,13 +1139,16 @@ ${wsBase}/v1/realtime?intent=transcription
               <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-muted-foreground">
-                    全双工 Realtime (gpt-realtime-2.1-mini · 连接前多 Key 容灾)
+                    {tr(
+                      "全双工 Realtime (gpt-realtime-2.1-mini · 连接前多 Key 容灾)",
+                      "Full-Duplex Realtime (gpt-realtime-2.1-mini · Pre-upgrade failover)",
+                    )}
                   </span>
                   <CopyButton
                     value={curlRealtimeDuplex}
                     showLabel
                     sound={false}
-                    labels={{ copy: "复制", copied: "已复制" }}
+                    labels={{ copy: tr("复制", "Copy"), copied: tr("已复制", "Copied") }}
                     className="h-7 px-2.5 rounded-[7px] text-xs"
                   />
                 </div>
@@ -1078,13 +1160,16 @@ ${wsBase}/v1/realtime?intent=transcription
               <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-muted-foreground">
-                    实时流式转写 (intent=transcription · 子协议鉴权)
+                    {tr(
+                      "实时流式转写 (intent=transcription · 子协议鉴权)",
+                      "Realtime Transcription (intent=transcription · Subprotocol Auth)",
+                    )}
                   </span>
                   <CopyButton
                     value={`${wsBase}/v1/realtime?intent=transcription`}
                     showLabel
                     sound={false}
-                    labels={{ copy: "复制 URL", copied: "已复制" }}
+                    labels={{ copy: tr("复制 URL", "Copy URL"), copied: tr("已复制", "Copied") }}
                     className="h-7 px-2.5 rounded-[7px] text-xs"
                   />
                 </div>
@@ -1102,7 +1187,9 @@ ${wsBase}/v1/realtime?intent=transcription
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold text-foreground">可用模型与指定音色</h2>
+              <h2 className="text-sm font-semibold text-foreground">
+                {tr("可用模型与指定音色", "Models & Voices Catalog")}
+              </h2>
               <span className="mono text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground tabular">
                 {catalogTab === "models" ? filteredModels.length : filteredVoices.length}
               </span>
@@ -1116,10 +1203,10 @@ ${wsBase}/v1/realtime?intent=transcription
             >
               <TabsList className="h-7">
                 <TabsTrigger value="models" className="text-xs px-2.5 py-0.5">
-                  可用模型 ({filteredModels.length})
+                  {tr("可用模型", "Models")} ({filteredModels.length})
                 </TabsTrigger>
                 <TabsTrigger value="voices" className="text-xs px-2.5 py-0.5">
-                  指定音色 ({filteredVoices.length})
+                  {tr("指定音色", "Voices")} ({filteredVoices.length})
                 </TabsTrigger>
               </TabsList>
             </Tabs>
@@ -1128,7 +1215,11 @@ ${wsBase}/v1/realtime?intent=transcription
           <div className="flex flex-wrap items-center gap-2">
             <div className="w-48 sm:w-56">
               <Input
-                placeholder={catalogTab === "models" ? "查找模型…" : "查找音色 ID / 风格…"}
+                placeholder={
+                  catalogTab === "models"
+                    ? tr("查找模型…", "Search models…")
+                    : tr("查找音色 ID / 风格…", "Search voice ID / style…")
+                }
                 value={modelQuery}
                 onChange={setModelQuery}
                 classNames={{
@@ -1142,8 +1233,11 @@ ${wsBase}/v1/realtime?intent=transcription
               showLabel
               sound={false}
               labels={{
-                copy: catalogTab === "models" ? "复制全部 ID" : "复制全部音色 ID",
-                copied: "已复制全部",
+                copy:
+                  catalogTab === "models"
+                    ? tr("复制全部 ID", "Copy All IDs")
+                    : tr("复制全部音色 ID", "Copy All Voice IDs"),
+                copied: tr("已复制全部", "Copied All"),
               }}
               className="h-7 px-2.5 rounded-[7px] text-xs"
             />
@@ -1152,7 +1246,7 @@ ${wsBase}/v1/realtime?intent=transcription
 
         {/* Provider Filter Bar */}
         <div className="flex flex-wrap items-center gap-1.5">
-          {CATALOG_PROVIDER_FILTERS.map((f) => {
+          {catalogFilters.map((f) => {
             const active = providerFilter === f.id;
             return (
               <button
@@ -1176,13 +1270,13 @@ ${wsBase}/v1/realtime?intent=transcription
           filteredModels.length === 0 ? (
             <div className="rounded-[8px] border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
               {modelQuery.trim()
-                ? `没有匹配「${modelQuery}」的模型。`
-                : "当前筛选条件下暂无可用模型。"}
+                ? tr(`没有匹配「${modelQuery}」的模型。`, `No models matching "${modelQuery}".`)
+                : tr("当前筛选条件下暂无可用模型。", "No models in this filter.")}
             </div>
           ) : (
             <div className="rounded-[8px] border border-border bg-background divide-y divide-border">
               {filteredModels.map((m) => {
-                const badge = PROTOCOL_BADGE[m.protocol] ?? {
+                const badge = protocolBadge[m.protocol] ?? {
                   short: m.protocol.toUpperCase(),
                   label: m.protocol,
                 };
@@ -1201,7 +1295,7 @@ ${wsBase}/v1/realtime?intent=transcription
                       </span>
                       {isDefault ? (
                         <AnimatedBadge size="sm" status="success">
-                          默认
+                          {tr("默认", "Default")}
                         </AnimatedBadge>
                       ) : null}
                       <div className="flex items-center gap-1 shrink-0">
@@ -1224,7 +1318,7 @@ ${wsBase}/v1/realtime?intent=transcription
                     <CopyButton
                       value={m.id}
                       sound={false}
-                      labels={{ copy: "复制模型 ID", copied: "已复制" }}
+                      labels={{ copy: tr("复制模型 ID", "Copy Model ID"), copied: tr("已复制", "Copied") }}
                       className="h-7 px-2 rounded-[6px] text-xs shrink-0"
                     />
                   </div>
@@ -1234,20 +1328,23 @@ ${wsBase}/v1/realtime?intent=transcription
           )
         ) : providerSummaries.length === 0 ? (
           <div className="rounded-[8px] border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
-            暂无供应商音色目录数据。
+            {tr("暂无供应商音色目录数据。", "No provider voice catalog loaded.")}
           </div>
         ) : filteredVoices.length === 0 ? (
           <div className="rounded-[8px] border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
             {providerFilter === "group_alias"
-              ? "路由组与别名沿用各成员通道音色，请切换具体供应商查看指定音色。"
+              ? tr(
+                  "路由组与别名沿用各成员通道音色，请切换具体供应商查看指定音色。",
+                  "Route groups and aliases inherit member provider voices. Pick a provider filter to inspect voices.",
+                )
               : modelQuery.trim()
-                ? `没有匹配「${modelQuery}」的音色。`
-                : "当前筛选条件下暂无指定音色。"}
+                ? tr(`没有匹配「${modelQuery}」的音色。`, `No voices matching "${modelQuery}".`)
+                : tr("当前筛选条件下暂无指定音色。", "No voices in this filter.")}
           </div>
         ) : (
           <div className="rounded-[8px] border border-border bg-background divide-y divide-border">
             {filteredVoices.map((v) => {
-              const genderLabel = GENDER_LABELS[v.gender] ?? v.gender;
+              const genderLabel = genderLabels[v.gender] ?? v.gender;
               return (
                 <div
                   key={`${v.protocol}:${v.id}`}
@@ -1272,7 +1369,7 @@ ${wsBase}/v1/realtime?intent=transcription
                     ) : null}
                     {v.is_default ? (
                       <AnimatedBadge size="sm" status="success">
-                        默认
+                        {tr("默认", "Default")}
                       </AnimatedBadge>
                     ) : null}
                     {v.note ? (
@@ -1285,7 +1382,7 @@ ${wsBase}/v1/realtime?intent=transcription
                   <CopyButton
                     value={v.id}
                     sound={false}
-                    labels={{ copy: "复制音色 ID", copied: "已复制" }}
+                    labels={{ copy: tr("复制音色 ID", "Copy Voice ID"), copied: tr("已复制", "Copied") }}
                     className="h-7 px-2 rounded-[6px] text-xs shrink-0"
                   />
                 </div>

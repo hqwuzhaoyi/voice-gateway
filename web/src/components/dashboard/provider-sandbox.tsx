@@ -31,12 +31,16 @@ import {
   type RealtimeTtsHandle,
 } from "@/lib/realtime-tts";
 import {
+  useAppI18n,
+  type AppLocale,
+} from "@/lib/app-i18n";
+import {
   GEMINI_FEMALE_VOICES,
   OPENAI_FEMALE_VOICES,
-  PROVIDER_META,
   XIAOMI_MIMO_VOICES,
   type ProtocolKind,
   formatUsd,
+  getProviderMeta,
 } from "./types";
 
 export const VOICE_GENDER_LABELS: Record<string, string> = {
@@ -44,6 +48,15 @@ export const VOICE_GENDER_LABELS: Record<string, string> = {
   male: "男声",
   neutral: "中性",
 };
+
+export function getGenderLabels(lang: AppLocale): Record<string, string> {
+  return lang === "en"
+    ? { female: "Female", male: "Male", neutral: "Neutral" }
+    : VOICE_GENDER_LABELS;
+}
+
+const DEFAULT_SAMPLE_ZH = "你好，这是来自 voice-gateway 管理台的实时语音合成与回环测试。";
+const DEFAULT_SAMPLE_EN = "Hello, this is a live speech synthesis and STT roundtrip test from voice-gateway.";
 
 const FALLBACK_MODELS: Record<ProtocolKind, ProviderModelSpec[]> = {
   gemini: [
@@ -344,7 +357,10 @@ export function ProviderSandbox({
   onDataChanged,
   notify,
 }: ProviderSandboxProps) {
-  const meta = PROVIDER_META[protocol];
+  const { lang, tr } = useAppI18n();
+  const providerMeta = useMemo(() => getProviderMeta(lang), [lang]);
+  const genderLabels = useMemo(() => getGenderLabels(lang), [lang]);
+  const meta = providerMeta[protocol];
   const defaults = useMemo(
     () => getProviderDefaultModels(protocol, settings),
     [protocol, settings],
@@ -396,7 +412,7 @@ export function ProviderSandbox({
 
   const [ttsMode, setTtsMode] = useState<"http" | "realtime">("http");
   const [sampleText, setSampleText] = useState(
-    "你好，这是来自 voice-gateway 管理台的实时语音合成与回环测试。",
+    lang === "en" ? DEFAULT_SAMPLE_EN : DEFAULT_SAMPLE_ZH,
   );
   const [selectedModel, setSelectedModel] = useState(defaultTtsId);
   const [selectedRealtimeModel, setSelectedRealtimeModel] = useState(defaultRealtimeId);
@@ -429,6 +445,15 @@ export function ProviderSandbox({
     setInternalVoice(nextVoice);
     onSelectedVoiceChange?.(nextVoice);
   };
+
+  useEffect(() => {
+    setSampleText((prev) => {
+      if (prev === DEFAULT_SAMPLE_ZH || prev === DEFAULT_SAMPLE_EN) {
+        return lang === "en" ? DEFAULT_SAMPLE_EN : DEFAULT_SAMPLE_ZH;
+      }
+      return prev;
+    });
+  }, [lang]);
 
   useEffect(() => {
     if (!ttsModels.some((m) => m.id === selectedModel)) {
@@ -529,12 +554,12 @@ export function ProviderSandbox({
         id: activeVoice,
         label: activeVoice,
         gender: "neutral",
-        note: "当前选中音色",
+        note: tr("当前选中音色", "Selected voice"),
         is_default: false,
       },
       ...catalogVoices,
     ];
-  }, [catalogVoices, activeVoice]);
+  }, [catalogVoices, activeVoice, tr]);
 
   const modelOptions = useMemo(() => {
     if (!selectedModel || ttsModels.some((m) => m.id === selectedModel)) {
@@ -546,11 +571,11 @@ export function ProviderSandbox({
         kind: "tts" as const,
         capabilities: ["tts"],
         is_default: false,
-        note: "当前模型",
+        note: tr("当前模型", "Current model"),
       },
       ...ttsModels,
     ];
-  }, [ttsModels, selectedModel]);
+  }, [ttsModels, selectedModel, tr]);
 
   const handleSynthesize = async () => {
     if (!sampleText.trim()) return;
@@ -582,7 +607,11 @@ export function ProviderSandbox({
       setTimeout(() => setTtsState("idle"), 1400);
     } catch (err) {
       setTtsState("error");
-      notify("error", `${meta.label} TTS 合成失败`, err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr(`${meta.label} TTS 合成失败`, `${meta.label} TTS synthesis failed`),
+        err instanceof Error ? err.message : undefined,
+      );
       setTimeout(() => setTtsState("idle"), 1600);
     }
   };
@@ -590,14 +619,17 @@ export function ProviderSandbox({
   const handleRealtimeSynthesize = () => {
     if (!sampleText.trim()) return;
     if (typeof window === "undefined" || typeof WebSocket === "undefined") {
-      notify("error", "当前浏览器不支持 WebSocket");
+      notify("error", tr("当前浏览器不支持 WebSocket", "WebSocket is not supported in this browser"));
       return;
     }
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) {
-      notify("error", "当前浏览器不支持 Web Audio 流式播放");
+      notify(
+        "error",
+        tr("当前浏览器不支持 Web Audio 流式播放", "Web Audio streaming is not supported in this browser"),
+      );
       return;
     }
 
@@ -667,7 +699,7 @@ export function ProviderSandbox({
           setRtStreaming(false);
           setRtProgress(null);
           setRtState("error");
-          notify("error", "Realtime WS 实时合成失败", msg);
+          notify("error", tr("Realtime WS 实时合成失败", "Realtime WS synthesis failed"), msg);
           void onDataChanged();
           setTimeout(() => setRtState("idle"), 1600);
         },
@@ -702,7 +734,11 @@ export function ProviderSandbox({
       setTimeout(() => setSttState("idle"), 1400);
     } catch (err) {
       setSttState("error");
-      notify("error", `${meta.label} STT 识别失败`, err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr(`${meta.label} STT 识别失败`, `${meta.label} STT transcription failed`),
+        err instanceof Error ? err.message : undefined,
+      );
       setTimeout(() => setSttState("idle"), 1600);
     }
   };
@@ -726,8 +762,11 @@ export function ProviderSandbox({
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
       notify(
         "error",
-        "当前浏览器上下文不支持麦克风录音",
-        "HTTP 非本机地址可能受安全限制，可改用上方回环或上传文件测试",
+        tr("当前浏览器上下文不支持麦克风录音", "Microphone capture is unavailable in this context"),
+        tr(
+          "HTTP 非本机地址可能受安全限制，可改用上方回环或上传文件测试",
+          "Insecure HTTP origins may block mic access; try roundtrip STT or file upload instead",
+        ),
       );
       return;
     }
@@ -762,7 +801,11 @@ export function ProviderSandbox({
       rec.start();
     } catch (err) {
       stopMicHardware();
-      notify("error", "无法启用麦克风", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("无法启用麦克风", "Unable to start microphone"),
+        err instanceof Error ? err.message : undefined,
+      );
     }
   };
 
@@ -805,14 +848,17 @@ export function ProviderSandbox({
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-semibold text-foreground">
-              {meta.label} 实时试听与 STT 回环测试台
+              {meta.label} {tr("实时试听与 STT 回环测试台", "Live Preview & STT Roundtrip Sandbox")}
             </h3>
             <span className="mono text-[11px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
-              锁定 {meta.short}
+              {tr(`锁定 ${meta.short}`, `Pinned ${meta.short}`)}
             </span>
           </div>
           <p className="text-xs text-muted-foreground mt-0.5">
-            直连当前供应商通道实测 TTS 合成与 STT 转写，复用 :8091 统一 IR 与本月计费账本
+            {tr(
+              "直连当前供应商通道实测 TTS 合成与 STT 转写，复用 :8091 统一 IR 与本月计费账本",
+              "Probe live TTS & STT directly on this provider using the :8091 IR pipeline and monthly ledger",
+            )}
           </p>
         </div>
 
@@ -821,8 +867,8 @@ export function ProviderSandbox({
           status={enabledChannels.length > 0 ? "success" : "neutral"}
         >
           {enabledChannels.length > 0
-            ? `${enabledChannels.length} 条可用通道`
-            : "暂无已启用通道"}
+            ? tr(`${enabledChannels.length} 条可用通道`, `${enabledChannels.length} active`)
+            : tr("暂无已启用通道", "No active channels")}
         </AnimatedBadge>
       </div>
 
@@ -859,27 +905,38 @@ export function ProviderSandbox({
           </div>
           <span className="text-[11px] text-muted-foreground">
             {ttsMode === "realtime"
-              ? "WebSocket 全双工流式合成 · 边收 PCM16 分片边播 · 结束后可重放 WAV 或回环 STT"
-              : "标准 REST 语音合成 · 支持 mp3 / wav / opus 与跨通道回退"}
+              ? tr(
+                  "WebSocket 全双工流式合成 · 边收 PCM16 分片边播 · 结束后可重放 WAV 或回环 STT",
+                  "Full-duplex WebSocket streaming · plays PCM16 chunks live · replay WAV or run STT after",
+                )
+              : tr(
+                  "标准 REST 语音合成 · 支持 mp3 / wav / opus 与跨通道回退",
+                  "Standard REST TTS · supports mp3 / wav / opus with cross-channel fallback",
+                )}
           </span>
         </div>
       ) : null}
 
       <div className="space-y-3">
         <label className="block space-y-1">
-          <span className="text-xs font-medium text-muted-foreground">试听文本</span>
+          <span className="text-xs font-medium text-muted-foreground">
+            {tr("试听文本", "Sample Text")}
+          </span>
           <textarea
             rows={2}
             value={sampleText}
             onChange={(e) => setSampleText(e.target.value)}
             className="w-full rounded-[8px] border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring resize-y"
-            placeholder="输入一段测试文本…"
+            placeholder={tr("输入一段测试文本…", "Enter sample text to synthesize…")}
           />
         </label>
 
         <Input
-          label="语气 / 风格指令 (instructions，可选)"
-          placeholder="例如：温柔开心，语速稍慢，像朋友轻声聊天"
+          label={tr("语气 / 风格指令 (instructions，可选)", "Style / tone instructions (optional)")}
+          placeholder={tr(
+            "例如：温柔开心，语速稍慢，像朋友轻声聊天",
+            "e.g. Warm and cheerful, slightly slower pace like chatting with a friend",
+          )}
           value={instructions}
           onChange={setInstructions}
           classNames={{
@@ -898,14 +955,16 @@ export function ProviderSandbox({
         >
           {ttsMode === "realtime" && supportsRealtime ? (
             <div className="space-y-1">
-              <div className="text-xs font-medium text-muted-foreground">Realtime 模型</div>
+              <div className="text-xs font-medium text-muted-foreground">
+                {tr("Realtime 模型", "Realtime Model")}
+              </div>
               <Select
                 value={selectedRealtimeModel}
                 onValueChange={setSelectedRealtimeModel}
                 sound={false}
               >
                 <SelectTrigger className="h-8 rounded-[8px] px-2.5 text-xs mono">
-                  <SelectValue placeholder="选择 Realtime 模型" />
+                  <SelectValue placeholder={tr("选择 Realtime 模型", "Select Realtime model")} />
                 </SelectTrigger>
                 <SelectContent>
                   {realtimeModels.map((m) => (
@@ -918,10 +977,12 @@ export function ProviderSandbox({
             </div>
           ) : (
             <div className="space-y-1">
-              <div className="text-xs font-medium text-muted-foreground">TTS 模型</div>
+              <div className="text-xs font-medium text-muted-foreground">
+                {tr("TTS 模型", "TTS Model")}
+              </div>
               <Select value={selectedModel} onValueChange={setSelectedModel} sound={false}>
                 <SelectTrigger className="h-8 rounded-[8px] px-2.5 text-xs mono">
-                  <SelectValue placeholder="选择模型" />
+                  <SelectValue placeholder={tr("选择模型", "Select model")} />
                 </SelectTrigger>
                 <SelectContent>
                   {modelOptions.map((m) => (
@@ -935,14 +996,16 @@ export function ProviderSandbox({
           )}
 
           <div className="space-y-1">
-            <div className="text-xs font-medium text-muted-foreground">指定音色</div>
+            <div className="text-xs font-medium text-muted-foreground">
+              {tr("指定音色", "Voice")}
+            </div>
             <Select value={activeVoice} onValueChange={updateVoice} sound={false}>
               <SelectTrigger className="h-8 rounded-[8px] px-2.5 text-xs">
-                <SelectValue placeholder="选择音色" />
+                <SelectValue placeholder={tr("选择音色", "Select voice")} />
               </SelectTrigger>
               <SelectContent>
                 {voiceOptions.map((v) => {
-                  const gender = VOICE_GENDER_LABELS[v.gender] ?? "";
+                  const gender = genderLabels[v.gender] ?? "";
                   const desc = v.label && v.label !== v.id ? v.label : v.note;
                   return (
                     <SelectItem key={v.id} value={v.id} className="text-xs">
@@ -957,10 +1020,12 @@ export function ProviderSandbox({
           </div>
 
           <div className="space-y-1">
-            <div className="text-xs font-medium text-muted-foreground">输出格式</div>
+            <div className="text-xs font-medium text-muted-foreground">
+              {tr("输出格式", "Output Format")}
+            </div>
             {ttsMode === "realtime" && supportsRealtime ? (
               <div className="h-8 rounded-[8px] border border-border bg-muted/40 px-2.5 flex items-center text-xs mono text-muted-foreground">
-                pcm16 · 24 kHz (实时流式)
+                {tr("pcm16 · 24 kHz (实时流式)", "pcm16 · 24 kHz (live stream)")}
               </div>
             ) : (
               <Select
@@ -982,7 +1047,9 @@ export function ProviderSandbox({
 
           {showChannelSelector ? (
             <div className="space-y-1">
-              <div className="text-xs font-medium text-muted-foreground">指定通道</div>
+              <div className="text-xs font-medium text-muted-foreground">
+                {tr("指定通道", "Target Channel")}
+              </div>
               <Select
                 value={selectedChannelId}
                 onValueChange={setSelectedChannelId}
@@ -993,7 +1060,10 @@ export function ProviderSandbox({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__auto__" className="text-xs">
-                    按优先级自动调度 ({enabledChannels.length} 条)
+                    {tr(
+                      `按优先级自动调度 (${enabledChannels.length} 条)`,
+                      `Auto by priority (${enabledChannels.length})`,
+                    )}
                   </SelectItem>
                   {enabledChannels.map((ch, idx) => (
                     <SelectItem key={ch.id} value={String(ch.id)} className="text-xs">
@@ -1016,13 +1086,13 @@ export function ProviderSandbox({
                 disabled={!sampleText.trim() || rtStreaming}
                 sound={false}
                 icon={<Radio className="h-3.5 w-3.5" />}
-                loadingText="实时播放中…"
-                successText="流式完成"
-                errorText="连接失败"
+                loadingText={tr("实时播放中…", "Streaming…")}
+                successText={tr("流式完成", "Done")}
+                errorText={tr("连接失败", "Failed")}
                 onClick={handleRealtimeSynthesize}
                 className="h-8 px-3.5 rounded-[8px] text-xs font-medium"
               >
-                实时流式试听
+                {tr("实时流式试听", "Stream Realtime")}
               </StatefulButton>
 
               {rtStreaming ? (
@@ -1035,7 +1105,7 @@ export function ProviderSandbox({
                   className="h-8 px-3 rounded-[8px] text-xs"
                 >
                   <Square className="h-3 w-3" />
-                  停止
+                  {tr("停止", "Stop")}
                 </Button>
               ) : null}
             </>
@@ -1047,13 +1117,13 @@ export function ProviderSandbox({
               disabled={!sampleText.trim()}
               sound={false}
               icon={<Volume2 className="h-3.5 w-3.5" />}
-              loadingText="合成中…"
-              successText="合成完成"
-              errorText="合成失败"
+              loadingText={tr("合成中…", "Synthesizing…")}
+              successText={tr("合成完成", "Done")}
+              errorText={tr("合成失败", "Failed")}
               onClick={handleSynthesize}
               className="h-8 px-3.5 rounded-[8px] text-xs font-medium"
             >
-              合成并试听
+              {tr("合成并试听", "Synthesize & Play")}
             </StatefulButton>
           )}
 
@@ -1064,13 +1134,13 @@ export function ProviderSandbox({
               size="sm"
               state={sttState}
               sound={false}
-              loadingText="识别中…"
-              successText="回环完成"
-              errorText="识别失败"
+              loadingText={tr("识别中…", "Transcribing…")}
+              successText={tr("回环完成", "Done")}
+              errorText={tr("识别失败", "Failed")}
               onClick={handleRoundtripStt}
               className="h-8 px-3 rounded-[8px] text-xs"
             >
-              STT 回环识别 ({sttModelName})
+              {tr("STT 回环识别", "Roundtrip STT")} ({sttModelName})
             </StatefulButton>
           ) : null}
         </div>
@@ -1081,22 +1151,35 @@ export function ProviderSandbox({
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2">
               <AnimatedBadge size="sm" status="info">
-                WS 流式进行中
+                {tr("WS 流式进行中", "WS Streaming")}
               </AnimatedBadge>
               <span className="text-foreground">
                 {rtProgress.stage === "connecting"
-                  ? "正在建立 WebSocket 握手…"
+                  ? tr("正在建立 WebSocket 握手…", "Establishing WebSocket handshake…")
                   : rtProgress.stage === "configuring"
-                    ? "正在下发 session.update，等待首包音频…"
-                    : "正在实时解码并播放 PCM16 音频分片…"}
+                    ? tr(
+                        "正在下发 session.update，等待首包音频…",
+                        "Sending session.update, waiting for first audio delta…",
+                      )
+                    : tr(
+                        "正在实时解码并播放 PCM16 音频分片…",
+                        "Decoding & playing PCM16 audio chunks live…",
+                      )}
               </span>
             </div>
             <div className="flex items-center gap-3 mono tabular text-muted-foreground">
               {rtProgress.firstAudioMs !== null ? (
-                <span>首包 {rtProgress.firstAudioMs} ms</span>
+                <span>
+                  {tr(`首包 ${rtProgress.firstAudioMs} ms`, `TTFA ${rtProgress.firstAudioMs} ms`)}
+                </span>
               ) : null}
-              <span>分片 {rtProgress.chunkCount}</span>
-              <span>时长 {rtProgress.audioDurationSec.toFixed(1)}s</span>
+              <span>{tr(`分片 ${rtProgress.chunkCount}`, `Chunks ${rtProgress.chunkCount}`)}</span>
+              <span>
+                {tr(
+                  `时长 ${rtProgress.audioDurationSec.toFixed(1)}s`,
+                  `Duration ${rtProgress.audioDurationSec.toFixed(1)}s`,
+                )}
+              </span>
             </div>
           </div>
           {rtProgress.transcript ? (
@@ -1126,7 +1209,9 @@ export function ProviderSandbox({
             </div>
             <div className="flex items-center gap-3 mono tabular text-xs text-muted-foreground">
               {ttsResult.firstAudioMs != null ? (
-                <span>首包 {ttsResult.firstAudioMs} ms</span>
+                <span>
+                  {tr(`首包 ${ttsResult.firstAudioMs} ms`, `TTFA ${ttsResult.firstAudioMs} ms`)}
+                </span>
               ) : null}
               {ttsResult.audioDurationSec != null ? (
                 <span>{ttsResult.audioDurationSec.toFixed(1)}s</span>
@@ -1139,7 +1224,8 @@ export function ProviderSandbox({
           </div>
           {ttsResult.transcript ? (
             <p className="text-xs text-muted-foreground leading-relaxed">
-              字幕：{ttsResult.transcript}
+              {tr("字幕：", "Transcript: ")}
+              {ttsResult.transcript}
             </p>
           ) : null}
 
@@ -1149,7 +1235,7 @@ export function ProviderSandbox({
               variant="outline"
               size="icon"
               sound={false}
-              aria-label={playing ? "暂停试听" : "播放试听"}
+              aria-label={playing ? tr("暂停试听", "Pause playback") : tr("播放试听", "Play audio")}
               onClick={togglePlayback}
               className="h-8 w-8 rounded-full shrink-0"
             >
@@ -1173,7 +1259,9 @@ export function ProviderSandbox({
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <Mic className="h-3.5 w-3.5 text-foreground shrink-0" />
             <span>
-              STT 实时校验（<span className="mono text-foreground">{sttModelName}</span> · 麦克风或上传音频）
+              {tr("STT 实时校验", "Live STT Check")}（
+              <span className="mono text-foreground">{sttModelName}</span> ·{" "}
+              {tr("麦克风或上传音频", "Microphone or audio file")}）
             </span>
           </div>
 
@@ -1185,11 +1273,11 @@ export function ProviderSandbox({
               onSend={handleMicSend}
               maxDuration={45}
               labels={{
-                record: "录音识别",
-                send: "发送识别",
-                discard: "取消录音",
-                recording: "正在录音",
-                sent: "已发送",
+                record: tr("录音识别", "Record STT"),
+                send: tr("发送识别", "Transcribe"),
+                discard: tr("取消录音", "Cancel"),
+                recording: tr("正在录音", "Recording"),
+                sent: tr("已发送", "Sent"),
               }}
             />
 
@@ -1209,7 +1297,7 @@ export function ProviderSandbox({
               className="h-8 px-3 rounded-[8px] text-xs whitespace-nowrap shrink-0"
             >
               <Upload className="h-3.5 w-3.5 shrink-0" />
-              <span>上传音频</span>
+              <span>{tr("上传音频", "Upload Audio")}</span>
             </Button>
           </div>
         </div>

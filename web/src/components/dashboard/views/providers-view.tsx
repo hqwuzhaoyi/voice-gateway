@@ -47,15 +47,16 @@ import {
   type ProviderSummaryItem,
   type SettingsPatch,
 } from "@/lib/api";
+import { useAppI18n } from "@/lib/app-i18n";
 import { cn } from "@/lib/utils";
 import {
   ProviderSandbox,
-  VOICE_GENDER_LABELS,
+  getGenderLabels,
   getProviderCatalogModels,
   getProviderCatalogVoices,
   getProviderDefaultModels,
 } from "../provider-sandbox";
-import { PROVIDER_META, type ProtocolKind, formatUsd } from "../types";
+import { getProviderMeta, type ProtocolKind, formatUsd } from "../types";
 
 export interface ProvidersViewProps {
   channels: ChannelItem[];
@@ -75,8 +76,16 @@ type SortableChannelItem = Omit<ChannelItem, "id"> & { id: string; numId: number
 const PROTOCOLS: ProtocolKind[] = ["gemini", "openai", "minimax", "xiaomi_mimo"];
 
 const MIMO_BASE_PRESETS = [
-  { label: "按量 api.xiaomimimo.com/v1", url: "https://api.xiaomimimo.com/v1" },
-  { label: "Token Plan token-plan-cn.xiaomimimo.com/v1", url: "https://token-plan-cn.xiaomimimo.com/v1" },
+  {
+    zh: "按量 api.xiaomimimo.com/v1",
+    en: "Pay-as-you-go api.xiaomimimo.com/v1",
+    url: "https://api.xiaomimimo.com/v1",
+  },
+  {
+    zh: "Token Plan token-plan-cn.xiaomimimo.com/v1",
+    en: "Token Plan token-plan-cn.xiaomimimo.com/v1",
+    url: "https://token-plan-cn.xiaomimimo.com/v1",
+  },
 ];
 
 function extractHostBadge(urlStr: string): string {
@@ -197,6 +206,9 @@ export function ProvidersView({
   onDataChanged,
   notify,
 }: ProvidersViewProps) {
+  const { lang, tr } = useAppI18n();
+  const providerMeta = useMemo(() => getProviderMeta(lang), [lang]);
+  const genderLabels = useMemo(() => getGenderLabels(lang), [lang]);
   const [activeTab, setActiveTab] = useState<ProviderTab>("all");
 
   // Per-provider API base inline draft & save state
@@ -268,8 +280,8 @@ export function ProvidersView({
   }, [providerSummaries]);
 
   const applyProtocolDefaults = (proto: ProtocolKind, prevProto?: ProtocolKind) => {
-    const nextMeta = PROVIDER_META[proto];
-    const prevMeta = prevProto ? PROVIDER_META[prevProto] : null;
+    const nextMeta = providerMeta[proto];
+    const prevMeta = prevProto ? providerMeta[prevProto] : null;
     if (!formApiBase.trim() || (prevMeta && formApiBase === prevMeta.defaultBase)) {
       setFormApiBase(nextMeta.defaultBase);
     }
@@ -281,7 +293,7 @@ export function ProvidersView({
       (PROTOCOLS.includes(activeTab as ProtocolKind)
         ? (activeTab as ProtocolKind)
         : "gemini");
-    const meta = PROVIDER_META[proto];
+    const meta = providerMeta[proto];
     setEditingId(null);
     setEditingMasked("");
     setFormProtocol(proto);
@@ -341,10 +353,14 @@ export function ProvidersView({
         );
       }
       await api.reorderChannels(fullIds);
-      notify("success", "通道优先级顺序已更新");
+      notify("success", tr("通道优先级顺序已更新", "Channel priority order updated"));
       await onDataChanged();
     } catch (err) {
-      notify("error", "排序保存失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("排序保存失败", "Failed to save channel order"),
+        err instanceof Error ? err.message : undefined,
+      );
     }
   };
 
@@ -353,11 +369,17 @@ export function ProvidersView({
       await api.updateChannel(item.id, { enabled: nextEnabled });
       notify(
         "success",
-        nextEnabled ? `已启用「${item.name}」` : `已禁用「${item.name}」`,
+        nextEnabled
+          ? tr(`已启用「${item.name}」`, `Enabled "${item.name}"`)
+          : tr(`已禁用「${item.name}」`, `Disabled "${item.name}"`),
       );
       await onDataChanged();
     } catch (err) {
-      notify("error", "状态更新失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("状态更新失败", "Failed to update channel state"),
+        err instanceof Error ? err.message : undefined,
+      );
     }
   };
 
@@ -368,14 +390,18 @@ export function ProvidersView({
       if (res.ok) {
         notify(
           "success",
-          `${item.name} 连通正常`,
+          tr(`${item.name} 连通正常`, `${item.name} is healthy`),
           `${res.protocol} · ${res.target ?? ""} · ${res.latency_ms ?? 0} ms`,
         );
       } else {
-        notify("error", `${item.name} 探测异常`, res.error);
+        notify("error", tr(`${item.name} 探测异常`, `${item.name} probe failed`), res.error);
       }
     } catch (err) {
-      notify("error", `${item.name} 探测失败`, err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr(`${item.name} 探测失败`, `${item.name} probe error`),
+        err instanceof Error ? err.message : undefined,
+      );
     } finally {
       setProbingId(null);
     }
@@ -388,14 +414,18 @@ export function ProvidersView({
       if (res.ok) {
         notify(
           "success",
-          "全局 MiniMax 连通正常",
+          tr("全局 MiniMax 连通正常", "Global MiniMax is healthy"),
           `${res.model ?? ""} · ${res.latency_ms ?? 0} ms`,
         );
       } else {
-        notify("error", "全局 MiniMax 探测异常", res.error);
+        notify("error", tr("全局 MiniMax 探测异常", "Global MiniMax probe failed"), res.error);
       }
     } catch (err) {
-      notify("error", "全局 MiniMax 探测失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("全局 MiniMax 探测失败", "Global MiniMax probe error"),
+        err instanceof Error ? err.message : undefined,
+      );
     } finally {
       setProbingMinimaxGlobal(false);
     }
@@ -404,10 +434,18 @@ export function ProvidersView({
   const handleResetChannel = async (item: ChannelItem) => {
     try {
       await api.resetChannel(item.id, false);
-      notify("success", `${item.name} 已恢复可用状态`, "保留本月已计费用，仅清除耗尽标记");
+      notify(
+        "success",
+        tr(`${item.name} 已恢复可用状态`, `${item.name} restored to active`),
+        tr("保留本月已计费用，仅清除耗尽标记", "Monthly spend retained; exhausted flag cleared"),
+      );
       await onDataChanged();
     } catch (err) {
-      notify("error", "复位失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("复位失败", "Reset failed"),
+        err instanceof Error ? err.message : undefined,
+      );
     }
   };
 
@@ -415,10 +453,14 @@ export function ProvidersView({
     try {
       await api.deleteChannel(item.id);
       setConfirmDeleteId(null);
-      notify("success", `已删除通道「${item.name}」`);
+      notify("success", tr(`已删除通道「${item.name}」`, `Deleted channel "${item.name}"`));
       await onDataChanged();
     } catch (err) {
-      notify("error", "删除失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("删除失败", "Delete failed"),
+        err instanceof Error ? err.message : undefined,
+      );
     }
   };
 
@@ -426,15 +468,30 @@ export function ProvidersView({
     e.preventDefault();
     const limitNum = Number(formLimit);
     if (!formName.trim() || !Number.isFinite(limitNum) || limitNum < 0) {
-      notify("error", "请填写有效名称和月度封顶金额（USD >= 0，0 表示不封顶）");
+      notify(
+        "error",
+        tr(
+          "请填写有效名称和月度封顶金额（USD >= 0，0 表示不封顶）",
+          "Provide a valid channel name and monthly cap (USD >= 0, 0 for unlimited)",
+        ),
+      );
       return;
     }
     if (!formCapTts && !formCapStt) {
-      notify("error", "请至少启用 TTS 或 STT 中的一项能力");
+      notify(
+        "error",
+        tr("请至少启用 TTS 或 STT 中的一项能力", "Enable at least one capability: TTS or STT"),
+      );
       return;
     }
     if (editingId === null && !formSecret.trim()) {
-      notify("error", `新建 ${PROVIDER_META[formProtocol].label} 通道必须填写 API Key`);
+      notify(
+        "error",
+        tr(
+          `新建 ${providerMeta[formProtocol].label} 通道必须填写 API Key`,
+          `API Key is required for a new ${providerMeta[formProtocol].label} channel`,
+        ),
+      );
       return;
     }
     setSaveChannelState("loading");
@@ -453,7 +510,7 @@ export function ProvidersView({
           monthly_limit_usd: limitNum,
           enabled: formEnabled,
         });
-        notify("success", `已更新通道「${formName.trim()}」`);
+        notify("success", tr(`已更新通道「${formName.trim()}」`, `Updated "${formName.trim()}"`));
       } else {
         await api.createChannel({
           name: formName.trim(),
@@ -467,7 +524,7 @@ export function ProvidersView({
           monthly_limit_usd: limitNum,
           enabled: formEnabled,
         });
-        notify("success", `已添加通道「${formName.trim()}」`);
+        notify("success", tr(`已添加通道「${formName.trim()}」`, `Added "${formName.trim()}"`));
       }
       setSaveChannelState("success");
       await onDataChanged();
@@ -477,7 +534,11 @@ export function ProvidersView({
       }, 320);
     } catch (err) {
       setSaveChannelState("error");
-      notify("error", "保存失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("保存失败", "Save failed"),
+        err instanceof Error ? err.message : undefined,
+      );
       setTimeout(() => setSaveChannelState("idle"), 1500);
     }
   };
@@ -486,18 +547,28 @@ export function ProvidersView({
     e.preventDefault();
     const cleaned = baseDrafts[proto].trim();
     if (!cleaned) {
-      notify("error", "API Base URL 不能为空");
+      notify("error", tr("API Base URL 不能为空", "API Base URL cannot be empty"));
       return;
     }
     setBaseSaveState((prev) => ({ ...prev, [proto]: "loading" }));
     try {
       await api.updateSettings(buildApiBasePatch(proto, cleaned));
       setBaseSaveState((prev) => ({ ...prev, [proto]: "success" }));
-      notify("success", `${PROVIDER_META[proto].label} API Base URL 已保存`);
+      notify(
+        "success",
+        tr(
+          `${providerMeta[proto].label} API Base URL 已保存`,
+          `${providerMeta[proto].label} API Base URL saved`,
+        ),
+      );
       await onDataChanged();
     } catch (err) {
       setBaseSaveState((prev) => ({ ...prev, [proto]: "error" }));
-      notify("error", "保存失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("保存失败", "Save failed"),
+        err instanceof Error ? err.message : undefined,
+      );
     } finally {
       setTimeout(() => {
         setBaseSaveState((prev) => ({ ...prev, [proto]: "idle" }));
@@ -512,12 +583,19 @@ export function ProvidersView({
       setConfirmResetProto(null);
       notify(
         "success",
-        `已清空 ${PROVIDER_META[proto].label} ${res.month} 月度账本`,
-        "其他供应商账本不受影响",
+        tr(
+          `已清空 ${providerMeta[proto].label} ${res.month} 月度账本`,
+          `Reset ${providerMeta[proto].label} ${res.month} ledger`,
+        ),
+        tr("其他供应商账本不受影响", "Other provider ledgers were untouched"),
       );
       await onDataChanged();
     } catch (err) {
-      notify("error", "账本重置失败", err instanceof Error ? err.message : undefined);
+      notify(
+        "error",
+        tr("账本重置失败", "Ledger reset failed"),
+        err instanceof Error ? err.message : undefined,
+      );
     } finally {
       setResettingProto(null);
     }
@@ -525,7 +603,10 @@ export function ProvidersView({
 
   const handleAuditionVoice = (proto: ProtocolKind, voiceId: string) => {
     setSandboxVoiceByProto((prev) => ({ ...prev, [proto]: voiceId }));
-    notify("info", `已选入音色「${voiceId}」至下方试听台`);
+    notify(
+      "info",
+      tr(`已选入音色「${voiceId}」至下方试听台`, `Loaded voice "${voiceId}" into the sandbox`),
+    );
     if (typeof document !== "undefined") {
       document
         .getElementById(`provider-sandbox-${proto}`)
@@ -547,12 +628,21 @@ export function ProvidersView({
 
     const title =
       filterProto === "all"
-        ? "全部上游协议通道"
-        : `${PROVIDER_META[filterProto].label} API Keys / 通道池`;
+        ? tr("全部上游协议通道", "All Upstream Channels")
+        : tr(
+            `${providerMeta[filterProto].label} API Keys / 通道池`,
+            `${providerMeta[filterProto].label} API Keys / Channel Pool`,
+          );
     const subtitle =
       filterProto === "all"
-        ? "同协议内按从上到下优先级顺次调度；拖动左侧手柄调整顺序，点上方供应商卡片可进入专属配置与试听台"
-        : "按从上到下优先级顺次调度；拖动手柄调整优先级，单条通道可单独探测、启用或设置月度封顶";
+        ? tr(
+            "同协议内按从上到下优先级顺次调度；拖动左侧手柄调整顺序，点上方供应商卡片可进入专属配置与试听台",
+            "Dispatched top-to-bottom within each protocol; drag handles to reorder or open a provider card for its sandbox",
+          )
+        : tr(
+            "按从上到下优先级顺次调度；拖动手柄调整优先级，单条通道可单独探测、启用或设置月度封顶",
+            "Dispatched top-to-bottom by priority; drag to reorder or probe, toggle, and cap individual channels",
+          );
 
     return (
       <section className="rounded-[10px] border border-border bg-card p-4 space-y-4">
@@ -569,36 +659,39 @@ export function ProvidersView({
             className="h-8 px-3 rounded-[8px] text-xs"
           >
             <Plus className="h-3.5 w-3.5" />
-            添加通道
+            {tr("添加通道", "Add Channel")}
           </Button>
         </div>
 
         {sortableItems.length === 0 ? (
           <div className="rounded-[8px] border border-dashed border-border py-8 text-center text-xs text-muted-foreground">
-            当前分类暂无配置通道，点击右上角「添加通道」即可接入。
+            {tr(
+              "当前分类暂无配置通道，点击右上角「添加通道」即可接入。",
+              'No channels configured here yet. Click "Add Channel" above to get started.',
+            )}
           </div>
         ) : (
           <SortableList
             items={sortableItems}
             onItemsChange={(next) => void handleReorder(filterProto, next)}
             getItemLabel={(item) => item.name}
-            label="上游通道优先级排序"
+            label={tr("上游通道优先级排序", "Channel Priority Order")}
             labels={{
-              reorder: "拖动或用上下方向键调整 {item} 优先级",
-              undo: "撤销排序",
+              reorder: tr("拖动或用上下方向键调整 {item} 优先级", "Drag or use arrows to reorder {item}"),
+              undo: tr("撤销排序", "Undo reorder"),
             }}
             className="max-w-none space-y-2"
           >
             {(listItems) => (
               <>
                 <SortableListGroup
-                  aria-label="上游通道优先级排序"
+                  aria-label={tr("上游通道优先级排序", "Channel Priority Order")}
                   className="max-w-none space-y-2"
                 >
                   {listItems.map((item, idx) => {
                     const raw = channels.find((c) => c.id === item.numId);
                     if (!raw) return null;
-                    const meta = PROVIDER_META[raw.protocol];
+                    const meta = providerMeta[raw.protocol];
                     const caps = parseCapabilities(raw.capabilities);
                     const hasCap = raw.monthly_limit_usd > 0;
                     const pct = hasCap
@@ -646,15 +739,15 @@ export function ProvidersView({
                               ) : null}
                               {!raw.enabled ? (
                                 <AnimatedBadge size="sm" status="neutral">
-                                  已禁用
+                                  {tr("已禁用", "Disabled")}
                                 </AnimatedBadge>
                               ) : raw.exhausted ? (
                                 <AnimatedBadge size="sm" status="danger">
-                                  已耗尽
+                                  {tr("已耗尽", "Exhausted")}
                                 </AnimatedBadge>
                               ) : (
                                 <AnimatedBadge size="sm" status="success">
-                                  可用
+                                  {tr("可用", "Active")}
                                 </AnimatedBadge>
                               )}
                             </div>
@@ -663,13 +756,16 @@ export function ProvidersView({
                               <span className="mono tabular text-xs text-foreground">
                                 {hasCap
                                   ? `${formatUsd(raw.spent_usd)} / ${formatUsd(raw.monthly_limit_usd)}`
-                                  : `${formatUsd(raw.spent_usd)} · 不限额 (${raw.requests} 次)`}
+                                  : tr(
+                                      `${formatUsd(raw.spent_usd)} · 不限额 (${raw.requests} 次)`,
+                                      `${formatUsd(raw.spent_usd)} · Uncapped (${raw.requests} reqs)`,
+                                    )}
                               </span>
                               <Switch
                                 checked={raw.enabled}
                                 onCheckedChange={(v) => void handleToggleEnabled(raw, v)}
                                 sound={false}
-                                ariaLabel={`切换 ${raw.name} 启用状态`}
+                                ariaLabel={tr(`切换 ${raw.name} 启用状态`, `Toggle ${raw.name}`)}
                               />
                             </div>
                           </div>
@@ -691,7 +787,9 @@ export function ProvidersView({
 
                           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                             <span className="mono truncate">
-                              {raw.api_base.trim() ? raw.api_base : "继承协议全局 Base URL"}
+                              {raw.api_base.trim()
+                                ? raw.api_base
+                                : tr("继承协议全局 Base URL", "Inherits protocol Base URL")}
                             </span>
                             <div className="flex items-center gap-1.5 shrink-0">
                               <Button
@@ -704,7 +802,7 @@ export function ProvidersView({
                                 className="h-7 px-2 rounded-[6px] text-xs"
                               >
                                 <Activity className="h-3 w-3" />
-                                {probingId === raw.id ? "探测中…" : "测试"}
+                                {probingId === raw.id ? tr("探测中…", "Probing…") : tr("测试", "Test")}
                               </Button>
                               {raw.exhausted ? (
                                 <Button
@@ -716,7 +814,7 @@ export function ProvidersView({
                                   className="h-7 px-2 rounded-[6px] text-xs"
                                 >
                                   <RotateCcw className="h-3 w-3" />
-                                  复位
+                                  {tr("复位", "Reset")}
                                 </Button>
                               ) : null}
                               <Button
@@ -728,7 +826,7 @@ export function ProvidersView({
                                 className="h-7 px-2 rounded-[6px] text-xs"
                               >
                                 <Pencil className="h-3 w-3" />
-                                编辑
+                                {tr("编辑", "Edit")}
                               </Button>
                               {isDeleting ? (
                                 <div className="flex items-center gap-1">
@@ -740,7 +838,7 @@ export function ProvidersView({
                                     onClick={() => void handleDeleteChannel(raw)}
                                     className="h-7 px-2 rounded-[6px] text-xs text-destructive border-destructive/40"
                                   >
-                                    确认删除
+                                    {tr("确认删除", "Confirm")}
                                   </Button>
                                   <Button
                                     type="button"
@@ -750,7 +848,7 @@ export function ProvidersView({
                                     onClick={() => setConfirmDeleteId(null)}
                                     className="h-7 px-2 rounded-[6px] text-xs"
                                   >
-                                    取消
+                                    {tr("取消", "Cancel")}
                                   </Button>
                                 </div>
                               ) : (
@@ -763,7 +861,7 @@ export function ProvidersView({
                                   className="h-7 px-2 rounded-[6px] text-xs text-muted-foreground hover:text-destructive"
                                 >
                                   <Trash2 className="h-3 w-3" />
-                                  删除
+                                  {tr("删除", "Delete")}
                                 </Button>
                               )}
                             </div>
@@ -785,7 +883,7 @@ export function ProvidersView({
   };
 
   const renderProviderDetail = (proto: ProtocolKind) => {
-    const meta = PROVIDER_META[proto];
+    const meta = providerMeta[proto];
     const summary = summaryByProto.get(proto);
     const stats = resolveProviderStats(proto, summary, channels, settings);
     const models = getProviderCatalogModels(proto, summary, settings);
@@ -798,7 +896,7 @@ export function ProvidersView({
         : 0;
     const isOverLimit = hasCap && stats.spentUsd >= stats.limitUsd;
     const isConfirmingReset = confirmResetProto === proto;
-    const currentSandboxVoice = sandboxVoiceByProto[proto] || PROVIDER_META[proto].defaultVoice;
+    const currentSandboxVoice = sandboxVoiceByProto[proto] || meta.defaultVoice;
 
     return (
       <div className="space-y-4">
@@ -811,19 +909,22 @@ export function ProvidersView({
                   {meta.short}
                 </span>
                 <h2 className="text-sm font-semibold text-foreground">
-                  {meta.label} 月度账本与连接配置
+                  {meta.label} {tr("月度账本与连接配置", "Monthly Ledger & Endpoint")}
                 </h2>
                 <span className="mono text-[11px] px-1.5 py-0.5 rounded border border-border bg-background text-muted-foreground">
                   {month} (UTC)
                 </span>
                 {proto === "gemini" ? (
                   <span className="mono text-[11px] px-1.5 py-0.5 rounded border border-border bg-background text-muted-foreground">
-                    {pricingYear} 年费率
+                    {tr(`${pricingYear} 年费率`, `${pricingYear} pricing`)}
                   </span>
                 ) : null}
                 {proto === "openai" ? (
                   <span className="mono text-[11px] px-1.5 py-0.5 rounded border border-border bg-background text-muted-foreground">
-                    支持 /v1/realtime WebSocket 代理与断线前通道容灾
+                    {tr(
+                      "支持 /v1/realtime WebSocket 代理与断线前通道容灾",
+                      "Supports /v1/realtime WebSocket proxy & pre-audio channel failover",
+                    )}
                   </span>
                 ) : null}
               </div>
@@ -842,14 +943,19 @@ export function ProvidersView({
                   className="h-8 px-2.5 rounded-[8px] text-xs"
                 >
                   <Activity className="h-3.5 w-3.5" />
-                  {probingMinimaxGlobal ? "探测中…" : "探测全局 MiniMax"}
+                  {probingMinimaxGlobal
+                    ? tr("探测中…", "Probing…")
+                    : tr("探测全局 MiniMax", "Probe Global MiniMax")}
                 </Button>
               ) : null}
 
               {isConfirmingReset ? (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-xs text-destructive font-medium">
-                    确认清空 {meta.label} 本月 {month} 账本？
+                    {tr(
+                      `确认清空 ${meta.label} 本月 ${month} 账本？`,
+                      `Reset ${meta.label} ledger for ${month}?`,
+                    )}
                   </span>
                   <Button
                     type="button"
@@ -860,7 +966,7 @@ export function ProvidersView({
                     onClick={() => void handleResetProviderLedger(proto)}
                     className="h-8 px-2.5 rounded-[8px] text-xs text-destructive border-destructive/40"
                   >
-                    {resettingProto === proto ? "清零中…" : "确认清空"}
+                    {resettingProto === proto ? tr("清零中…", "Resetting…") : tr("确认清空", "Confirm Reset")}
                   </Button>
                   <Button
                     type="button"
@@ -870,7 +976,7 @@ export function ProvidersView({
                     onClick={() => setConfirmResetProto(null)}
                     className="h-8 px-2.5 rounded-[8px] text-xs"
                   >
-                    取消
+                    {tr("取消", "Cancel")}
                   </Button>
                 </div>
               ) : (
@@ -883,7 +989,7 @@ export function ProvidersView({
                   className="h-8 px-3 rounded-[8px] text-xs"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
-                  重置 {meta.label} 本月账本
+                  {tr(`重置 ${meta.label} 本月账本`, `Reset ${meta.label} Ledger`)}
                 </Button>
               )}
             </div>
@@ -891,27 +997,35 @@ export function ProvidersView({
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div className="rounded-[8px] border border-border bg-background px-3 py-2.5">
-              <div className="text-[11px] text-muted-foreground">本月已用</div>
+              <div className="text-[11px] text-muted-foreground">
+                {tr("本月已用", "Spent This Month")}
+              </div>
               <div className="mono tabular text-sm font-semibold text-foreground mt-0.5">
                 {formatUsd(stats.spentUsd)}
               </div>
             </div>
             <div className="rounded-[8px] border border-border bg-background px-3 py-2.5">
-              <div className="text-[11px] text-muted-foreground">月度封顶 / 剩余</div>
+              <div className="text-[11px] text-muted-foreground">
+                {tr("月度封顶 / 剩余", "Cap / Remaining")}
+              </div>
               <div className="mono tabular text-sm font-semibold text-foreground mt-0.5">
                 {hasCap
                   ? `${formatUsd(stats.remainingUsd)} / ${formatUsd(stats.limitUsd)}`
-                  : "不封顶"}
+                  : tr("不封顶", "Uncapped")}
               </div>
             </div>
             <div className="rounded-[8px] border border-border bg-background px-3 py-2.5">
-              <div className="text-[11px] text-muted-foreground">本月请求</div>
+              <div className="text-[11px] text-muted-foreground">
+                {tr("本月请求", "Requests")}
+              </div>
               <div className="mono tabular text-sm font-semibold text-foreground mt-0.5">
-                {stats.requests} 次
+                {tr(`${stats.requests} 次`, `${stats.requests}`)}
               </div>
             </div>
             <div className="rounded-[8px] border border-border bg-background px-3 py-2.5">
-              <div className="text-[11px] text-muted-foreground">可用通道</div>
+              <div className="text-[11px] text-muted-foreground">
+                {tr("可用通道", "Active Channels")}
+              </div>
               <div className="mono tabular text-sm font-semibold text-foreground mt-0.5">
                 {stats.activeChannels} / {stats.totalChannels}
               </div>
@@ -930,7 +1044,10 @@ export function ProvidersView({
               />
             </div>
             <div className="text-[11px] text-muted-foreground">
-              默认模型、默认音色与回退链路统一由「路由 Router」维护
+              {tr(
+                "默认模型、默认音色与回退链路统一由「路由 Router」维护",
+                "Default models, voices, and fallback chains are managed centrally in Router",
+              )}
             </div>
           </div>
 
@@ -941,7 +1058,10 @@ export function ProvidersView({
             <div className="flex flex-col sm:flex-row sm:items-end gap-2">
               <div className="flex-1">
                 <Input
-                  label={`${meta.label} 全局 API Base URL（单条通道留空时继承此地址）`}
+                  label={tr(
+                    `${meta.label} 全局 API Base URL（单条通道留空时继承此地址）`,
+                    `${meta.label} Global API Base URL (inherited when channel override is blank)`,
+                  )}
                   placeholder={meta.defaultBase}
                   value={baseDrafts[proto]}
                   onChange={(v) =>
@@ -960,18 +1080,20 @@ export function ProvidersView({
                 variant="outline"
                 state={baseSaveState[proto]}
                 sound={false}
-                loadingText="保存中…"
-                successText="已保存"
-                errorText="失败"
+                loadingText={tr("保存中…", "Saving…")}
+                successText={tr("已保存", "Saved")}
+                errorText={tr("失败", "Failed")}
                 className="h-8 px-3.5 rounded-[8px] text-xs shrink-0"
               >
-                保存连接地址
+                {tr("保存连接地址", "Save Base URL")}
               </StatefulButton>
             </div>
 
             {proto === "xiaomi_mimo" ? (
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-muted-foreground">快速填入：</span>
+                <span className="text-[11px] text-muted-foreground">
+                  {tr("快速填入：", "Presets:")}
+                </span>
                 {MIMO_BASE_PRESETS.map((preset) => (
                   <button
                     key={preset.url}
@@ -981,7 +1103,7 @@ export function ProvidersView({
                     }
                     className="text-[11px] mono px-2 py-0.5 rounded border border-border bg-background hover:bg-muted text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
                   >
-                    {preset.label}
+                    {tr(preset.zh, preset.en)}
                   </button>
                 ))}
               </div>
@@ -998,13 +1120,16 @@ export function ProvidersView({
             <CollapsibleTrigger className="min-h-11 rounded-none px-4 py-3 hover:bg-muted/40">
               <div className="flex flex-wrap items-center gap-2 min-w-0">
                 <span className="text-sm font-semibold text-foreground">
-                  可用模型与指定音色目录
+                  {tr("可用模型与指定音色目录", "Supported Models & Voices Catalog")}
                 </span>
                 <span className="mono text-[11px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground tabular">
-                  {models.length} 模型 · {voices.length} 音色
+                  {tr(`${models.length} 模型 · ${voices.length} 音色`, `${models.length} models · ${voices.length} voices`)}
                 </span>
                 <span className="text-xs text-muted-foreground truncate">
-                  点击展开复制模型/音色 ID，或直接一键送入下方试听台
+                  {tr(
+                    "点击展开复制模型/音色 ID，或直接一键送入下方试听台",
+                    "Expand to copy model/voice IDs or send a voice straight to the sandbox below",
+                  )}
                 </span>
               </div>
               <CollapsibleIndicator />
@@ -1014,7 +1139,7 @@ export function ProvidersView({
               {/* Models */}
               <div className="space-y-2 pt-2">
                 <div className="text-xs font-medium text-muted-foreground">
-                  官方支持模型 ({models.length})
+                  {tr("官方支持模型", "Supported Models")} ({models.length})
                 </div>
                 <div className="rounded-[8px] border border-border bg-background divide-y divide-border">
                   {models.map((m) => (
@@ -1044,7 +1169,7 @@ export function ProvidersView({
                         value={m.id}
                         sound={false}
                         showLabel
-                        labels={{ copy: "复制", copied: "已复制" }}
+                        labels={{ copy: tr("复制", "Copy"), copied: tr("已复制", "Copied") }}
                         className="h-7 px-2 rounded-[6px] text-xs shrink-0"
                       />
                     </div>
@@ -1055,11 +1180,11 @@ export function ProvidersView({
               {/* Voices */}
               <div className="space-y-2">
                 <div className="text-xs font-medium text-muted-foreground">
-                  官方指定音色 ({voices.length})
+                  {tr("官方指定音色", "Supported Voices")} ({voices.length})
                 </div>
                 <div className="rounded-[8px] border border-border bg-background divide-y divide-border">
                   {voices.map((v) => {
-                    const genderLabel = VOICE_GENDER_LABELS[v.gender] ?? v.gender;
+                    const genderLabel = genderLabels[v.gender] ?? v.gender;
                     const isSelectedForAudition = currentSandboxVoice === v.id;
                     return (
                       <div
@@ -1091,7 +1216,7 @@ export function ProvidersView({
                           <CopyButton
                             value={v.id}
                             sound={false}
-                            labels={{ copy: "复制音色 ID", copied: "已复制" }}
+                            labels={{ copy: tr("复制音色 ID", "Copy voice ID"), copied: tr("已复制", "Copied") }}
                             className="h-7 px-2 rounded-[6px] text-xs"
                           />
                           <Button
@@ -1103,7 +1228,7 @@ export function ProvidersView({
                             className="h-7 px-2.5 rounded-[6px] text-xs"
                           >
                             <Volume2 className="h-3 w-3" />
-                            试听此音色
+                            {tr("试听此音色", "Preview Voice")}
                           </Button>
                         </div>
                       </div>
@@ -1145,7 +1270,7 @@ export function ProvidersView({
       >
         <TabsList className="h-9 flex-wrap">
           <TabsTrigger value="all" className="text-xs px-3 py-1.5">
-            全部供应商 ({channels.length})
+            {tr("全部供应商", "All Providers")} ({channels.length})
           </TabsTrigger>
           <TabsTrigger value="gemini" className="text-xs px-3 py-1.5">
             Gemini ({channels.filter((c) => c.protocol === "gemini").length})
@@ -1157,7 +1282,7 @@ export function ProvidersView({
             MiniMax ({channels.filter((c) => c.protocol === "minimax").length})
           </TabsTrigger>
           <TabsTrigger value="xiaomi_mimo" className="text-xs px-3 py-1.5">
-            小米 MiMo ({channels.filter((c) => c.protocol === "xiaomi_mimo").length})
+            {providerMeta.xiaomi_mimo.label} ({channels.filter((c) => c.protocol === "xiaomi_mimo").length})
           </TabsTrigger>
         </TabsList>
 
@@ -1165,7 +1290,7 @@ export function ProvidersView({
           {/* 4-Provider Overview Strip */}
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
             {PROTOCOLS.map((proto) => {
-              const meta = PROVIDER_META[proto];
+              const meta = providerMeta[proto];
               const summary = summaryByProto.get(proto);
               const stats = resolveProviderStats(proto, summary, channels, settings);
               const hasCap = stats.limitUsd > 0;
@@ -1196,7 +1321,7 @@ export function ProvidersView({
                         size="sm"
                         status={stats.activeChannels > 0 ? "success" : "neutral"}
                       >
-                        {stats.activeChannels}/{stats.totalChannels} 通道
+                        {stats.activeChannels}/{stats.totalChannels} {tr("通道", "ch")}
                       </AnimatedBadge>
                     </div>
 
@@ -1205,7 +1330,7 @@ export function ProvidersView({
                         {formatUsd(stats.spentUsd)}
                       </span>
                       <span className="mono tabular text-[11px] text-muted-foreground">
-                        {hasCap ? `/ ${formatUsd(stats.limitUsd)}` : "不封顶"}
+                        {hasCap ? `/ ${formatUsd(stats.limitUsd)}` : tr("不封顶", "Uncapped")}
                       </span>
                     </div>
 
@@ -1225,14 +1350,14 @@ export function ProvidersView({
 
                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/70 text-[11px] text-muted-foreground">
                     <span className="mono tabular truncate">
-                      {stats.requests} 次 · {hostBadge || meta.defaultTts}
+                      {tr(`${stats.requests} 次`, `${stats.requests} reqs`)} · {hostBadge || meta.defaultTts}
                     </span>
                     <button
                       type="button"
                       onClick={() => setActiveTab(proto)}
                       className="inline-flex items-center gap-1 font-medium text-foreground hover:underline cursor-pointer shrink-0"
                     >
-                      管理与试听
+                      {tr("管理与试听", "Configure & Test")}
                       <ArrowRight className="h-3 w-3" />
                     </button>
                   </div>
@@ -1245,10 +1370,18 @@ export function ProvidersView({
 
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground">
             <span>
-              当前统计周期 <span className="mono text-foreground">{month} (UTC)</span> · Gemini 定价表 <span className="mono text-foreground">{pricingYear} 年费率</span>
+              {tr("当前统计周期", "Ledger window")}{" "}
+              <span className="mono text-foreground">{month} (UTC)</span> ·{" "}
+              {tr("Gemini 定价表", "Gemini pricing")}{" "}
+              <span className="mono text-foreground">
+                {tr(`${pricingYear} 年费率`, `${pricingYear} rates`)}
+              </span>
             </span>
             <span>
-              各供应商独立账本与测试台请点击上方对应标签页；默认模型、音色与路由规则统一在「路由 Router」维护
+              {tr(
+                "各供应商独立账本与测试台请点击上方对应标签页；默认模型、音色与路由规则统一在「路由 Router」维护",
+                "Select a provider tab above for its ledger and sandbox; default models, voices, and routing rules live in Router",
+              )}
             </span>
           </div>
         </TabsContent>
@@ -1265,7 +1398,11 @@ export function ProvidersView({
         open={drawerOpen}
         onOpenChange={setDrawerOpen}
         side="right"
-        ariaLabel={editingId !== null ? `编辑通道 ${formName}` : "添加上游协议通道"}
+        ariaLabel={
+          editingId !== null
+            ? tr(`编辑通道 ${formName}`, `Edit channel ${formName}`)
+            : tr("添加上游协议通道", "Add Upstream Channel")
+        }
         className="w-[460px] max-w-[92vw] p-0"
       >
         <form onSubmit={handleSaveChannelSubmit} className="flex h-full flex-col">
@@ -1273,11 +1410,14 @@ export function ProvidersView({
             <div>
               <h3 className="text-sm font-semibold text-foreground">
                 {editingId !== null
-                  ? `编辑通道 · ${formName}`
-                  : "添加上游协议通道"}
+                  ? tr(`编辑通道 · ${formName}`, `Edit Channel · ${formName}`)
+                  : tr("添加上游协议通道", "Add Upstream Channel")}
               </h3>
               <p className="text-xs text-muted-foreground mt-0.5">
-                明文 Key 仅单向写入 SQLite，接口始终仅返回末尾 4 位掩码
+                {tr(
+                  "明文 Key 仅单向写入 SQLite，接口始终仅返回末尾 4 位掩码",
+                  "Keys are write-only in SQLite; APIs always return the last 4 characters masked",
+                )}
               </p>
             </div>
             <Button
@@ -1285,7 +1425,7 @@ export function ProvidersView({
               variant="ghost"
               size="icon"
               sound={false}
-              aria-label="关闭抽屉"
+              aria-label={tr("关闭抽屉", "Close drawer")}
               onClick={() => setDrawerOpen(false)}
               className="h-8 w-8 rounded-[8px]"
             >
@@ -1296,7 +1436,7 @@ export function ProvidersView({
           <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
             <div className="space-y-1">
               <label className="block text-xs font-medium text-muted-foreground">
-                上游协议类型
+                {tr("上游协议类型", "Upstream Protocol")}
               </label>
               <Select
                 value={formProtocol}
@@ -1309,7 +1449,7 @@ export function ProvidersView({
                 <SelectContent>
                   {PROTOCOLS.map((p) => (
                     <SelectItem key={p} value={p} className="text-xs">
-                      {PROVIDER_META[p].label} ({PROVIDER_META[p].short})
+                      {providerMeta[p].label} ({providerMeta[p].short})
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -1317,8 +1457,8 @@ export function ProvidersView({
             </div>
 
             <Input
-              label="通道名称"
-              placeholder={`例如 ${formProtocol === "xiaomi_mimo" ? "mimo-main" : formProtocol === "openai" ? "oai-primary" : formProtocol === "minimax" ? "mm-cn" : "ultra"}`}
+              label={tr("通道名称", "Channel Name")}
+              placeholder={`${tr("例如", "e.g.")} ${formProtocol === "xiaomi_mimo" ? "mimo-main" : formProtocol === "openai" ? "oai-primary" : formProtocol === "minimax" ? "mm-cn" : "ultra"}`}
               value={formName}
               onChange={setFormName}
               classNames={{
@@ -1331,8 +1471,8 @@ export function ProvidersView({
             <Input
               label={
                 editingId !== null
-                  ? `API Key（留空保留 ${editingMasked}）`
-                  : `${PROVIDER_META[formProtocol].label} API Key`
+                  ? tr(`API Key（留空保留 ${editingMasked}）`, `API Key (leave blank to keep ${editingMasked})`)
+                  : `${providerMeta[formProtocol].label} API Key`
               }
               type="password"
               placeholder={defaultSecretPlaceholder(formProtocol)}
@@ -1347,8 +1487,8 @@ export function ProvidersView({
 
             <div className="space-y-1.5">
               <Input
-                label="API Base URL（可选，留空沿用全局）"
-                placeholder={PROVIDER_META[formProtocol].defaultBase}
+                label={tr("API Base URL（可选，留空沿用全局）", "API Base URL (optional, inherits global if blank)")}
+                placeholder={providerMeta[formProtocol].defaultBase}
                 value={formApiBase}
                 onChange={setFormApiBase}
                 classNames={{
@@ -1366,7 +1506,7 @@ export function ProvidersView({
                       onClick={() => setFormApiBase(preset.url)}
                       className="text-[11px] mono px-2 py-0.5 rounded border border-border bg-background hover:bg-muted text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
                     >
-                      {preset.label}
+                      {tr(preset.zh, preset.en)}
                     </button>
                   ))}
                 </div>
@@ -1374,7 +1514,9 @@ export function ProvidersView({
             </div>
 
             <div className="space-y-1.5">
-              <div className="text-xs font-medium text-muted-foreground">支持能力</div>
+              <div className="text-xs font-medium text-muted-foreground">
+                {tr("支持能力", "Capabilities")}
+              </div>
               <div className="flex items-center gap-4">
                 <label className="inline-flex items-center gap-1.5 text-xs text-foreground cursor-pointer">
                   <input
@@ -1383,7 +1525,7 @@ export function ProvidersView({
                     onChange={(e) => setFormCapTts(e.target.checked)}
                     className="h-3.5 w-3.5 rounded border-border accent-foreground"
                   />
-                  TTS 语音合成
+                  {tr("TTS 语音合成", "TTS Synthesis")}
                 </label>
                 <label className="inline-flex items-center gap-1.5 text-xs text-foreground cursor-pointer">
                   <input
@@ -1392,13 +1534,13 @@ export function ProvidersView({
                     onChange={(e) => setFormCapStt(e.target.checked)}
                     className="h-3.5 w-3.5 rounded border-border accent-foreground"
                   />
-                  STT 语音识别
+                  {tr("STT 语音识别", "STT Transcription")}
                 </label>
               </div>
             </div>
 
             <Input
-              label="月度封顶额度 (USD，0 = 不设月度封顶)"
+              label={tr("月度封顶额度 (USD，0 = 不设月度封顶)", "Monthly Quota Cap (USD, 0 = unlimited)")}
               type="number"
               step="0.5"
               min="0"
@@ -1415,7 +1557,11 @@ export function ProvidersView({
               <Switch
                 checked={formEnabled}
                 onCheckedChange={setFormEnabled}
-                label={formEnabled ? "加入路由调度池" : "暂时禁用（保留历史账本）"}
+                label={
+                  formEnabled
+                    ? tr("加入路由调度池", "Include in routing pool")
+                    : tr("暂时禁用（保留历史账本）", "Temporarily disabled (ledger retained)")
+                }
                 sound={false}
                 className="text-xs text-foreground"
               />
@@ -1431,19 +1577,19 @@ export function ProvidersView({
               onClick={() => setDrawerOpen(false)}
               className="h-8 px-3 rounded-[8px] text-xs"
             >
-              取消
+              {tr("取消", "Cancel")}
             </Button>
             <StatefulButton
               type="submit"
               size="sm"
               state={saveChannelState}
               sound={false}
-              loadingText="保存中…"
-              successText="已保存"
-              errorText="保存失败"
+              loadingText={tr("保存中…", "Saving…")}
+              successText={tr("已保存", "Saved")}
+              errorText={tr("保存失败", "Failed")}
               className="h-8 px-4 rounded-[8px] text-xs"
             >
-              {editingId !== null ? "保存修改" : "确认添加"}
+              {editingId !== null ? tr("保存修改", "Save Changes") : tr("确认添加", "Create Channel")}
             </StatefulButton>
           </div>
         </form>

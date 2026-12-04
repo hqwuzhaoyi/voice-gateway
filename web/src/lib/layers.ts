@@ -1,10 +1,3 @@
-/**
- * Every open overlay on the page, innermost last: focus traps, modal scopes
- * and dismissable menus all register here. Overlays have no shared z-order to
- * consult, and a menu inside a drawer portals out of it, so this stack is how
- * they agree on who answers Escape and where focus may go.
- */
-
 export interface Layer {
   /** Whether `target` belongs to this layer for outside presses and focus. */
   contains: (target: Node) => boolean;

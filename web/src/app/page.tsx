@@ -5,7 +5,8 @@ import { useCallback, useEffect, useState } from "react";
 import { AppShell } from "@/components/dashboard/app-shell";
 import { AuthGate } from "@/components/dashboard/auth-gate";
 import { LogDetailDrawer } from "@/components/dashboard/log-detail-drawer";
-import { type TabId, NAV_ITEMS } from "@/components/dashboard/types";
+import { getNavItems, type TabId } from "@/components/dashboard/types";
+import { useAppI18n } from "@/lib/app-i18n";
 import { GatewayView } from "@/components/dashboard/views/gateway-view";
 import { LogsView } from "@/components/dashboard/views/logs-view";
 import { OverviewView } from "@/components/dashboard/views/overview-view";
@@ -37,7 +38,8 @@ function parseInitialTab(): TabId {
   if (view === "groups") {
     return "routing";
   }
-  if (raw && NAV_ITEMS.some((n) => n.id === raw)) {
+  const items = getNavItems("zh");
+  if (raw && items.some((n) => n.id === raw)) {
     return raw as TabId;
   }
   return "overview";
@@ -53,6 +55,7 @@ function parseInitialRoutingSubTab(): "groups" | "live" {
 }
 
 export default function HomePage() {
+  const { tr } = useAppI18n();
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("overview");
   const [initialRoutingSubTab, setInitialRoutingSubTab] = useState<"groups" | "live">("groups");
@@ -121,11 +124,11 @@ export default function HomePage() {
     } catch (err) {
       notify(
         "error",
-        "无法连接网关后台",
+        tr("无法连接网关后台", "Cannot connect to gateway admin"),
         err instanceof Error ? err.message : undefined,
       );
     }
-  }, [loadAll, notify]);
+  }, [loadAll, notify, tr]);
 
   useEffect(() => {
     setActiveTab(parseInitialTab());
@@ -154,7 +157,7 @@ export default function HomePage() {
     <MotionConfig reducedMotion="user">
       {!auth ? (
         <div className="min-h-screen flex items-center justify-center bg-sidebar text-xs text-muted-foreground mono">
-          正在连接 voice-gateway :8092…
+          {tr("正在连接 voice-gateway :8092…", "Connecting to voice-gateway :8092…")}
         </div>
       ) : !auth.authenticated ? (
         <AuthGate
@@ -169,7 +172,7 @@ export default function HomePage() {
         />
       ) : !overview || !settings ? (
         <div className="min-h-screen flex items-center justify-center bg-sidebar text-xs text-muted-foreground mono">
-          加载网关运行态数据…
+          {tr("加载网关运行态数据…", "Loading gateway telemetry…")}
         </div>
       ) : (
         <AppShell
@@ -260,9 +263,9 @@ export default function HomePage() {
         position="bottom-right"
         sound={false}
         labels={{
-          dismiss: "关闭提示",
-          region: "操作通知",
-          more: "另有 {count} 条通知",
+          dismiss: tr("关闭提示", "Dismiss toast"),
+          region: tr("操作通知", "Notifications"),
+          more: tr("另有 {count} 条通知", "{count} more"),
         }}
       />
     </MotionConfig>
