@@ -141,7 +141,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
           }
           return (
             <AnimatedBadge size="sm" status="success">
-              200
+              {row.status_code === 101 ? "101 WS" : String(row.status_code || 200)}
             </AnimatedBadge>
           );
         },
@@ -194,6 +194,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
               <SelectItem value="all">全部类型</SelectItem>
               <SelectItem value="tts">TTS 合成</SelectItem>
               <SelectItem value="stt">STT 识别</SelectItem>
+              <SelectItem value="realtime">Realtime WS</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -232,7 +233,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">全部状态</SelectItem>
-              <SelectItem value="ok">成功 (2xx)</SelectItem>
+              <SelectItem value="ok">成功 (101/2xx)</SelectItem>
               <SelectItem value="fallback">发生回退</SelectItem>
               <SelectItem value="429">触发 429</SelectItem>
               <SelectItem value="error">请求失败</SelectItem>

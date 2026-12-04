@@ -56,7 +56,7 @@ export interface RouteGroupItem {
 
 export interface ProviderModelSpec {
   id: string;
-  kind: "tts" | "stt";
+  kind: "tts" | "stt" | "realtime";
   capabilities: string[];
   is_default: boolean;
   note: string;
@@ -128,7 +128,7 @@ export interface TraceStep {
 export interface RequestLogItem {
   id: number;
   ts: number;
-  kind: "tts" | "stt" | string;
+  kind: "tts" | "stt" | "realtime" | string;
   status_code: number;
   provider: string;
   key_name: string | null;
@@ -184,6 +184,7 @@ export interface OverviewData {
   calls_24h: number;
   tts_24h: number;
   stt_24h: number;
+  realtime_24h?: number;
   p95_latency_ms: number;
   fallback_24h: number;
   fallback_rate: number;

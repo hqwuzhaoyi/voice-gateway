@@ -157,10 +157,12 @@ export function OverviewView({
             />
             <span className="text-xs text-muted-foreground">次</span>
           </div>
-          <div className="mt-4 flex items-center gap-3 text-xs text-muted-foreground mono tabular">
+          <div className="mt-4 flex items-center gap-2.5 text-xs text-muted-foreground mono tabular">
             <span>TTS {data.tts_24h}</span>
             <span>·</span>
             <span>STT {data.stt_24h}</span>
+            <span>·</span>
+            <span>RT {data.realtime_24h ?? 0}</span>
           </div>
         </div>
 
@@ -419,7 +421,7 @@ export function OverviewView({
                     </AnimatedBadge>
                   ) : (
                     <AnimatedBadge size="sm" status="success">
-                      200
+                      {log.status_code === 101 ? "101 WS" : "200"}
                     </AnimatedBadge>
                   )}
                   <span className="mono tabular text-xs text-muted-foreground w-14 text-right">

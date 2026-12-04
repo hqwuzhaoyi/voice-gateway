@@ -121,6 +121,20 @@ const FALLBACK_MODELS: Record<ProtocolKind, ProviderModelSpec[]> = {
       is_default: false,
       note: "OpenAI GPT-4o 旗舰语音转写",
     },
+    {
+      id: "gpt-realtime-2.1-mini",
+      kind: "realtime",
+      capabilities: ["realtime", "ws", "tts", "stt"],
+      is_default: true,
+      note: "OpenAI Realtime WebSocket 默认实时语音与转写模型",
+    },
+    {
+      id: "gpt-realtime",
+      kind: "realtime",
+      capabilities: ["realtime", "ws", "tts", "stt"],
+      is_default: false,
+      note: "OpenAI Realtime 全双工实时语音模型",
+    },
   ],
   minimax: [
     {

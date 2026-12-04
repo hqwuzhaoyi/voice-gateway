@@ -152,6 +152,9 @@ export function GatewayView({
       : addrMode === "local"
         ? localBase
         : lanBase;
+  const wsBase = activeBase
+    .replace(/^https:\/\//i, "wss://")
+    .replace(/^http:\/\//i, "ws://");
 
   const handleSavePublicUrl = async (e: FormEvent) => {
     e.preventDefault();
@@ -382,6 +385,16 @@ export function GatewayView({
   -H "Content-Type: application/json" \\
   -d '{"model":"mimo-v2.5-tts","stream":true,"audio":{"format":"mp3","voice":"冰糖"},"messages":[{"role":"assistant","content":"你好，小米 MiMo SSE 语音合成"}]}'`;
 
+  const curlRealtimeDuplex = `websocat "${wsBase}/v1/realtime?model=gpt-realtime-2.1-mini" \\
+  -H "Authorization: Bearer ${snippetSecret}" \\
+  -H "OpenAI-Beta: realtime=v1"`;
+
+  const curlRealtimeTrans = `# URL（实时转写 intent 或浏览器子协议鉴权）
+${wsBase}/v1/realtime?intent=transcription
+
+# 浏览器 WebSocket 无法传 Header 时可用 Sec-WebSocket-Protocol:
+# realtime, openai-insecure-api-key.${snippetSecret}`;
+
   return (
     <div className="space-y-5">
       {/* Section 1: Gateway Status & Entrypoint URLs */}
@@ -460,6 +473,25 @@ export function GatewayView({
               showLabel
               sound={false}
               labels={{ copy: "复制根地址", copied: "已复制" }}
+              className="h-7 px-2.5 rounded-[7px] text-xs shrink-0"
+            />
+          </div>
+
+          {/* Row 2b: OpenAI Realtime WebSocket URL */}
+          <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-3 min-w-0">
+              <span className="text-xs text-muted-foreground w-44 shrink-0">
+                Realtime WebSocket (/v1/realtime)
+              </span>
+              <span className="mono text-xs text-foreground truncate">
+                {wsBase}/v1/realtime
+              </span>
+            </div>
+            <CopyButton
+              value={`${wsBase}/v1/realtime`}
+              showLabel
+              sound={false}
+              labels={{ copy: "复制 WS URL", copied: "已复制" }}
               className="h-7 px-2.5 rounded-[7px] text-xs shrink-0"
             />
           </div>
@@ -922,6 +954,9 @@ export function GatewayView({
             <TabsTrigger value="mimo" className="text-xs px-2.5 py-1">
               MiMo SSE
             </TabsTrigger>
+            <TabsTrigger value="realtime" className="text-xs px-2.5 py-1">
+              Realtime WS
+            </TabsTrigger>
           </TabsList>
 
           <TabsContent value="openai" className="mt-3">
@@ -1017,6 +1052,46 @@ export function GatewayView({
               <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
                 {curlMimoSse}
               </pre>
+            </div>
+          </TabsContent>
+
+          <TabsContent value="realtime" className="mt-3">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    全双工 Realtime (gpt-realtime-2.1-mini · 连接前多 Key 容灾)
+                  </span>
+                  <CopyButton
+                    value={curlRealtimeDuplex}
+                    showLabel
+                    sound={false}
+                    labels={{ copy: "复制", copied: "已复制" }}
+                    className="h-7 px-2.5 rounded-[7px] text-xs"
+                  />
+                </div>
+                <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
+                  {curlRealtimeDuplex}
+                </pre>
+              </div>
+
+              <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    实时流式转写 (intent=transcription · 子协议鉴权)
+                  </span>
+                  <CopyButton
+                    value={`${wsBase}/v1/realtime?intent=transcription`}
+                    showLabel
+                    sound={false}
+                    labels={{ copy: "复制 URL", copied: "已复制" }}
+                    className="h-7 px-2.5 rounded-[7px] text-xs"
+                  />
+                </div>
+                <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
+                  {curlRealtimeTrans}
+                </pre>
+              </div>
             </div>
           </TabsContent>
         </Tabs>

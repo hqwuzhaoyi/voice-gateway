@@ -304,7 +304,10 @@ function getLogStatusInfo(log: RequestLogItem): {
   if (log.rate_limited) {
     return { label: "429 后成功", status: "warning" };
   }
-  return { label: "正常", status: "success" };
+  return {
+    label: log.status_code === 101 ? "101 WS" : "正常",
+    status: "success",
+  };
 }
 
 interface OptionOrCustomFieldProps {

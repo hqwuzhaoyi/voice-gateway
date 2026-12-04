@@ -77,6 +77,7 @@ operator ──HTTP LAN/Tailscale───────────────�
 - `:8091` (gateway):
   - `GET /` — Public service info & capability descriptor (version, protocols, `routing_order`)
   - `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`
+  - `GET /v1/realtime` — OpenAI Realtime WebSocket proxy (`model=gpt-realtime-2.1-mini` / `gpt-realtime` / `intent=transcription`); authenticates via `Bearer` / `x-goog-api-key` / `api-key` / `?key=` or `Sec-WebSocket-Protocol: openai-insecure-api-key.<key>`, performs pre-upgrade OpenAI channel failover, and records session tokens + `101` request trace.
   - `POST /v1beta/models/{model_action}` (`:generateContent` & `:streamGenerateContent`)
   - `POST /v1/t2a_v2`, `POST /v1/speech_to_text`
   - `POST /v1/chat/completions` (audio sync/SSE & `input_audio`)

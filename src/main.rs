@@ -406,6 +406,8 @@ pub(crate) fn build_gateway_models_catalog(store: &Store) -> Vec<Value> {
         entry("gpt-transcribe", "openai", "openai", &["stt"], "OpenAI 语音转写"),
         entry("gpt-4o-mini-transcribe", "openai", "openai", &["stt"], "OpenAI 轻量语音转写"),
         entry("gpt-4o-transcribe", "openai", "openai", &["stt"], "OpenAI 高精度语音转写"),
+        entry("gpt-realtime-2.1-mini", "openai", "openai", &["realtime", "ws", "tts", "stt"], "OpenAI Realtime WebSocket 默认实时语音/转写模型"),
+        entry("gpt-realtime", "openai", "openai", &["realtime", "ws", "tts", "stt"], "OpenAI Realtime 全双工实时语音模型"),
         entry(&cfg.gemini_tts_model, "google", "gemini", &["tts", "sse"], "Gemini 默认语音合成"),
         entry(&cfg.gemini_stt_model, "google", "gemini", &["stt"], "Gemini 默认语音理解"),
         entry(&cfg.openai_tts_model, "openai", "openai", &["tts", "sse"], "OpenAI 全局默认 TTS"),

@@ -851,6 +851,11 @@ export function ProvidersView({
                     {pricingYear} 年费率
                   </span>
                 ) : null}
+                {proto === "openai" ? (
+                  <span className="mono text-[11px] px-1.5 py-0.5 rounded border border-border bg-background text-muted-foreground">
+                    支持 /v1/realtime WebSocket 代理与断线前通道容灾
+                  </span>
+                ) : null}
               </div>
               <p className="text-xs text-muted-foreground mt-0.5">{meta.desc}</p>
             </div>

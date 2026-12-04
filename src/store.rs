@@ -2439,6 +2439,7 @@ impl Store {
 
         let mut tts_24h: u64 = 0;
         let mut stt_24h: u64 = 0;
+        let mut realtime_24h: u64 = 0;
         let mut fallback_24h: u64 = 0;
         let mut rate_limits_24h: u64 = 0;
         let mut errors_24h: u64 = 0;
@@ -2460,6 +2461,8 @@ impl Store {
                 for (kind, status_code, lat, fb, rl) in rows.flatten() {
                     if kind == "tts" {
                         tts_24h += 1;
+                    } else if kind == "realtime" {
+                        realtime_24h += 1;
                     } else {
                         stt_24h += 1;
                     }
@@ -2477,7 +2480,7 @@ impl Store {
             }
         }
 
-        let calls_24h = tts_24h + stt_24h;
+        let calls_24h = tts_24h + stt_24h + realtime_24h;
         let p95_latency_ms = if latencies.is_empty() {
             0
         } else {
@@ -2609,6 +2612,7 @@ impl Store {
             "calls_24h": calls_24h,
             "tts_24h": tts_24h,
             "stt_24h": stt_24h,
+            "realtime_24h": realtime_24h,
         });
         let extra = json!({
             "p95_latency_ms": p95_latency_ms,
@@ -2900,8 +2904,10 @@ fn build_model_specs(
         .map(|(id, kind, caps, note)| {
             let is_default = if *kind == "tts" {
                 id.eq_ignore_ascii_case(default_tts.trim())
-            } else {
+            } else if *kind == "stt" {
                 id.eq_ignore_ascii_case(default_stt.trim())
+            } else {
+                *id == crate::realtime::DEFAULT_REALTIME_MODEL
             };
             ProviderModelSpec {
                 id: (*id).to_string(),
@@ -3118,6 +3124,8 @@ fn build_provider_summary_item(
                 ("gpt-transcribe", "stt", &["stt"], "OpenAI 通用高精度语音转写"),
                 ("gpt-4o-mini-transcribe", "stt", &["stt"], "OpenAI 轻量快速语音转写"),
                 ("gpt-4o-transcribe", "stt", &["stt"], "OpenAI GPT-4o 旗舰语音转写"),
+                ("gpt-realtime-2.1-mini", "realtime", &["realtime", "ws", "tts", "stt"], "OpenAI Realtime WebSocket 默认实时语音与转写模型"),
+                ("gpt-realtime", "realtime", &["realtime", "ws", "tts", "stt"], "OpenAI Realtime 全双工实时语音模型"),
             ];
             let voice_rows: Vec<(&str, &str, &'static str, &str)> = crate::openai_upstream::OPENAI_PREBUILT_VOICES
                 .iter()
@@ -4733,7 +4741,36 @@ mod tests {
             crate::openai_upstream::OPENAI_PREBUILT_VOICES.len()
         );
         assert!(oai.voices.iter().any(|v| v.id == "coral" && v.is_default));
+        assert!(oai
+            .models
+            .iter()
+            .any(|m| m.id == "gpt-realtime-2.1-mini" && m.kind == "realtime" && m.is_default));
         assert!((oai.spent_usd - 3.0).abs() < 1e-6);
+
+        // Verify overview_stats separates `realtime_24h` from `tts_24h` / `stt_24h`
+        store.record_request(NewRequestLog {
+            kind: "realtime".into(),
+            status_code: 101,
+            provider: "openai:oai-main".into(),
+            key_name: Some("oai-main".into()),
+            requested_model: Some("gpt-realtime-2.1-mini".into()),
+            resolved_model: Some("gpt-realtime-2.1-mini".into()),
+            voice: None,
+            format: Some("websocket".into()),
+            latency_ms: 420,
+            input_tokens: 12,
+            output_tokens: 8,
+            cost_usd: 0.0,
+            fallback_used: false,
+            rate_limited: false,
+            error_msg: None,
+            trace_json: Some("[]".into()),
+        });
+        let ov = store.overview_stats(10);
+        assert_eq!(ov["realtime_24h"], 1);
+        assert_eq!(ov["stt_24h"], 0);
+        assert_eq!(ov["tts_24h"], 0);
+        assert_eq!(ov["calls_24h"], 1);
 
         let mm = providers.iter().find(|p| p.protocol == "minimax").unwrap();
         assert_eq!(mm.voices.len(), 8);

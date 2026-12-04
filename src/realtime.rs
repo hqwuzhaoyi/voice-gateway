@@ -70,6 +70,15 @@ pub async fn openai_realtime_ws(
 
     if channels.is_empty() {
         tracing::warn!(model = %requested_model, "realtime rejected: no active OpenAI channels");
+        let trace_json = serde_json::json!([{
+            "step": "realtime_ws",
+            "provider": "openai",
+            "key": Value::Null,
+            "status": "error",
+            "detail": "no active OpenAI channel configured for realtime",
+            "ms": started.elapsed().as_millis() as u64,
+        }])
+        .to_string();
         state.store.record_request(NewRequestLog {
             kind: "realtime".into(),
             status_code: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
@@ -86,7 +95,7 @@ pub async fn openai_realtime_ws(
             fallback_used: false,
             rate_limited: false,
             error_msg: Some("no active OpenAI channel configured for realtime".into()),
-            trace_json: None,
+            trace_json: Some(trace_json),
         });
         return openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -187,6 +196,15 @@ pub async fn openai_realtime_ws(
 
     let Some((channel, upstream_ws, fallback_used)) = connected else {
         let status = StatusCode::BAD_GATEWAY;
+        let trace_json = serde_json::json!([{
+            "step": "realtime_ws",
+            "provider": "openai",
+            "key": Value::Null,
+            "status": "error",
+            "detail": &last_err,
+            "ms": started.elapsed().as_millis() as u64,
+        }])
+        .to_string();
         state.store.record_request(NewRequestLog {
             kind: "realtime".into(),
             status_code: status.as_u16(),
@@ -203,7 +221,7 @@ pub async fn openai_realtime_ws(
             fallback_used: false,
             rate_limited,
             error_msg: Some(last_err.clone()),
-            trace_json: None,
+            trace_json: Some(trace_json),
         });
         return openai_error(status, last_err);
     };
@@ -507,10 +525,19 @@ async fn proxy_realtime_ws(
             .store
             .record_token_usage(tid, input_tokens, output_tokens, 0.0);
     }
+    let trace_json = serde_json::json!([{
+        "step": "realtime_ws",
+        "provider": "openai",
+        "key": &channel.name,
+        "status": if session_err.is_some() { "error" } else { "ok" },
+        "detail": format!("model={requested_model} frames_c2u={frames_c2u} frames_u2c={frames_u2c}"),
+        "ms": duration_ms,
+    }])
+    .to_string();
     state.store.record_request(NewRequestLog {
         kind: "realtime".into(),
         status_code: 101,
-        provider: "openai".into(),
+        provider: format!("openai:{}", channel.name),
         key_name: Some(channel.name),
         requested_model: Some(requested_model.clone()),
         resolved_model: Some(requested_model),
@@ -523,7 +550,7 @@ async fn proxy_realtime_ws(
         fallback_used,
         rate_limited,
         error_msg: session_err,
-        trace_json: None,
+        trace_json: Some(trace_json),
     });
 }
 
