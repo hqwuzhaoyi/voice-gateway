@@ -61,6 +61,7 @@ function formatUsageSegment(label: string, reqs: number, toks: number, usd: numb
 
 export function GatewayView({ data, onDataChanged, notify }: GatewayViewProps) {
   const [originHost, setOriginHost] = useState("192.168.2.27");
+  const [effectivePort, setEffectivePort] = useState(data.listen_port);
   const [addrMode, setAddrMode] = useState<AddrMode>("lan");
   const [editingPublicUrl, setEditingPublicUrl] = useState(false);
   const [publicUrlDraft, setPublicUrlDraft] = useState(data.gateway_public_url);
@@ -88,17 +89,25 @@ export function GatewayView({ data, onDataChanged, notify }: GatewayViewProps) {
   const [modelQuery, setModelQuery] = useState("");
 
   useEffect(() => {
-    if (typeof window !== "undefined" && window.location.hostname) {
-      setOriginHost(window.location.hostname);
+    if (typeof window !== "undefined") {
+      if (window.location.hostname) {
+        setOriginHost(window.location.hostname);
+      }
+      // Coolify maps container port 8090 -> host 8091 while admin stays on 8092
+      if (window.location.port === "8092" && data.listen_port === 8090) {
+        setEffectivePort(8091);
+      } else {
+        setEffectivePort(data.listen_port);
+      }
     }
-  }, []);
+  }, [data.listen_port]);
 
   useEffect(() => {
     setPublicUrlDraft(data.gateway_public_url);
   }, [data.gateway_public_url]);
 
-  const lanBase = `http://${originHost}:${data.listen_port}`;
-  const localBase = `http://127.0.0.1:${data.listen_port}`;
+  const lanBase = `http://${originHost}:${effectivePort}`;
+  const localBase = `http://127.0.0.1:${effectivePort}`;
   const publicBase = data.gateway_public_url.trim();
   const activeBase =
     addrMode === "public" && publicBase
