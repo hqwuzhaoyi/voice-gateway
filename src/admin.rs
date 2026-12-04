@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -122,6 +124,7 @@ pub fn admin_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/admin/minimax/test", post(test_minimax))
         .route("/api/admin/test/tts", post(test_tts))
         .route("/api/admin/test/stt", post(test_stt))
+        .route("/api/admin/test/realtime", get(test_realtime_ws))
         .route("/api/admin/logs", get(list_logs))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
@@ -844,6 +847,31 @@ async fn test_stt(
             .into_response(),
         Err((status, msg)) => api_error(status, msg),
     }
+}
+
+async fn test_realtime_ws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(raw_query): Query<Vec<(String, String)>>,
+    ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    let force_channel_id = raw_query
+        .iter()
+        .find(|(k, _)| k == "channel_id")
+        .and_then(|(_, v)| v.trim().parse::<i64>().ok());
+
+    crate::realtime::connect_and_upgrade_realtime(
+        state,
+        headers,
+        raw_query,
+        ws_res,
+        None,
+        force_channel_id,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------

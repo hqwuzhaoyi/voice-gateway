@@ -44,13 +44,26 @@ pub async fn openai_realtime_ws(
     Query(raw_query): Query<Vec<(String, String)>>,
     ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    let started = Instant::now();
-
     // 1. Authenticate inbound request BEFORE upgrading WebSocket.
     let client_token_id = match authenticate_realtime_inbound(&state, &headers, &raw_query) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
+
+    connect_and_upgrade_realtime(state, headers, raw_query, ws_res, client_token_id, None).await
+}
+
+/// Shared upstream connect-before-upgrade Realtime WebSocket handler used by both `:8091 /v1/realtime`
+/// and `:8092 /api/admin/test/realtime`.
+pub async fn connect_and_upgrade_realtime(
+    state: AppState,
+    headers: HeaderMap,
+    raw_query: Vec<(String, String)>,
+    ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    client_token_id: Option<i64>,
+    force_channel_id: Option<i64>,
+) -> Response {
+    let started = Instant::now();
 
     // 2. Ensure this is a valid WebSocket upgrade request after auth succeeds.
     let ws = match ws_res {
@@ -64,18 +77,26 @@ pub async fn openai_realtime_ws(
     // 4. Look up active OpenAI channels ordered by priority/availability.
     let (_, current_month) = utc_year_month(SystemTime::now());
     let cfg = state.store.runtime_config();
-    let channels = state
+    let mut channels = state
         .store
         .active_channels_for_protocol(ProtocolKind::OpenAi, &current_month);
+    if let Some(cid) = force_channel_id {
+        channels.retain(|ch| ch.id == cid);
+    }
 
     if channels.is_empty() {
-        tracing::warn!(model = %requested_model, "realtime rejected: no active OpenAI channels");
+        let msg = if force_channel_id.is_some() {
+            "requested OpenAI channel is not active"
+        } else {
+            "no active OpenAI channel configured for realtime"
+        };
+        tracing::warn!(model = %requested_model, force_channel_id = ?force_channel_id, "realtime rejected: {msg}");
         let trace_json = serde_json::json!([{
             "step": "realtime_ws",
             "provider": "openai",
             "key": Value::Null,
             "status": "error",
-            "detail": "no active OpenAI channel configured for realtime",
+            "detail": msg,
             "ms": started.elapsed().as_millis() as u64,
         }])
         .to_string();
@@ -94,13 +115,10 @@ pub async fn openai_realtime_ws(
             cost_usd: 0.0,
             fallback_used: false,
             rate_limited: false,
-            error_msg: Some("no active OpenAI channel configured for realtime".into()),
+            error_msg: Some(msg.into()),
             trace_json: Some(trace_json),
         });
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no active OpenAI channel configured for realtime",
-        );
+        return openai_error(StatusCode::SERVICE_UNAVAILABLE, msg);
     }
 
     // 5. Try candidate OpenAI channels in priority order BEFORE upgrading inbound WS.
@@ -312,13 +330,13 @@ fn extract_ws_protocol_api_key(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-/// Filter inbound query parameters (`key` is stripped so gateway auth tokens are not leaked
-/// upstream) and default to `model=gpt-realtime-2.1-mini` when neither `model` nor `intent`
-/// is provided. Returns `(resolved_query_pairs, display_model_or_intent)`.
+/// Filter inbound query parameters (`key` and internal `channel_id` are stripped so gateway
+/// secrets or admin routing flags are not leaked upstream) and default to `model=gpt-realtime-2.1-mini`
+/// when neither `model` nor `intent` is provided. Returns `(resolved_query_pairs, display_model_or_intent)`.
 pub fn resolve_realtime_query(raw_query: &[(String, String)]) -> (Vec<(String, String)>, String) {
     let mut filtered: Vec<(String, String)> = raw_query
         .iter()
-        .filter(|(k, _)| k != "key")
+        .filter(|(k, _)| !matches!(k.as_str(), "key" | "channel_id"))
         .cloned()
         .collect();
 
@@ -699,11 +717,12 @@ mod tests {
             "wss://proxy.example.com/openai/v1/realtime?model=gpt-realtime-2.1-mini"
         );
 
-        // Preserve intent without injecting default model, and strip gateway ?key=
+        // Preserve intent without injecting default model, and strip gateway ?key= & ?channel_id=
         let (intent_q, disp) = resolve_realtime_query(&[
             ("intent".into(), "transcription".into()),
             ("language".into(), "zh".into()),
             ("key".into(), "gw-secret".into()),
+            ("channel_id".into(), "42".into()),
         ]);
         assert_eq!(disp, "intent:transcription");
         assert_eq!(
@@ -949,5 +968,168 @@ mod tests {
         assert_eq!(backup.output_tokens, 7);
 
         gw_task.abort();
+    }
+
+    #[allow(clippy::result_large_err)]
+    #[tokio::test]
+    async fn admin_realtime_ws_requires_auth_and_supports_channel_pinning() {
+        let state = test_state_for_realtime();
+        let admin_app = crate::admin::admin_router(state.clone(), None);
+
+        // Unauthenticated GET /api/admin/test/realtime -> 401
+        let unauth_resp = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/admin/test/realtime")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Prepare 2 active OpenAI channels; channel 2 will be pinned explicitly via ?channel_id=.
+        let ch1 = state
+            .store
+            .create_channel(ChannelInput {
+                name: "oai-first".into(),
+                protocol: "openai".into(),
+                api_key: "sk-first".into(),
+                api_base: "http://127.0.0.1:1".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let captured_uri: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+        let captured_auth: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+        let uri_clone = captured_uri.clone();
+        let auth_clone = captured_auth.clone();
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = mock_listener.accept().await.unwrap();
+            let ws = accept_hdr_async(stream, |req: &ServerReq, resp: ServerResp| {
+                *uri_clone.lock().unwrap() = Some(req.uri().to_string());
+                *auth_clone.lock().unwrap() = req
+                    .headers()
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            let (mut tx, mut rx) = ws.split();
+            tx.send(TungMessage::Text(r#"{"type":"session.created"}"#.into()))
+                .await
+                .unwrap();
+            while let Some(msg) = rx.next().await {
+                match msg {
+                    Ok(TungMessage::Text(txt)) => {
+                        let echo = format!(r#"{{"type":"response.done","echo":{}}}"#, txt.as_str());
+                        tx.send(TungMessage::Text(echo.into())).await.unwrap();
+                    }
+                    Ok(TungMessage::Close(_)) => {
+                        let _ = tx.send(TungMessage::Close(None)).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let ch2 = state
+            .store
+            .create_channel(ChannelInput {
+                name: "oai-second".into(),
+                protocol: "openai".into(),
+                api_key: "sk-second".into(),
+                api_base: format!("http://{mock_addr}/v1"),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!(ch1.id, ch2.id);
+
+        // Authenticate against /api/admin/auth/login to obtain session cookie
+        let login_resp = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"admin-secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let cookie_pair = login_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Serve admin_router and connect via WS with the session cookie and ?channel_id=<ch2.id>
+        let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin_addr = admin_listener.local_addr().unwrap();
+        let admin_srv = tokio::spawn(async move {
+            axum::serve(admin_listener, admin_app).await.unwrap();
+        });
+
+        let client_url = format!(
+            "ws://{admin_addr}/api/admin/test/realtime?model=gpt-realtime-2.1-mini&channel_id={}",
+            ch2.id
+        );
+        let mut req = client_url.into_client_request().unwrap();
+        req.headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+
+        let (client_ws, _) = connect_async(req).await.unwrap();
+        let (mut c_tx, mut c_rx) = client_ws.split();
+        let first = c_rx.next().await.unwrap().unwrap();
+        assert!(matches!(first, TungMessage::Text(t) if t.contains("session.created")));
+        c_tx.send(TungMessage::Text(r#"{"type":"ping"}"#.into()))
+            .await
+            .unwrap();
+        let second = c_rx.next().await.unwrap().unwrap();
+        assert!(matches!(second, TungMessage::Text(t) if t.contains("response.done")));
+        c_tx.send(TungMessage::Close(None)).await.unwrap();
+        let _ = server_task.await;
+
+        assert_eq!(
+            captured_auth.lock().unwrap().as_deref(),
+            Some("Bearer sk-second")
+        );
+        // channel_id must be stripped before reaching upstream
+        assert_eq!(
+            captured_uri.lock().unwrap().as_deref(),
+            Some("/v1/realtime?model=gpt-realtime-2.1-mini")
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (total, items) = state
+            .store
+            .query_logs(&crate::store::LogQuery {
+                limit: 5,
+                kind: Some("realtime".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].status_code, 101);
+        assert_eq!(items[0].provider, "openai:oai-second");
+
+        admin_srv.abort();
     }
 }

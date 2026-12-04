@@ -1,6 +1,6 @@
 "use client";
 
-import { Mic, Play, Square, Upload, Volume2 } from "lucide-react";
+import { Mic, Play, Radio, Square, Upload, Volume2 } from "lucide-react";
 import { useMotionValue } from "motion/react";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { VoiceNote } from "@/components/agents/voice-note";
@@ -25,6 +25,11 @@ import {
   type TestSttResult,
   type TestTtsResult,
 } from "@/lib/api";
+import {
+  startRealtimeTtsStream,
+  type RealtimeStreamProgress,
+  type RealtimeTtsHandle,
+} from "@/lib/realtime-tts";
 import {
   GEMINI_FEMALE_VOICES,
   OPENAI_FEMALE_VOICES,
@@ -308,6 +313,14 @@ export function getProviderCatalogVoices(
   return specs;
 }
 
+export interface SandboxAudioResult extends TestTtsResult {
+  isRealtime?: boolean;
+  firstAudioMs?: number | null;
+  audioDurationSec?: number;
+  chunkCount?: number;
+  transcript?: string;
+}
+
 export interface ProviderSandboxProps {
   protocol: ProtocolKind;
   summary?: ProviderSummaryItem;
@@ -344,6 +357,11 @@ export function ProviderSandbox({
     () => catalogModels.filter((m) => m.kind === "tts"),
     [catalogModels],
   );
+  const realtimeModels = useMemo(
+    () => catalogModels.filter((m) => m.kind === "realtime"),
+    [catalogModels],
+  );
+  const supportsRealtime = realtimeModels.length > 0;
   const sttModelName = useMemo(() => {
     const defStt = catalogModels.find((m) => m.kind === "stt" && m.is_default);
     return defStt?.id ?? summary?.stt_model ?? defaults.sttModel ?? meta.defaultStt;
@@ -365,24 +383,35 @@ export function ProviderSandbox({
     defaults.ttsModel ??
     meta.defaultTts;
 
+  const defaultRealtimeId =
+    realtimeModels.find((m) => m.is_default)?.id ??
+    realtimeModels[0]?.id ??
+    "gpt-realtime-2.1-mini";
+
   const defaultVoiceId =
     catalogVoices.find((v) => v.is_default)?.id ??
     catalogVoices[0]?.id ??
     defaults.defaultVoice ??
     meta.defaultVoice;
 
+  const [ttsMode, setTtsMode] = useState<"http" | "realtime">("http");
   const [sampleText, setSampleText] = useState(
     "你好，这是来自 voice-gateway 管理台的实时语音合成与回环测试。",
   );
   const [selectedModel, setSelectedModel] = useState(defaultTtsId);
+  const [selectedRealtimeModel, setSelectedRealtimeModel] = useState(defaultRealtimeId);
   const [internalVoice, setInternalVoice] = useState(selectedVoice ?? defaultVoiceId);
   const [selectedChannelId, setSelectedChannelId] = useState<string>("__auto__");
   const [format, setFormat] = useState<"mp3" | "wav" | "opus">("mp3");
   const [instructions, setInstructions] = useState("");
   const [ttsState, setTtsState] = useState<ButtonState>("idle");
-  const [ttsResult, setTtsResult] = useState<TestTtsResult | null>(null);
+  const [rtState, setRtState] = useState<ButtonState>("idle");
+  const [rtStreaming, setRtStreaming] = useState(false);
+  const [rtProgress, setRtProgress] = useState<RealtimeStreamProgress | null>(null);
+  const [ttsResult, setTtsResult] = useState<SandboxAudioResult | null>(null);
   const [playing, setPlaying] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const rtHandleRef = useRef<RealtimeTtsHandle | null>(null);
 
   const [sttState, setSttState] = useState<ButtonState>("idle");
   const [sttResult, setSttResult] = useState<TestSttResult | null>(null);
@@ -406,6 +435,18 @@ export function ProviderSandbox({
       setSelectedModel(defaultTtsId);
     }
   }, [ttsModels, selectedModel, defaultTtsId]);
+
+  useEffect(() => {
+    if (!supportsRealtime && ttsMode !== "http") {
+      setTtsMode("http");
+    }
+  }, [supportsRealtime, ttsMode]);
+
+  useEffect(() => {
+    if (realtimeModels.length > 0 && !realtimeModels.some((m) => m.id === selectedRealtimeModel)) {
+      setSelectedRealtimeModel(defaultRealtimeId);
+    }
+  }, [realtimeModels, selectedRealtimeModel, defaultRealtimeId]);
 
   useEffect(() => {
     if (selectedVoice !== undefined) {
@@ -438,11 +479,22 @@ export function ProviderSandbox({
     micLevel.set(0);
   };
 
+  const stopRealtimeStream = () => {
+    rtHandleRef.current?.stop();
+    rtHandleRef.current = null;
+    setRtStreaming(false);
+    setRtProgress(null);
+  };
+
   useEffect(() => {
     if (!isActive) {
       if (audioRef.current && !audioRef.current.paused) {
         audioRef.current.pause();
         setPlaying(false);
+      }
+      stopRealtimeStream();
+      if (rtState === "loading") {
+        setRtState("idle");
       }
       if (recorderRef.current && recorderRef.current.state !== "inactive") {
         recorderRef.current.stop();
@@ -453,6 +505,8 @@ export function ProviderSandbox({
 
   useEffect(() => {
     return () => {
+      rtHandleRef.current?.stop();
+      rtHandleRef.current = null;
       if (recorderRef.current && recorderRef.current.state !== "inactive") {
         recorderRef.current.stop();
       }
@@ -500,6 +554,7 @@ export function ProviderSandbox({
 
   const handleSynthesize = async () => {
     if (!sampleText.trim()) return;
+    stopRealtimeStream();
     setTtsState("loading");
     setSttResult(null);
     setPlaying(false);
@@ -532,6 +587,99 @@ export function ProviderSandbox({
     }
   };
 
+  const handleRealtimeSynthesize = () => {
+    if (!sampleText.trim()) return;
+    if (typeof window === "undefined" || typeof WebSocket === "undefined") {
+      notify("error", "当前浏览器不支持 WebSocket");
+      return;
+    }
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      notify("error", "当前浏览器不支持 Web Audio 流式播放");
+      return;
+    }
+
+    stopRealtimeStream();
+    if (audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+    setPlaying(false);
+    setSttResult(null);
+    setRtState("loading");
+    setRtStreaming(true);
+
+    const audioCtx = new AudioCtx();
+    void audioCtx.resume().catch(() => {});
+
+    const forceChannelId =
+      selectedChannelId !== "__auto__" ? Number(selectedChannelId) : undefined;
+    const activeChannel =
+      forceChannelId !== undefined && Number.isFinite(forceChannelId)
+        ? enabledChannels.find((c) => c.id === forceChannelId)
+        : enabledChannels[0];
+
+    rtHandleRef.current = startRealtimeTtsStream(
+      {
+        model: selectedRealtimeModel || defaultRealtimeId,
+        voice: activeVoice || defaultVoiceId,
+        text: sampleText.trim(),
+        instructions: instructions.trim() || undefined,
+        channelId:
+          forceChannelId !== undefined && Number.isFinite(forceChannelId)
+            ? forceChannelId
+            : undefined,
+        audioCtx,
+      },
+      {
+        onProgress: (prog) => {
+          setRtProgress(prog);
+        },
+        onComplete: (res) => {
+          rtHandleRef.current = null;
+          setRtStreaming(false);
+          setRtProgress(null);
+          setRtState("success");
+          setTtsResult((prev) => {
+            if (prev?.url) URL.revokeObjectURL(prev.url);
+            return {
+              blob: res.blob,
+              url: res.url,
+              contentType: "audio/wav",
+              provider: activeChannel ? `${protocol}:${activeChannel.name}` : protocol,
+              model: res.model,
+              latencyMs: res.totalMs,
+              costUsd: 0,
+              fallbackUsed: false,
+              isRealtime: true,
+              firstAudioMs: res.firstAudioMs,
+              audioDurationSec: res.audioDurationSec,
+              chunkCount: res.chunkCount,
+              transcript: res.transcript,
+            };
+          });
+          void onDataChanged();
+          setTimeout(() => setRtState("idle"), 1400);
+        },
+        onError: (msg) => {
+          rtHandleRef.current = null;
+          setRtStreaming(false);
+          setRtProgress(null);
+          setRtState("error");
+          notify("error", "Realtime WS 实时合成失败", msg);
+          void onDataChanged();
+          setTimeout(() => setRtState("idle"), 1600);
+        },
+      },
+    );
+  };
+
+  const handleStopRealtime = () => {
+    stopRealtimeStream();
+    setRtState("idle");
+  };
+
   const togglePlayback = () => {
     const el = audioRef.current;
     if (!el) return;
@@ -561,7 +709,10 @@ export function ProviderSandbox({
 
   const handleRoundtripStt = async () => {
     if (!ttsResult) return;
-    await runSttOnBlob(ttsResult.blob, `sandbox.${format === "opus" ? "ogg" : format}`);
+    const filename = ttsResult.isRealtime
+      ? "sandbox-realtime.wav"
+      : `sandbox.${format === "opus" ? "ogg" : format}`;
+    await runSttOnBlob(ttsResult.blob, filename);
   };
 
   const handleFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -675,6 +826,45 @@ export function ProviderSandbox({
         </AnimatedBadge>
       </div>
 
+      {supportsRealtime ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-border bg-background px-2.5 py-2">
+          <div className="inline-flex items-center rounded-[7px] bg-muted p-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                stopRealtimeStream();
+                setRtState("idle");
+                setTtsMode("http");
+              }}
+              className={
+                ttsMode === "http"
+                  ? "rounded-[5px] bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-sm"
+                  : "rounded-[5px] px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+              }
+            >
+              HTTP Speech (/v1/audio/speech)
+            </button>
+            <button
+              type="button"
+              onClick={() => setTtsMode("realtime")}
+              className={
+                ttsMode === "realtime"
+                  ? "rounded-[5px] bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-sm inline-flex items-center gap-1.5"
+                  : "rounded-[5px] px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground inline-flex items-center gap-1.5"
+              }
+            >
+              <Radio className="h-3 w-3" />
+              Realtime WS (/v1/realtime)
+            </button>
+          </div>
+          <span className="text-[11px] text-muted-foreground">
+            {ttsMode === "realtime"
+              ? "WebSocket 全双工流式合成 · 边收 PCM16 分片边播 · 结束后可重放 WAV 或回环 STT"
+              : "标准 REST 语音合成 · 支持 mp3 / wav / opus 与跨通道回退"}
+          </span>
+        </div>
+      ) : null}
+
       <div className="space-y-3">
         <label className="block space-y-1">
           <span className="text-xs font-medium text-muted-foreground">试听文本</span>
@@ -706,22 +896,45 @@ export function ProviderSandbox({
               : "grid grid-cols-1 sm:grid-cols-3 gap-3"
           }
         >
-          <div className="space-y-1">
-            <div className="text-xs font-medium text-muted-foreground">TTS 模型</div>
-            <Select value={selectedModel} onValueChange={setSelectedModel} sound={false}>
-              <SelectTrigger className="h-8 rounded-[8px] px-2.5 text-xs mono">
-                <SelectValue placeholder="选择模型" />
-              </SelectTrigger>
-              <SelectContent>
-                {modelOptions.map((m) => (
-                  <SelectItem key={m.id} value={m.id} className="text-xs mono">
-                    {m.id}
-                    {m.is_default ? " (默认)" : ""}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
+          {ttsMode === "realtime" && supportsRealtime ? (
+            <div className="space-y-1">
+              <div className="text-xs font-medium text-muted-foreground">Realtime 模型</div>
+              <Select
+                value={selectedRealtimeModel}
+                onValueChange={setSelectedRealtimeModel}
+                sound={false}
+              >
+                <SelectTrigger className="h-8 rounded-[8px] px-2.5 text-xs mono">
+                  <SelectValue placeholder="选择 Realtime 模型" />
+                </SelectTrigger>
+                <SelectContent>
+                  {realtimeModels.map((m) => (
+                    <SelectItem key={m.id} value={m.id} className="text-xs mono">
+                      {m.id}
+                      {m.is_default ? " (默认)" : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          ) : (
+            <div className="space-y-1">
+              <div className="text-xs font-medium text-muted-foreground">TTS 模型</div>
+              <Select value={selectedModel} onValueChange={setSelectedModel} sound={false}>
+                <SelectTrigger className="h-8 rounded-[8px] px-2.5 text-xs mono">
+                  <SelectValue placeholder="选择模型" />
+                </SelectTrigger>
+                <SelectContent>
+                  {modelOptions.map((m) => (
+                    <SelectItem key={m.id} value={m.id} className="text-xs mono">
+                      {m.id}
+                      {m.is_default ? " (默认)" : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
 
           <div className="space-y-1">
             <div className="text-xs font-medium text-muted-foreground">指定音色</div>
@@ -747,20 +960,26 @@ export function ProviderSandbox({
 
           <div className="space-y-1">
             <div className="text-xs font-medium text-muted-foreground">输出格式</div>
-            <Select
-              value={format}
-              onValueChange={(v) => setFormat(v as "mp3" | "wav" | "opus")}
-              sound={false}
-            >
-              <SelectTrigger className="h-8 rounded-[8px] px-2.5 text-xs">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="mp3" className="text-xs">mp3 (audio/mpeg)</SelectItem>
-                <SelectItem value="wav" className="text-xs">wav (audio/wav)</SelectItem>
-                <SelectItem value="opus" className="text-xs">opus (ogg/opus)</SelectItem>
-              </SelectContent>
-            </Select>
+            {ttsMode === "realtime" && supportsRealtime ? (
+              <div className="h-8 rounded-[8px] border border-border bg-muted/40 px-2.5 flex items-center text-xs mono text-muted-foreground">
+                pcm16 · 24 kHz (实时流式)
+              </div>
+            ) : (
+              <Select
+                value={format}
+                onValueChange={(v) => setFormat(v as "mp3" | "wav" | "opus")}
+                sound={false}
+              >
+                <SelectTrigger className="h-8 rounded-[8px] px-2.5 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="mp3" className="text-xs">mp3 (audio/mpeg)</SelectItem>
+                  <SelectItem value="wav" className="text-xs">wav (audio/wav)</SelectItem>
+                  <SelectItem value="opus" className="text-xs">opus (ogg/opus)</SelectItem>
+                </SelectContent>
+              </Select>
+            )}
           </div>
 
           {showChannelSelector ? (
@@ -790,23 +1009,57 @@ export function ProviderSandbox({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
-          <StatefulButton
-            type="button"
-            size="sm"
-            state={ttsState}
-            disabled={!sampleText.trim()}
-            sound={false}
-            icon={<Volume2 className="h-3.5 w-3.5" />}
-            loadingText="合成中…"
-            successText="合成完成"
-            errorText="合成失败"
-            onClick={handleSynthesize}
-            className="h-8 px-3.5 rounded-[8px] text-xs font-medium"
-          >
-            合成并试听
-          </StatefulButton>
+          {ttsMode === "realtime" && supportsRealtime ? (
+            <>
+              <StatefulButton
+                type="button"
+                size="sm"
+                state={rtState}
+                disabled={!sampleText.trim() || rtStreaming}
+                sound={false}
+                icon={<Radio className="h-3.5 w-3.5" />}
+                loadingText="实时播放中…"
+                successText="流式完成"
+                errorText="连接失败"
+                onClick={handleRealtimeSynthesize}
+                className="h-8 px-3.5 rounded-[8px] text-xs font-medium"
+              >
+                实时流式试听
+              </StatefulButton>
 
-          {ttsResult ? (
+              {rtStreaming ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  sound={false}
+                  onClick={handleStopRealtime}
+                  className="h-8 px-3 rounded-[8px] text-xs"
+                >
+                  <Square className="h-3 w-3" />
+                  停止
+                </Button>
+              ) : null}
+            </>
+          ) : (
+            <StatefulButton
+              type="button"
+              size="sm"
+              state={ttsState}
+              disabled={!sampleText.trim()}
+              sound={false}
+              icon={<Volume2 className="h-3.5 w-3.5" />}
+              loadingText="合成中…"
+              successText="合成完成"
+              errorText="合成失败"
+              onClick={handleSynthesize}
+              className="h-8 px-3.5 rounded-[8px] text-xs font-medium"
+            >
+              合成并试听
+            </StatefulButton>
+          )}
+
+          {ttsResult && !rtStreaming ? (
             <StatefulButton
               type="button"
               variant="outline"
@@ -825,6 +1078,37 @@ export function ProviderSandbox({
         </div>
       </div>
 
+      {rtProgress ? (
+        <div className="rounded-[10px] border border-border bg-background p-3 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <AnimatedBadge size="sm" status="info">
+                WS 流式进行中
+              </AnimatedBadge>
+              <span className="text-foreground">
+                {rtProgress.stage === "connecting"
+                  ? "正在建立 WebSocket 握手…"
+                  : rtProgress.stage === "configuring"
+                    ? "正在下发 session.update，等待首包音频…"
+                    : "正在实时解码并播放 PCM16 音频分片…"}
+              </span>
+            </div>
+            <div className="flex items-center gap-3 mono tabular text-muted-foreground">
+              {rtProgress.firstAudioMs !== null ? (
+                <span>首包 {rtProgress.firstAudioMs} ms</span>
+              ) : null}
+              <span>分片 {rtProgress.chunkCount}</span>
+              <span>时长 {rtProgress.audioDurationSec.toFixed(1)}s</span>
+            </div>
+          </div>
+          {rtProgress.transcript ? (
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              {rtProgress.transcript}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
       {ttsResult ? (
         <div className="rounded-[10px] border border-border bg-background p-3 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -836,12 +1120,30 @@ export function ProviderSandbox({
                 {ttsResult.provider}
               </AnimatedBadge>
               <span className="mono text-xs text-foreground">{ttsResult.model}</span>
+              {ttsResult.isRealtime ? (
+                <span className="mono text-[10px] px-1.5 py-0.5 rounded border border-border text-muted-foreground">
+                  WS · WAV 24kHz
+                </span>
+              ) : null}
             </div>
             <div className="flex items-center gap-3 mono tabular text-xs text-muted-foreground">
+              {ttsResult.firstAudioMs != null ? (
+                <span>首包 {ttsResult.firstAudioMs} ms</span>
+              ) : null}
+              {ttsResult.audioDurationSec != null ? (
+                <span>{ttsResult.audioDurationSec.toFixed(1)}s</span>
+              ) : null}
               <span>{ttsResult.latencyMs} ms</span>
-              <span>{formatUsd(ttsResult.costUsd, 6)}</span>
+              {!ttsResult.isRealtime ? (
+                <span>{formatUsd(ttsResult.costUsd, 6)}</span>
+              ) : null}
             </div>
           </div>
+          {ttsResult.transcript ? (
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              字幕：{ttsResult.transcript}
+            </p>
+          ) : null}
 
           <div className="flex items-center gap-3">
             <Button
