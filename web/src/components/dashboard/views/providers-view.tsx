@@ -142,9 +142,6 @@ interface ProviderLedgerStats {
   activeChannels: number;
   totalChannels: number;
   apiBase: string;
-  ttsModel: string;
-  sttModel: string;
-  defaultVoice: string;
 }
 
 function resolveProviderStats(
@@ -163,9 +160,6 @@ function resolveProviderStats(
       activeChannels: summary.active_channels,
       totalChannels: summary.total_channels,
       apiBase: summary.api_base || defaults.apiBase,
-      ttsModel: summary.tts_model || defaults.ttsModel,
-      sttModel: summary.stt_model || defaults.sttModel,
-      defaultVoice: summary.default_voice || defaults.defaultVoice,
     };
   }
   const chs = channels.filter((c) => c.protocol === proto);
@@ -189,9 +183,6 @@ function resolveProviderStats(
     activeChannels,
     totalChannels: chs.length,
     apiBase: defaults.apiBase,
-    ttsModel: defaults.ttsModel,
-    sttModel: defaults.sttModel,
-    defaultVoice: defaults.defaultVoice,
   };
 }
 
@@ -243,9 +234,6 @@ export function ProvidersView({
   const [formName, setFormName] = useState("");
   const [formSecret, setFormSecret] = useState("");
   const [formApiBase, setFormApiBase] = useState("");
-  const [formTtsModel, setFormTtsModel] = useState("");
-  const [formSttModel, setFormSttModel] = useState("");
-  const [formDefaultVoice, setFormDefaultVoice] = useState("");
   const [formCapTts, setFormCapTts] = useState(true);
   const [formCapStt, setFormCapStt] = useState(true);
   const [formLimit, setFormLimit] = useState("20");
@@ -285,15 +273,6 @@ export function ProvidersView({
     if (!formApiBase.trim() || (prevMeta && formApiBase === prevMeta.defaultBase)) {
       setFormApiBase(nextMeta.defaultBase);
     }
-    if (!formTtsModel.trim() || (prevMeta && formTtsModel === prevMeta.defaultTts)) {
-      setFormTtsModel(nextMeta.defaultTts);
-    }
-    if (!formSttModel.trim() || (prevMeta && formSttModel === prevMeta.defaultStt)) {
-      setFormSttModel(nextMeta.defaultStt);
-    }
-    if (!formDefaultVoice.trim() || (prevMeta && formDefaultVoice === prevMeta.defaultVoice)) {
-      setFormDefaultVoice(nextMeta.defaultVoice);
-    }
   };
 
   const openCreateDrawer = (initialProto?: ProtocolKind) => {
@@ -309,9 +288,6 @@ export function ProvidersView({
     setFormName("");
     setFormSecret("");
     setFormApiBase(baseDrafts[proto] || meta.defaultBase);
-    setFormTtsModel(meta.defaultTts);
-    setFormSttModel(meta.defaultStt);
-    setFormDefaultVoice(meta.defaultVoice);
     setFormCapTts(true);
     setFormCapStt(true);
     setFormLimit(proto === "gemini" || proto === "openai" ? "20" : "0");
@@ -327,9 +303,6 @@ export function ProvidersView({
     setFormName(item.name);
     setFormSecret("");
     setFormApiBase(item.api_base);
-    setFormTtsModel(item.tts_model);
-    setFormSttModel(item.stt_model);
-    setFormDefaultVoice(item.default_voice);
     setFormCapTts(caps.tts);
     setFormCapStt(caps.stt);
     setFormLimit(String(item.monthly_limit_usd));
@@ -473,9 +446,9 @@ export function ProvidersView({
           protocol: formProtocol,
           api_key: formSecret.trim() ? formSecret.trim() : undefined,
           api_base: formApiBase.trim(),
-          tts_model: formTtsModel.trim(),
-          stt_model: formSttModel.trim(),
-          default_voice: formDefaultVoice.trim(),
+          tts_model: "",
+          stt_model: "",
+          default_voice: "",
           capabilities: capsStr,
           monthly_limit_usd: limitNum,
           enabled: formEnabled,
@@ -487,9 +460,9 @@ export function ProvidersView({
           protocol: formProtocol,
           api_key: formSecret.trim(),
           api_base: formApiBase.trim(),
-          tts_model: formTtsModel.trim(),
-          stt_model: formSttModel.trim(),
-          default_voice: formDefaultVoice.trim(),
+          tts_model: "",
+          stt_model: "",
+          default_voice: "",
           capabilities: capsStr,
           monthly_limit_usd: limitNum,
           enabled: formEnabled,
@@ -717,11 +690,8 @@ export function ProvidersView({
                           </div>
 
                           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                            <span className="mono tabular truncate">
-                              {raw.tts_model ? `TTS ${raw.tts_model}` : ""}
-                              {raw.tts_model && raw.stt_model ? " · " : ""}
-                              {raw.stt_model ? `STT ${raw.stt_model}` : ""}
-                              {raw.default_voice ? ` · ${raw.default_voice}` : ""}
+                            <span className="mono truncate">
+                              {raw.api_base.trim() ? raw.api_base : "继承协议全局 Base URL"}
                             </span>
                             <div className="flex items-center gap-1.5 shrink-0">
                               <Button
@@ -828,7 +798,7 @@ export function ProvidersView({
         : 0;
     const isOverLimit = hasCap && stats.spentUsd >= stats.limitUsd;
     const isConfirmingReset = confirmResetProto === proto;
-    const currentSandboxVoice = sandboxVoiceByProto[proto] || stats.defaultVoice;
+    const currentSandboxVoice = sandboxVoiceByProto[proto] || PROVIDER_META[proto].defaultVoice;
 
     return (
       <div className="space-y-4">
@@ -959,11 +929,8 @@ export function ProvidersView({
                 style={{ width: `${pct}%` }}
               />
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-              <span className="mono">
-                当前默认参数：TTS {stats.ttsModel} · STT {stats.sttModel} · 音色 {stats.defaultVoice}
-              </span>
-              <span>默认模型与全局回退可在「路由 Router → default 路由组」调整</span>
+            <div className="text-[11px] text-muted-foreground">
+              默认模型、默认音色与回退链路统一由「路由 Router」维护
             </div>
           </div>
 
@@ -1059,11 +1026,6 @@ export function ProvidersView({
                         <span className="mono text-xs font-medium text-foreground">
                           {m.id}
                         </span>
-                        {m.is_default ? (
-                          <AnimatedBadge size="sm" status="success">
-                            默认
-                          </AnimatedBadge>
-                        ) : null}
                         {m.capabilities.map((cap) => (
                           <span
                             key={cap}
@@ -1117,11 +1079,6 @@ export function ProvidersView({
                             <span className="text-[10px] px-1.5 py-0.5 rounded border border-border text-muted-foreground">
                               {genderLabel}
                             </span>
-                          ) : null}
-                          {v.is_default ? (
-                            <AnimatedBadge size="sm" status="success">
-                              默认
-                            </AnimatedBadge>
                           ) : null}
                           {v.note ? (
                             <span className="text-xs text-muted-foreground">
@@ -1291,7 +1248,7 @@ export function ProvidersView({
               当前统计周期 <span className="mono text-foreground">{month} (UTC)</span> · Gemini 定价表 <span className="mono text-foreground">{pricingYear} 年费率</span>
             </span>
             <span>
-              各供应商独立账本重置与实时试听台请点击上方对应标签页；全局默认模型与回退链路在「路由 Router」管理
+              各供应商独立账本与测试台请点击上方对应标签页；默认模型、音色与路由规则统一在「路由 Router」维护
             </span>
           </div>
         </TabsContent>
@@ -1415,43 +1372,6 @@ export function ProvidersView({
                 </div>
               ) : null}
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <Input
-                label="通道默认 TTS 模型"
-                placeholder={PROVIDER_META[formProtocol].defaultTts}
-                value={formTtsModel}
-                onChange={setFormTtsModel}
-                classNames={{
-                  label: "text-xs font-medium text-muted-foreground mb-1",
-                  field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                  input: "text-xs mono",
-                }}
-              />
-              <Input
-                label="通道默认 STT 模型"
-                placeholder={PROVIDER_META[formProtocol].defaultStt}
-                value={formSttModel}
-                onChange={setFormSttModel}
-                classNames={{
-                  label: "text-xs font-medium text-muted-foreground mb-1",
-                  field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                  input: "text-xs mono",
-                }}
-              />
-            </div>
-
-            <Input
-              label="通道默认音色（可选）"
-              placeholder={PROVIDER_META[formProtocol].defaultVoice}
-              value={formDefaultVoice}
-              onChange={setFormDefaultVoice}
-              classNames={{
-                label: "text-xs font-medium text-muted-foreground mb-1",
-                field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                input: "text-xs mono",
-              }}
-            />
 
             <div className="space-y-1.5">
               <div className="text-xs font-medium text-muted-foreground">支持能力</div>

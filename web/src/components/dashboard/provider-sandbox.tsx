@@ -911,7 +911,6 @@ export function ProviderSandbox({
                   {realtimeModels.map((m) => (
                     <SelectItem key={m.id} value={m.id} className="text-xs mono">
                       {m.id}
-                      {m.is_default ? " (默认)" : ""}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -928,7 +927,6 @@ export function ProviderSandbox({
                   {modelOptions.map((m) => (
                     <SelectItem key={m.id} value={m.id} className="text-xs mono">
                       {m.id}
-                      {m.is_default ? " (默认)" : ""}
                     </SelectItem>
                   ))}
                 </SelectContent>
