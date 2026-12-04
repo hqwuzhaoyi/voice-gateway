@@ -4,7 +4,7 @@
 //! 3. MiniMax Native (`POST /v1/t2a_v2`, `POST /v1/speech_to_text`)
 //! 4. Xiaomi MiMo / Chat Audio (`POST /v1/chat/completions` — sync + SSE audio & multimodal `input_audio` STT)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::convert::Infallible;
 
 use axum::body::Bytes;
@@ -40,10 +40,7 @@ pub fn check_inbound_auth_multi(
     state: &AppState,
     headers: &HeaderMap,
     query: Option<&HashMap<String, String>>,
-) -> Result<(), Response> {
-    let Some(expected) = state.bridge_key.as_deref() else {
-        return Ok(());
-    };
+) -> Result<Option<i64>, Response> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -61,13 +58,28 @@ pub fn check_inbound_auth_multi(
         .filter(|s| !s.is_empty());
 
     let presented = bearer.or(goog_key).or(api_key_hdr).or(query_key);
-    match presented {
-        Some(k) if constant_time_eq(k.as_bytes(), expected.as_bytes()) => Ok(()),
-        _ => Err(openai_error(
+    if let Some(k) = presented {
+        if let Some((token_id, _name)) = state.store.authenticate_gateway_token(k) {
+            return Ok(Some(token_id));
+        }
+        if let Some(expected) = state.bridge_key.as_deref() {
+            if constant_time_eq(k.as_bytes(), expected.as_bytes()) {
+                return Ok(None);
+            }
+        }
+        return Err(openai_error(
             StatusCode::UNAUTHORIZED,
             "invalid or missing API key",
-        )),
+        ));
     }
+
+    if state.bridge_key.is_some() || state.store.has_any_gateway_tokens() {
+        return Err(openai_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid or missing API key",
+        ));
+    }
+    Ok(None)
 }
 
 fn attach_stream_headers(mut resp: Response, session: &TtsStreamSession) -> Response {
@@ -155,9 +167,10 @@ pub async fn openai_speech(
     Query(query): Query<HashMap<String, String>>,
     Json(req): Json<OpenAiSpeechReq>,
 ) -> Response {
-    if let Err(resp) = check_inbound_auth_multi(&state, &headers, Some(&query)) {
-        return resp;
-    }
+    let client_token_id = match check_inbound_auth_multi(&state, &headers, Some(&query)) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     if req.input.trim().is_empty() {
         return openai_error(StatusCode::BAD_REQUEST, "'input' is required");
     }
@@ -178,6 +191,7 @@ pub async fn openai_speech(
         speed: req.speed,
         format,
         inbound_protocol: ProtocolKind::OpenAi,
+        client_token_id,
     };
 
     if wants_sse {
@@ -237,9 +251,10 @@ pub async fn openai_transcribe(
     Query(query): Query<HashMap<String, String>>,
     multipart: Multipart,
 ) -> Response {
-    if let Err(resp) = check_inbound_auth_multi(&state, &headers, Some(&query)) {
-        return resp;
-    }
+    let client_token_id = match check_inbound_auth_multi(&state, &headers, Some(&query)) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let upload = match read_upload(multipart).await {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -255,6 +270,7 @@ pub async fn openai_transcribe(
         verbose,
         response_format: upload.response_format,
         inbound_protocol: ProtocolKind::OpenAi,
+        client_token_id,
     };
     match execute_canonical_stt(&state, req, None, None).await {
         Ok(outcome) => with_provider_header(
@@ -273,47 +289,18 @@ pub async fn openai_list_models(
     if let Err(resp) = check_inbound_auth_multi(&state, &headers, Some(&query)) {
         return resp;
     }
-    let cfg = state.store.runtime_config();
-    let aliases = state.store.list_model_aliases();
-
-    let mut entries: Vec<(String, String)> = vec![
-        ("tts-1".into(), "voice-gateway".into()),
-        ("tts-1-hd".into(), "openai".into()),
-        ("whisper-1".into(), "voice-gateway".into()),
-        ("gpt-4o-mini-tts".into(), "openai".into()),
-        ("gpt-transcribe".into(), "openai".into()),
-        ("gpt-4o-mini-transcribe".into(), "openai".into()),
-        ("gpt-4o-transcribe".into(), "openai".into()),
-        (cfg.gemini_tts_model.clone(), "google".into()),
-        (cfg.gemini_stt_model.clone(), "google".into()),
-        (cfg.openai_tts_model.clone(), "openai".into()),
-        (cfg.openai_stt_model.clone(), "openai".into()),
-        (cfg.minimax_tts_model.clone(), "minimax".into()),
-        (cfg.minimax_stt_model.clone(), "minimax".into()),
-        (cfg.xiaomi_mimo_tts_model.clone(), "xiaomi_mimo".into()),
-        ("mimo-v2.5-tts".into(), "xiaomi_mimo".into()),
-        ("mimo-v2.5-tts-voicedesign".into(), "xiaomi_mimo".into()),
-        (cfg.xiaomi_mimo_stt_model.clone(), "xiaomi_mimo".into()),
-    ];
-    for alias in aliases {
-        if alias.enabled {
-            entries.push((alias.alias, format!("alias:{}", alias.target_protocol)));
-        }
-    }
-
-    let mut seen = HashSet::new();
-    let mut data = Vec::new();
-    for (id, owned_by) in entries {
-        if id.trim().is_empty() || !seen.insert(id.clone()) {
-            continue;
-        }
-        data.push(json!({
-            "id": id,
-            "object": "model",
-            "created": 0,
-            "owned_by": owned_by,
-        }));
-    }
+    let catalog = crate::build_gateway_models_catalog(&state.store);
+    let data: Vec<Value> = catalog
+        .into_iter()
+        .map(|item| {
+            json!({
+                "id": item.get("id").cloned().unwrap_or(Value::Null),
+                "object": "model",
+                "created": 0,
+                "owned_by": item.get("owned_by").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
     (StatusCode::OK, Json(json!({ "object": "list", "data": data }))).into_response()
 }
 
@@ -328,9 +315,10 @@ pub async fn gemini_models_action(
     Query(query): Query<HashMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = check_inbound_auth_multi(&state, &headers, Some(&query)) {
-        return resp;
-    }
+    let client_token_id = match check_inbound_auth_multi(&state, &headers, Some(&query)) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
 
     let Some((raw_model, action)) = model_action.rsplit_once(':') else {
         return openai_error(
@@ -418,6 +406,7 @@ pub async fn gemini_models_action(
                 verbose: false,
                 response_format: Some("json".into()),
                 inbound_protocol: ProtocolKind::Gemini,
+                client_token_id,
             };
             return match execute_canonical_stt(&state, stt_req, None, None).await {
                 Ok(out) => {
@@ -462,6 +451,7 @@ pub async fn gemini_models_action(
         speed: None,
         format: "pcm".into(),
         inbound_protocol: ProtocolKind::Gemini,
+        client_token_id,
     };
 
     if is_stream {
@@ -560,9 +550,10 @@ pub async fn minimax_t2a_v2(
     Query(query): Query<HashMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = check_inbound_auth_multi(&state, &headers, Some(&query)) {
-        return resp;
-    }
+    let client_token_id = match check_inbound_auth_multi(&state, &headers, Some(&query)) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
 
     let text = body
         .get("text")
@@ -597,6 +588,7 @@ pub async fn minimax_t2a_v2(
         speed,
         format,
         inbound_protocol: ProtocolKind::MiniMax,
+        client_token_id,
     };
 
     if is_stream {
@@ -657,9 +649,10 @@ pub async fn minimax_stt(
     Query(query): Query<HashMap<String, String>>,
     multipart: Multipart,
 ) -> Response {
-    if let Err(resp) = check_inbound_auth_multi(&state, &headers, Some(&query)) {
-        return resp;
-    }
+    let client_token_id = match check_inbound_auth_multi(&state, &headers, Some(&query)) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let upload = match read_upload(multipart).await {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -674,6 +667,7 @@ pub async fn minimax_stt(
         verbose: false,
         response_format: upload.response_format,
         inbound_protocol: ProtocolKind::MiniMax,
+        client_token_id,
     };
     match execute_canonical_stt(&state, req, None, None).await {
         Ok(out) => {
@@ -697,9 +691,10 @@ pub async fn chat_completions_audio(
     Query(query): Query<HashMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = check_inbound_auth_multi(&state, &headers, Some(&query)) {
-        return resp;
-    }
+    let client_token_id = match check_inbound_auth_multi(&state, &headers, Some(&query)) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
 
     let model = body
         .get("model")
@@ -757,6 +752,7 @@ pub async fn chat_completions_audio(
             verbose: false,
             response_format: Some("json".into()),
             inbound_protocol: ProtocolKind::XiaomiMimo,
+            client_token_id,
         };
         return match execute_canonical_stt(&state, req, None, None).await {
             Ok(out) => {
@@ -846,6 +842,7 @@ pub async fn chat_completions_audio(
         speed: None,
         format,
         inbound_protocol: ProtocolKind::XiaomiMimo,
+        client_token_id,
     };
 
     if is_stream {

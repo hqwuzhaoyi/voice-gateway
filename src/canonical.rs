@@ -107,6 +107,7 @@ pub struct CanonicalTtsRequest {
     pub speed: Option<f64>,
     pub format: String,
     pub inbound_protocol: ProtocolKind,
+    pub client_token_id: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +136,7 @@ pub struct CanonicalSttRequest {
     pub verbose: bool,
     pub response_format: Option<String>,
     pub inbound_protocol: ProtocolKind,
+    pub client_token_id: Option<i64>,
 }
 
 #[derive(Debug, Clone)]

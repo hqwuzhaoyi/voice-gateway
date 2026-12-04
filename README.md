@@ -67,7 +67,8 @@ operator ──HTTP LAN/Tailscale───────────────�
 | `XIAOMI_MIMO_TTS_MODEL`   | `mimo-v2.5-tts`                             | Default Xiaomi MiMo TTS model                                           |
 | `XIAOMI_MIMO_STT_MODEL`   | `mimo-v2.6-pro`                             | Default Xiaomi MiMo STT audio model                                     |
 | `XIAOMI_MIMO_TTS_VOICE`   | `冰糖`                                      | Default Xiaomi MiMo voice (`冰糖`, `茉莉`, `苏打`, `白桦`, `Mia`, etc.) |
-| `GATEWAY_API_KEY`         | (unset = open)                              | Require inbound auth on `:8091`                                         |
+| `GATEWAY_API_KEY`         | (unset = open)                              | Master inbound auth key on `:8091` (always accepted alongside DB client tokens) |
+| `GATEWAY_PUBLIC_URL`      | (unset)                                     | Optional public/tunnel base URL displayed in `:8092` **网关** view (`?view=gateway`) |
 | `LISTEN_ADDR`             | `0.0.0.0:8090`                              | Unified multi-protocol gateway listen address                           |
 
 ## Endpoints
@@ -82,7 +83,7 @@ operator ──HTTP LAN/Tailscale───────────────�
   - `GET /v1/quota` — Current UTC month usage across legacy pools and unified `channels` (never exposes keys)
   - `GET /healthz` — Liveness probe
 - `:8092` (LAN / Tailscale admin only — never exposed on `:8091`):
-  - Web dashboard (`/`) + `/api/admin/overview`, `/api/admin/channels`, `/api/admin/channels/reorder`, `/api/admin/channels/{id}`, `/api/admin/aliases`, `/api/admin/settings`, `/api/admin/test/tts`, `/api/admin/test/stt`, `/api/admin/logs` protected by HttpOnly cookie auth.
+  - Web dashboard (`/`, supporting `?tab=gateway` / `?view=gateway`) + `/api/admin/overview`, `/api/admin/gateway`, `/api/admin/tokens*` (issue/copy/rotate/revoke `sk-vg-...` client keys with per-token daily/monthly/total usage attribution), `/api/admin/channels*`, `/api/admin/aliases*`, `/api/admin/settings`, `/api/admin/test/tts`, `/api/admin/test/stt`, `/api/admin/logs` protected by HttpOnly cookie auth.
 
 ## Verification
 

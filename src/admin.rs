@@ -96,6 +96,14 @@ pub fn admin_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/admin/channels/{id}/test", post(test_channel))
         .route("/api/admin/aliases", get(list_aliases).put(upsert_alias))
         .route("/api/admin/aliases/{alias}", delete(delete_alias))
+        .route("/api/admin/gateway", get(get_gateway_info))
+        .route("/api/admin/tokens", get(list_tokens).post(create_token))
+        .route(
+            "/api/admin/tokens/{id}",
+            put(update_token).delete(delete_token),
+        )
+        .route("/api/admin/tokens/{id}/rotate", post(rotate_token))
+        .route("/api/admin/tokens/{id}/reveal", post(reveal_token))
         .route("/api/admin/ledger/reset", post(reset_ledger))
         .route("/api/admin/settings", get(get_settings).put(put_settings))
         .route("/api/admin/minimax/test", post(test_minimax))
@@ -754,6 +762,7 @@ async fn test_tts(
         speed: req.speed,
         format,
         inbound_protocol: ProtocolKind::OpenAi,
+        client_token_id: None,
     };
     match execute_canonical_tts(&state, canonical, force_proto, req.force_channel_id).await {
         Ok(outcome) => {
@@ -805,6 +814,7 @@ async fn test_stt(
         verbose,
         response_format: upload.response_format,
         inbound_protocol: ProtocolKind::OpenAi,
+        client_token_id: None,
     };
     match execute_canonical_stt(&state, req, force_proto, None).await {
         Ok(outcome) => (
@@ -1069,6 +1079,153 @@ async fn delete_alias(
         return resp;
     }
     match state.store.delete_model_alias(&alias) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gateway Overview, Client Tokens & Models Catalog
+// ---------------------------------------------------------------------------
+
+async fn get_gateway_info(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    let cfg = state.store.runtime_config();
+    let channels = state.store.list_channels_with_usage();
+    let active_channels = channels.iter().filter(|c| c.enabled && !c.exhausted).count();
+    let models = crate::build_gateway_models_catalog(&state.store);
+    let tokens = match state.store.list_gateway_tokens() {
+        Ok(t) => t,
+        Err(e) => return store_err_response(e),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "uptime_secs": state.started_at.elapsed().as_secs(),
+            "listen_port": state.listen_port,
+            "gateway_public_url": cfg.gateway_public_url,
+            "env_key_configured": state.bridge_key.is_some(),
+            "routing_order": cfg.routing_order,
+            "protocols": ["openai", "gemini", "minimax", "xiaomi_mimo"],
+            "active_channels": active_channels,
+            "total_channels": channels.len(),
+            "models": models,
+            "tokens": tokens,
+        })),
+    )
+        .into_response()
+}
+
+async fn list_tokens(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.list_gateway_tokens() {
+        Ok(tokens) => (StatusCode::OK, Json(json!({ "tokens": tokens }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateTokenReq {
+    name: String,
+    #[serde(default)]
+    note: String,
+}
+
+async fn create_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateTokenReq>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.create_gateway_token(&req.name, &req.note) {
+        Ok((token, secret)) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "token": token,
+                "secret": secret,
+            })),
+        )
+            .into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateTokenReq {
+    name: Option<String>,
+    note: Option<String>,
+    enabled: Option<bool>,
+}
+
+async fn update_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<UpdateTokenReq>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state
+        .store
+        .update_gateway_token(id, req.name, req.note, req.enabled)
+    {
+        Ok(token) => (StatusCode::OK, Json(json!({ "token": token }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn rotate_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.rotate_gateway_token(id) {
+        Ok((token, secret)) => (
+            StatusCode::OK,
+            Json(json!({
+                "token": token,
+                "secret": secret,
+            })),
+        )
+            .into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn reveal_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.reveal_gateway_token(id) {
+        Ok(secret) => (StatusCode::OK, Json(json!({ "secret": secret }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn delete_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.delete_gateway_token(id) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Err(e) => store_err_response(e),
     }

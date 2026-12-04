@@ -7,7 +7,6 @@ import { VoiceNote } from "@/components/agents/voice-note";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button } from "@/components/motion/button/base";
 import { StatefulButton, type ButtonState } from "@/components/motion/button/stateful";
-import { CopyButton } from "@/components/motion/copy-button";
 import { Input } from "@/components/motion/input";
 import {
   Select,
@@ -24,7 +23,6 @@ import {
   SortableListItemContent,
   SortableListUndo,
 } from "@/components/motion/sortable-stack";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import {
   api,
   type AdminSettings,
@@ -128,7 +126,6 @@ export function RoutingView({
   const rafRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [originHost, setOriginHost] = useState("192.168.2.27");
 
   useEffect(() => {
     setRoutingItems(buildSortableProviders(settings.routing_order));
@@ -151,9 +148,6 @@ export function RoutingView({
   }, [settings, channelMode]);
 
   useEffect(() => {
-    if (typeof window !== "undefined" && window.location.hostname) {
-      setOriginHost(window.location.hostname);
-    }
     return () => {
       stopMicHardware();
     };
@@ -415,35 +409,6 @@ export function RoutingView({
       : channelMode === "xiaomi_mimo"
         ? XIAOMI_MIMO_VOICES
         : GEMINI_FEMALE_VOICES;
-
-  const curlOpenAiTts = `curl -sS -X POST http://${originHost}:8091/v1/audio/speech \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"gpt-4o-mini-tts","voice":"${oaiVoice}","instructions":"温柔自然","input":"你好，世界","response_format":"mp3"}' \\
-  --output speech.mp3`;
-
-  const curlOpenAiSse = `curl -N -X POST http://${originHost}:8091/v1/audio/speech \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"tts-1","voice":"${defaultVoice}","input":"实时 SSE 流式合成测试","response_format":"mp3","stream_format":"sse"}'`;
-
-  const curlGeminiTts = `curl -sS -X POST http://${originHost}:8091/v1beta/models/gemini-2.5-flash-preview-tts:generateContent \\
-  -H "Content-Type: application/json" \\
-  -d '{"contents":[{"parts":[{"text":"你好，Gemini 原生协议接入网关"}]}],"generationConfig":{"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"${defaultVoice}"}}}}}'`;
-
-  const curlGeminiStream = `curl -N -X POST http://${originHost}:8091/v1beta/models/gemini-2.5-flash-preview-tts:streamGenerateContent?alt=sse \\
-  -H "Content-Type: application/json" \\
-  -d '{"contents":[{"parts":[{"text":"你好，Gemini 流式直转其它上游"}]}]}'`;
-
-  const curlMinimaxTts = `curl -sS -X POST http://${originHost}:8091/v1/t2a_v2 \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"speech-2.8-turbo","text":"你好，MiniMax 原生协议接入","voice_setting":{"voice_id":"female-shaonv"},"audio_setting":{"format":"mp3"}}'`;
-
-  const curlStt = `curl -sS -X POST http://${originHost}:8091/v1/audio/transcriptions \\
-  -F "file=@speech.mp3" \\
-  -F "model=whisper-1"`;
-
-  const curlMimoSse = `curl -N -X POST http://${originHost}:8091/v1/chat/completions \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"mimo-v2.5-tts","stream":true,"audio":{"format":"mp3","voice":"${mimoVoice}"},"messages":[{"role":"assistant","content":"你好，这是小米 MiMo SSE 流式语音合成"}]}'`;
 
   return (
     <div className="space-y-5">
@@ -1031,159 +996,6 @@ export function RoutingView({
           </div>
         </section>
       </div>
-
-      {/* 4-Protocol Client Ingress Snippets */}
-      <section className="rounded-[10px] border border-border bg-card p-4 space-y-3">
-        <div>
-          <h2 className="text-sm font-semibold text-foreground">多协议客户端接入示例 (:8091)</h2>
-          <p className="text-xs text-muted-foreground">
-            同时兼容 OpenAI / Gemini / MiniMax / 小米 MiMo 4 种入站格式并互转任意上游；鉴权支持{" "}
-            <code className="mono">Bearer</code>、<code className="mono">x-goog-api-key</code> 与{" "}
-            <code className="mono">api-key</code>
-          </p>
-        </div>
-
-        <Tabs defaultValue="openai" sound={false}>
-          <TabsList className="h-8">
-            <TabsTrigger value="openai" className="text-xs px-2.5 py-1">
-              OpenAI
-            </TabsTrigger>
-            <TabsTrigger value="gemini" className="text-xs px-2.5 py-1">
-              Gemini
-            </TabsTrigger>
-            <TabsTrigger value="minimax" className="text-xs px-2.5 py-1">
-              MiniMax
-            </TabsTrigger>
-            <TabsTrigger value="mimo" className="text-xs px-2.5 py-1">
-              MiMo SSE
-            </TabsTrigger>
-          </TabsList>
-
-          <TabsContent value="openai" className="mt-3">
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
-              <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-muted-foreground">TTS + Instructions (MP3)</span>
-                  <CopyButton
-                    value={curlOpenAiTts}
-                    showLabel
-                    sound={false}
-                    labels={{ copy: "复制", copied: "已复制" }}
-                    className="h-7 px-2.5 rounded-[7px] text-xs"
-                  />
-                </div>
-                <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
-                  {curlOpenAiTts}
-                </pre>
-              </div>
-
-              <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-muted-foreground">TTS SSE (stream_format: sse)</span>
-                  <CopyButton
-                    value={curlOpenAiSse}
-                    showLabel
-                    sound={false}
-                    labels={{ copy: "复制", copied: "已复制" }}
-                    className="h-7 px-2.5 rounded-[7px] text-xs"
-                  />
-                </div>
-                <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
-                  {curlOpenAiSse}
-                </pre>
-              </div>
-
-              <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-muted-foreground">STT 转写 (Multipart)</span>
-                  <CopyButton
-                    value={curlStt}
-                    showLabel
-                    sound={false}
-                    labels={{ copy: "复制", copied: "已复制" }}
-                    className="h-7 px-2.5 rounded-[7px] text-xs"
-                  />
-                </div>
-                <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
-                  {curlStt}
-                </pre>
-              </div>
-            </div>
-          </TabsContent>
-
-          <TabsContent value="gemini" className="mt-3">
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-              <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-muted-foreground">:generateContent 同步</span>
-                  <CopyButton
-                    value={curlGeminiTts}
-                    showLabel
-                    sound={false}
-                    labels={{ copy: "复制", copied: "已复制" }}
-                    className="h-7 px-2.5 rounded-[7px] text-xs"
-                  />
-                </div>
-                <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
-                  {curlGeminiTts}
-                </pre>
-              </div>
-
-              <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-muted-foreground">:streamGenerateContent?alt=sse 流式</span>
-                  <CopyButton
-                    value={curlGeminiStream}
-                    showLabel
-                    sound={false}
-                    labels={{ copy: "复制", copied: "已复制" }}
-                    className="h-7 px-2.5 rounded-[7px] text-xs"
-                  />
-                </div>
-                <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
-                  {curlGeminiStream}
-                </pre>
-              </div>
-            </div>
-          </TabsContent>
-
-          <TabsContent value="minimax" className="mt-3">
-            <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-muted-foreground">/v1/t2a_v2 同步 / SSE Hex 协议</span>
-                <CopyButton
-                  value={curlMinimaxTts}
-                  showLabel
-                  sound={false}
-                  labels={{ copy: "复制", copied: "已复制" }}
-                  className="h-7 px-2.5 rounded-[7px] text-xs"
-                />
-              </div>
-              <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
-                {curlMinimaxTts}
-              </pre>
-            </div>
-          </TabsContent>
-
-          <TabsContent value="mimo" className="mt-3">
-            <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-muted-foreground">/v1/chat/completions audio.format SSE 流式</span>
-                <CopyButton
-                  value={curlMimoSse}
-                  showLabel
-                  sound={false}
-                  labels={{ copy: "复制", copied: "已复制" }}
-                  className="h-7 px-2.5 rounded-[7px] text-xs"
-                />
-              </div>
-              <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
-                {curlMimoSse}
-              </pre>
-            </div>
-          </TabsContent>
-        </Tabs>
-      </section>
     </div>
   );
 }

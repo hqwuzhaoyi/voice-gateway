@@ -40,6 +40,8 @@ pub(crate) const PROVIDER_HEADER: &str = "x-voice-provider";
 pub(crate) struct AppState {
     pub http: reqwest::Client,
     pub store: Store,
+    /// Public gateway listen port (e.g. `8091`).
+    pub listen_port: u16,
     /// Optional inbound bearer/key; when set, `:8091` clients must present it.
     pub bridge_key: Option<String>,
     /// Passphrase required to sign in to `:8092` admin UI (`ADMIN_PASSWORD`, fallback `GATEWAY_API_KEY`).
@@ -140,6 +142,9 @@ async fn main() -> anyhow::Result<()> {
 
     let routing_order = std::env::var("ROUTING_ORDER")
         .unwrap_or_else(|_| "gemini,minimax,openai,xiaomi_mimo".to_string());
+    let gateway_public_url = env_non_empty("GATEWAY_PUBLIC_URL")
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_default();
 
     let quota_file = env_non_empty("GEMINI_QUOTA_FILE").map(PathBuf::from);
     let db_path = PathBuf::from(
@@ -168,6 +173,7 @@ async fn main() -> anyhow::Result<()> {
         minimax_stt_model: upstream_model,
         minimax_tts_model: tts_model,
         minimax_default_voice: default_voice,
+        gateway_public_url,
         quota_file,
     };
 
@@ -233,6 +239,7 @@ async fn main() -> anyhow::Result<()> {
             .timeout(std::time::Duration::from_secs(120))
             .build()?,
         store,
+        listen_port: listen.port(),
         bridge_key,
         admin_password,
         admin_auth_source,
@@ -361,6 +368,93 @@ async fn index(State(state): State<AppState>) -> Json<Value> {
         "minimax_fallback_configured": cfg.minimax_api_key.is_some()
             || state.store.has_enabled_protocol(ProtocolKind::MiniMax),
     }))
+}
+
+pub(crate) fn build_gateway_models_catalog(store: &Store) -> Vec<Value> {
+    struct CatalogEntry {
+        id: String,
+        owned_by: String,
+        protocol: &'static str,
+        capabilities: &'static [&'static str],
+        alias_target: String,
+        note: String,
+    }
+    let entry = |id: &str,
+                 owned_by: &str,
+                 protocol: &'static str,
+                 capabilities: &'static [&'static str],
+                 note: &str| CatalogEntry {
+        id: id.to_string(),
+        owned_by: owned_by.to_string(),
+        protocol,
+        capabilities,
+        alias_target: String::new(),
+        note: note.to_string(),
+    };
+
+    let cfg = store.runtime_config();
+    let aliases = store.list_model_aliases();
+
+    let mut entries = vec![
+        entry("tts-1", "voice-gateway", "voice-gateway", &["tts", "sse"], "标准通用 TTS（按优先级链路路由）"),
+        entry("tts-1-hd", "openai", "openai", &["tts", "sse"], "OpenAI HD TTS"),
+        entry("whisper-1", "voice-gateway", "voice-gateway", &["stt"], "标准通用 STT（按优先级链路路由）"),
+        entry("gpt-4o-mini-tts", "openai", "openai", &["tts", "sse"], "支持 instructions 语气指令与 SSE"),
+        entry("gpt-transcribe", "openai", "openai", &["stt"], "OpenAI 语音转写"),
+        entry("gpt-4o-mini-transcribe", "openai", "openai", &["stt"], "OpenAI 轻量语音转写"),
+        entry("gpt-4o-transcribe", "openai", "openai", &["stt"], "OpenAI 高精度语音转写"),
+        entry(&cfg.gemini_tts_model, "google", "gemini", &["tts", "sse"], "Gemini 默认语音合成"),
+        entry(&cfg.gemini_stt_model, "google", "gemini", &["stt"], "Gemini 默认语音理解"),
+        entry(&cfg.openai_tts_model, "openai", "openai", &["tts", "sse"], "OpenAI 全局默认 TTS"),
+        entry(&cfg.openai_stt_model, "openai", "openai", &["stt"], "OpenAI 全局默认 STT"),
+        entry(&cfg.minimax_tts_model, "minimax", "minimax", &["tts", "sse"], "MiniMax T2A v2 合成"),
+        entry(&cfg.minimax_stt_model, "minimax", "minimax", &["stt"], "MiniMax ASR 识别"),
+        entry(&cfg.xiaomi_mimo_tts_model, "xiaomi_mimo", "xiaomi_mimo", &["tts", "sse"], "小米 MiMo 语音合成"),
+        entry("mimo-v2.5-tts", "xiaomi_mimo", "xiaomi_mimo", &["tts", "sse"], "小米 MiMo v2.5 TTS（支持 SSE）"),
+        entry("mimo-v2.5-tts-voicedesign", "xiaomi_mimo", "xiaomi_mimo", &["tts", "sse"], "小米 MiMo 音色风格控制"),
+        entry(&cfg.xiaomi_mimo_stt_model, "xiaomi_mimo", "xiaomi_mimo", &["stt"], "小米 MiMo Multimodal STT"),
+    ];
+
+    for alias in aliases {
+        if alias.enabled {
+            let owned_by = format!("alias:{}", alias.target_protocol);
+            let target = if alias.target_voice.trim().is_empty() {
+                format!("{} / {}", alias.target_protocol, alias.target_model)
+            } else {
+                format!(
+                    "{} / {} · {}",
+                    alias.target_protocol, alias.target_model, alias.target_voice
+                )
+            };
+            entries.push(CatalogEntry {
+                id: alias.alias,
+                owned_by,
+                protocol: "alias",
+                capabilities: &["tts", "stt", "sse"],
+                alias_target: target.clone(),
+                note: format!("别名映射 → {target}"),
+            });
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut data = Vec::new();
+    for item in entries {
+        if item.id.trim().is_empty() || !seen.insert(item.id.clone()) {
+            continue;
+        }
+        data.push(json!({
+            "id": item.id,
+            "object": "model",
+            "created": 0,
+            "owned_by": item.owned_by,
+            "protocol": item.protocol,
+            "capabilities": item.capabilities,
+            "alias_target": item.alias_target,
+            "note": item.note,
+        }));
+    }
+    data
 }
 
 async fn quota_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -609,12 +703,14 @@ mod tests {
             minimax_stt_model: "asr-1.0".into(),
             minimax_tts_model: "speech-2.8-turbo".into(),
             minimax_default_voice: "female-shaonv".into(),
+            gateway_public_url: String::new(),
             quota_file: None,
         };
         let store = Store::open_in_memory(seed).unwrap();
         AppState {
             http: reqwest::Client::new(),
             store,
+            listen_port: 8091,
             bridge_key: Some("bridge-key".into()),
             admin_password: Some("admin-secret".into()),
             admin_auth_source: "ADMIN_PASSWORD",
@@ -2336,5 +2432,250 @@ mod tests {
             String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
         assert!(text.contains(&BASE64.encode(b"FAILOVER_CHUNK")));
         assert!(text.contains("data: [DONE]"));
+    }
+
+    #[tokio::test]
+    async fn gateway_tokens_auth_usage_attribution_and_revocation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = Router::new().route(
+            "/v1/audio/speech",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    [("content-type", "audio/mpeg")],
+                    b"FAKE_MP3_TOKEN_TEST".to_vec(),
+                )
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let state = test_state();
+        state
+            .store
+            .update_settings(SettingsPatch {
+                openai_api_base: Some(format!("http://{addr}/v1")),
+                gateway_public_url: Some("https://voice-gateway.example.com/".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .store
+            .create_openai_key("oai-1", "sk-oai-test", "", 10.0, true)
+            .unwrap();
+
+        let admin_app = admin_router(state.clone(), None);
+        let login = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"password":"admin-secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Create client token via :8092
+        let create_resp = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/tokens")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"Memos","note":"notes app"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let create_json: Value =
+            serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let token_id = create_json["token"]["id"].as_i64().unwrap();
+        let secret = create_json["secret"].as_str().unwrap().to_string();
+        assert!(secret.starts_with("sk-vg-"));
+
+        // GET /api/admin/gateway and /api/admin/tokens never leak plaintext secret
+        let gw_resp = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/admin/gateway")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gw_resp.status(), StatusCode::OK);
+        let gw_text =
+            String::from_utf8(gw_resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+                .unwrap();
+        assert!(!gw_text.contains(&secret));
+        let gw_json: Value = serde_json::from_str(&gw_text).unwrap();
+        assert_eq!(
+            gw_json["gateway_public_url"],
+            "https://voice-gateway.example.com"
+        );
+        assert_eq!(gw_json["tokens"][0]["name"], "Memos");
+
+        // Reveal endpoint returns the secret
+        let reveal_resp = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/admin/tokens/{token_id}/reveal"))
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reveal_resp.status(), StatusCode::OK);
+        let reveal_json: Value =
+            serde_json::from_slice(&reveal_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(reveal_json["secret"], secret);
+
+        // Inbound gateway calls with DB token + legacy GATEWAY_API_KEY both work
+        let app = router(state.clone());
+        let models_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header("authorization", format!("Bearer {secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(models_resp.status(), StatusCode::OK);
+
+        let speech_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", format!("Bearer {secret}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o-mini-tts","input":"hello token usage","voice":"coral"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(speech_resp.status(), StatusCode::OK);
+
+        let legacy_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_resp.status(), StatusCode::OK);
+
+        // Token usage incremented
+        let list_resp = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/admin/tokens")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let list_json: Value =
+            serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(list_json["tokens"][0]["today_requests"], 1);
+        assert_eq!(list_json["tokens"][0]["month_requests"], 1);
+        assert_eq!(list_json["tokens"][0]["total_requests"], 1);
+
+        // Disable token -> 401
+        let disable_resp = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/admin/tokens/{token_id}"))
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"enabled":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disable_resp.status(), StatusCode::OK);
+
+        let blocked_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header("authorization", format!("Bearer {secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Delete token -> 401
+        let del_resp = admin_app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/admin/tokens/{token_id}"))
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        let after_del = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header("authorization", format!("Bearer {secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_del.status(), StatusCode::UNAUTHORIZED);
     }
 }

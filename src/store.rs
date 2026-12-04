@@ -85,6 +85,7 @@ pub struct EnvSeed {
     pub minimax_stt_model: String,
     pub minimax_tts_model: String,
     pub minimax_default_voice: String,
+    pub gateway_public_url: String,
     pub quota_file: Option<PathBuf>,
 }
 
@@ -109,6 +110,7 @@ pub struct RuntimeConfig {
     pub minimax_stt_model: String,
     pub minimax_tts_model: String,
     pub minimax_default_voice: String,
+    pub gateway_public_url: String,
     pub fallback_enabled: bool,
     pub max_request_logs: usize,
 }
@@ -248,6 +250,27 @@ pub struct AdminOpenAiKeyView {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AdminGatewayTokenView {
+    pub id: i64,
+    pub name: String,
+    pub masked_token: String,
+    pub note: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_used_at: i64,
+    pub today_requests: u64,
+    pub today_tokens: u64,
+    pub today_spent_usd: f64,
+    pub month_requests: u64,
+    pub month_tokens: u64,
+    pub month_spent_usd: f64,
+    pub total_requests: u64,
+    pub total_tokens: u64,
+    pub total_spent_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AdminKeyView {
     pub id: i64,
     pub name: String,
@@ -328,6 +351,7 @@ pub struct SettingsPatch {
     pub minimax_default_voice: Option<String>,
     /// `None` preserves existing key; `Some("")` clears it; `Some(k)` sets new key.
     pub minimax_api_key: Option<String>,
+    pub gateway_public_url: Option<String>,
     pub fallback_enabled: Option<bool>,
     pub max_request_logs: Option<usize>,
 }
@@ -363,6 +387,7 @@ pub struct AdminSettingsView {
     pub minimax_default_voice: String,
     pub minimax_configured: bool,
     pub minimax_masked_key: String,
+    pub gateway_public_url: String,
     pub fallback_enabled: bool,
     pub max_request_logs: usize,
 }
@@ -415,6 +440,23 @@ pub fn mask_secret(raw: &str) -> String {
     } else {
         "••••".to_string()
     }
+}
+
+pub fn mask_gateway_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("sk-vg-") && trimmed.len() > 12 {
+        format!("sk-vg-••••{}", &trimmed[trimmed.len() - 6..])
+    } else {
+        mask_secret(trimmed)
+    }
+}
+
+fn generate_gateway_token() -> Result<String, StoreError> {
+    let mut buf = [0u8; 16];
+    getrandom::fill(&mut buf).map_err(|e| {
+        StoreError::Internal(anyhow::anyhow!("failed to generate gateway token: {e}"))
+    })?;
+    Ok(format!("sk-vg-{}", hex::encode(buf)))
 }
 
 fn now_unix() -> i64 {
@@ -528,6 +570,9 @@ impl Store {
                 "minimax_default_voice",
                 ProtocolKind::MiniMax.default_voice(),
             ),
+            gateway_public_url: get_setting(&map, "gateway_public_url", "")
+                .trim_end_matches('/')
+                .to_string(),
             fallback_enabled: map
                 .get("fallback_enabled")
                 .map(|v| v != "false" && v != "0")
@@ -1100,6 +1145,228 @@ impl Store {
         Ok(())
     }
 
+    // ---- Gateway client tokens & per-token usage ledger ----
+
+    pub fn list_gateway_tokens(&self) -> Result<Vec<AdminGatewayTokenView>, StoreError> {
+        let now = SystemTime::now();
+        let (_, _, today_day) = utc_ymd(now);
+        let (_, current_month) = utc_year_month(now);
+        let month_prefix = format!("{current_month}-%");
+        let conn = self.lock();
+        list_gateway_tokens_conn(&conn, &today_day, &month_prefix)
+    }
+
+    pub fn create_gateway_token(
+        &self,
+        name: &str,
+        note: &str,
+    ) -> Result<(AdminGatewayTokenView, String), StoreError> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(StoreError::Validation("token name is required".into()));
+        }
+        let clean_note = note.trim();
+        let secret = generate_gateway_token()?;
+        let now = now_unix();
+        let sys_now = SystemTime::now();
+        let (_, _, today_day) = utc_ymd(sys_now);
+        let (_, current_month) = utc_year_month(sys_now);
+        let month_prefix = format!("{current_month}-%");
+
+        let conn = self.lock();
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM gateway_tokens WHERE name = ?1 COLLATE NOCASE)",
+            [clean_name],
+            |r| r.get(0),
+        )?;
+        if exists != 0 {
+            return Err(StoreError::Conflict(format!(
+                "gateway token named '{clean_name}' already exists"
+            )));
+        }
+        conn.execute(
+            "INSERT INTO gateway_tokens (name, token, note, enabled, created_at, updated_at, last_used_at)
+             VALUES (?1, ?2, ?3, 1, ?4, ?4, 0)",
+            params![clean_name, secret, clean_note, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        let view = list_gateway_tokens_conn(&conn, &today_day, &month_prefix)?
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("gateway token id {id} not found")))?;
+        Ok((view, secret))
+    }
+
+    pub fn update_gateway_token(
+        &self,
+        id: i64,
+        name: Option<String>,
+        note: Option<String>,
+        enabled: Option<bool>,
+    ) -> Result<AdminGatewayTokenView, StoreError> {
+        let now = now_unix();
+        let sys_now = SystemTime::now();
+        let (_, _, today_day) = utc_ymd(sys_now);
+        let (_, current_month) = utc_year_month(sys_now);
+        let month_prefix = format!("{current_month}-%");
+
+        let conn = self.lock();
+        let (cur_name, cur_note, cur_enabled): (String, String, i64) = conn
+            .query_row(
+                "SELECT name, note, enabled FROM gateway_tokens WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("gateway token id {id} not found")))?;
+
+        let next_name = match name {
+            Some(v) => {
+                let t = v.trim().to_string();
+                if t.is_empty() {
+                    return Err(StoreError::Validation("token name cannot be empty".into()));
+                }
+                let conflict: i64 = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM gateway_tokens WHERE name = ?1 COLLATE NOCASE AND id != ?2)",
+                    params![t, id],
+                    |r| r.get(0),
+                )?;
+                if conflict != 0 {
+                    return Err(StoreError::Conflict(format!(
+                        "gateway token named '{t}' already exists"
+                    )));
+                }
+                t
+            }
+            None => cur_name,
+        };
+        let next_note = match note {
+            Some(v) => v.trim().to_string(),
+            None => cur_note,
+        };
+        let next_enabled = enabled.map(i64::from).unwrap_or(cur_enabled);
+
+        conn.execute(
+            "UPDATE gateway_tokens SET name = ?1, note = ?2, enabled = ?3, updated_at = ?4 WHERE id = ?5",
+            params![next_name, next_note, next_enabled, now, id],
+        )?;
+        list_gateway_tokens_conn(&conn, &today_day, &month_prefix)?
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("gateway token id {id} not found")))
+    }
+
+    pub fn rotate_gateway_token(
+        &self,
+        id: i64,
+    ) -> Result<(AdminGatewayTokenView, String), StoreError> {
+        let now = now_unix();
+        let sys_now = SystemTime::now();
+        let (_, _, today_day) = utc_ymd(sys_now);
+        let (_, current_month) = utc_year_month(sys_now);
+        let month_prefix = format!("{current_month}-%");
+        let new_secret = generate_gateway_token()?;
+
+        let conn = self.lock();
+        let affected = conn.execute(
+            "UPDATE gateway_tokens SET token = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_secret, now, id],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!("gateway token id {id} not found")));
+        }
+        let view = list_gateway_tokens_conn(&conn, &today_day, &month_prefix)?
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("gateway token id {id} not found")))?;
+        Ok((view, new_secret))
+    }
+
+    pub fn reveal_gateway_token(&self, id: i64) -> Result<String, StoreError> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT token FROM gateway_tokens WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("gateway token id {id} not found")))
+    }
+
+    pub fn delete_gateway_token(&self, id: i64) -> Result<(), StoreError> {
+        let conn = self.lock();
+        let affected = conn.execute("DELETE FROM gateway_tokens WHERE id = ?1", [id])?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!("gateway token id {id} not found")));
+        }
+        Ok(())
+    }
+
+    pub fn authenticate_gateway_token(&self, presented: &str) -> Option<(i64, String)> {
+        let clean = presented.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT id, name, token FROM gateway_tokens WHERE enabled = 1")
+            .ok()?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .ok()?;
+        for (id, name, secret) in rows.flatten() {
+            if crate::constant_time_eq(clean.as_bytes(), secret.as_bytes()) {
+                return Some((id, name));
+            }
+        }
+        None
+    }
+
+    pub fn has_any_gateway_tokens(&self) -> bool {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM gateway_tokens WHERE enabled = 1)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            != 0
+    }
+
+    pub fn record_token_usage(
+        &self,
+        token_id: i64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_usd: f64,
+    ) {
+        let now = SystemTime::now();
+        let ts = now_unix();
+        let (_, _, day) = utc_ymd(now);
+        let conn = self.lock();
+        let total_tok = (input_tokens + output_tokens) as i64;
+        let _ = conn.execute(
+            "INSERT INTO token_daily_usage (day, token_id, requests, input_tokens, output_tokens, spent_usd)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5)
+             ON CONFLICT(day, token_id) DO UPDATE SET
+               requests = token_daily_usage.requests + 1,
+               input_tokens = token_daily_usage.input_tokens + excluded.input_tokens,
+               output_tokens = token_daily_usage.output_tokens + excluded.output_tokens,
+               spent_usd = token_daily_usage.spent_usd + excluded.spent_usd",
+            params![day, token_id, input_tokens as i64, total_tok.saturating_sub(input_tokens as i64), cost_usd.max(0.0)],
+        );
+        let _ = conn.execute(
+            "UPDATE gateway_tokens SET last_used_at = ?1 WHERE id = ?2",
+            params![ts, token_id],
+        );
+    }
+
     // ---- Backward-compatible wrappers over unified `channels` table ----
 
     pub fn has_enabled_keys(&self) -> bool {
@@ -1442,6 +1709,7 @@ impl Store {
             minimax_default_voice: cfg.minimax_default_voice,
             minimax_configured: !raw_mm.is_empty(),
             minimax_masked_key: mask_secret(raw_mm),
+            gateway_public_url: cfg.gateway_public_url,
             fallback_enabled: cfg.fallback_enabled,
             max_request_logs: cfg.max_request_logs,
         }
@@ -1571,6 +1839,12 @@ impl Store {
         let mm_key_patch = patch.minimax_api_key.map(|v| v.trim().to_string());
         if let Some(ref v) = mm_key_patch {
             pairs.push(("minimax_api_key", v.clone()));
+        }
+        if let Some(v) = patch.gateway_public_url {
+            pairs.push((
+                "gateway_public_url",
+                v.trim().trim_end_matches('/').to_string(),
+            ));
         }
         if let Some(v) = patch.fallback_enabled {
             pairs.push(("fallback_enabled", if v { "true" } else { "false" }.to_string()));
@@ -2039,6 +2313,53 @@ fn channel_view_to_openai(c: AdminChannelView) -> AdminOpenAiKeyView {
     }
 }
 
+fn list_gateway_tokens_conn(
+    conn: &Connection,
+    today_day: &str,
+    month_prefix: &str,
+) -> Result<Vec<AdminGatewayTokenView>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT
+            t.id, t.name, t.token, t.note, t.enabled, t.created_at, t.updated_at, t.last_used_at,
+            COALESCE(SUM(CASE WHEN u.day = ?1 THEN u.requests ELSE 0 END), 0) AS today_reqs,
+            COALESCE(SUM(CASE WHEN u.day = ?1 THEN u.input_tokens + u.output_tokens ELSE 0 END), 0) AS today_toks,
+            COALESCE(SUM(CASE WHEN u.day = ?1 THEN u.spent_usd ELSE 0.0 END), 0.0) AS today_usd,
+            COALESCE(SUM(CASE WHEN u.day LIKE ?2 THEN u.requests ELSE 0 END), 0) AS month_reqs,
+            COALESCE(SUM(CASE WHEN u.day LIKE ?2 THEN u.input_tokens + u.output_tokens ELSE 0 END), 0) AS month_toks,
+            COALESCE(SUM(CASE WHEN u.day LIKE ?2 THEN u.spent_usd ELSE 0.0 END), 0.0) AS month_usd,
+            COALESCE(SUM(u.requests), 0) AS total_reqs,
+            COALESCE(SUM(u.input_tokens + u.output_tokens), 0) AS total_toks,
+            COALESCE(SUM(u.spent_usd), 0.0) AS total_usd
+         FROM gateway_tokens t
+         LEFT JOIN token_daily_usage u ON u.token_id = t.id
+         GROUP BY t.id
+         ORDER BY t.id ASC",
+    )?;
+    let rows = stmt.query_map(params![today_day, month_prefix], |r| {
+        let raw_token: String = r.get(2)?;
+        Ok(AdminGatewayTokenView {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            masked_token: mask_gateway_token(&raw_token),
+            note: r.get(3)?,
+            enabled: r.get::<_, i64>(4)? != 0,
+            created_at: r.get(5)?,
+            updated_at: r.get(6)?,
+            last_used_at: r.get(7)?,
+            today_requests: r.get::<_, i64>(8)?.max(0) as u64,
+            today_tokens: r.get::<_, i64>(9)?.max(0) as u64,
+            today_spent_usd: round_usd(r.get(10)?),
+            month_requests: r.get::<_, i64>(11)?.max(0) as u64,
+            month_tokens: r.get::<_, i64>(12)?.max(0) as u64,
+            month_spent_usd: round_usd(r.get(13)?),
+            total_requests: r.get::<_, i64>(14)?.max(0) as u64,
+            total_tokens: r.get::<_, i64>(15)?.max(0) as u64,
+            total_spent_usd: round_usd(r.get(16)?),
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
 fn list_channels_conn(
     conn: &Connection,
     protocol: Option<ProtocolKind>,
@@ -2422,6 +2743,10 @@ fn migrate_legacy_pools_to_channels(conn: &mut Connection, seed: &EnvSeed) -> an
             "xiaomi_mimo_default_voice",
             seed.xiaomi_mimo_default_voice.as_str(),
         ),
+        (
+            "gateway_public_url",
+            seed.gateway_public_url.trim_end_matches('/'),
+        ),
     ];
     for (k, v) in mimo_defaults {
         tx.execute(
@@ -2754,6 +3079,28 @@ CREATE TABLE IF NOT EXISTS model_aliases (
     enabled INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS gateway_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    token TEXT NOT NULL UNIQUE,
+    note TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS token_daily_usage (
+    day TEXT NOT NULL,
+    token_id INTEGER NOT NULL,
+    requests INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    spent_usd REAL NOT NULL DEFAULT 0.0,
+    PRIMARY KEY (day, token_id),
+    FOREIGN KEY (token_id) REFERENCES gateway_tokens(id) ON DELETE CASCADE
+);
 "#;
 
 #[cfg(test)]
@@ -2795,6 +3142,7 @@ mod tests {
             minimax_stt_model: "asr-1.0".into(),
             minimax_tts_model: "speech-2.8-turbo".into(),
             minimax_default_voice: "female-shaonv".into(),
+            gateway_public_url: String::new(),
             quota_file,
         }
     }
@@ -3090,5 +3438,57 @@ mod tests {
         assert!(store.resolve_model_alias(Some("custom-voice")).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gateway_tokens_crud_auth_and_daily_usage_ledger() {
+        let store = Store::open_in_memory(sample_seed(None)).unwrap();
+        assert!(!store.has_any_gateway_tokens());
+
+        let (tok_view, secret1) = store.create_gateway_token("OpenClaw", "voice bridge").unwrap();
+        assert!(secret1.starts_with("sk-vg-"));
+        assert!(tok_view.masked_token.starts_with("sk-vg-••••"));
+        assert!(!tok_view.masked_token.contains(&secret1[..14]));
+        assert!(store.has_any_gateway_tokens());
+
+        // Duplicate name rejected
+        let dup = store.create_gateway_token("openclaw", "dup");
+        assert!(matches!(dup, Err(StoreError::Conflict(_))));
+
+        // Authenticate + reveal + record usage
+        assert_eq!(
+            store.authenticate_gateway_token(&secret1),
+            Some((tok_view.id, "OpenClaw".to_string()))
+        );
+        assert_eq!(store.reveal_gateway_token(tok_view.id).unwrap(), secret1);
+        store.record_token_usage(tok_view.id, 120, 45, 0.0025);
+
+        let listed = store.list_gateway_tokens().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].today_requests, 1);
+        assert_eq!(listed[0].today_tokens, 165);
+        assert!((listed[0].today_spent_usd - 0.0025).abs() < 1e-6);
+        assert_eq!(listed[0].month_requests, 1);
+        assert_eq!(listed[0].total_requests, 1);
+
+        // Rotate changes secret while keeping ledger
+        let (rot_view, secret2) = store.rotate_gateway_token(tok_view.id).unwrap();
+        assert_ne!(secret1, secret2);
+        assert!(store.authenticate_gateway_token(&secret1).is_none());
+        assert_eq!(
+            store.authenticate_gateway_token(&secret2),
+            Some((rot_view.id, "OpenClaw".to_string()))
+        );
+        assert_eq!(rot_view.total_requests, 1);
+
+        // Disable revokes auth cleanly
+        store
+            .update_gateway_token(tok_view.id, None, Some("paused".into()), Some(false))
+            .unwrap();
+        assert!(!store.has_any_gateway_tokens());
+        assert!(store.authenticate_gateway_token(&secret2).is_none());
+
+        store.delete_gateway_token(tok_view.id).unwrap();
+        assert!(store.list_gateway_tokens().unwrap().is_empty());
     }
 }

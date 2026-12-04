@@ -334,6 +334,14 @@ pub(crate) async fn execute_canonical_tts(
                         charge.input_tokens,
                         charge.output_tokens,
                     );
+                    if let Some(tid) = req.client_token_id {
+                        state.store.record_token_usage(
+                            tid,
+                            charge.input_tokens,
+                            charge.output_tokens,
+                            charge.cost_usd,
+                        );
+                    }
                     let total_ms = started.elapsed().as_millis() as u64;
                     let fallback_used =
                         (proto_idx > 0 && !explicit_force) || (attempt_in_proto && rate_limited);
@@ -592,6 +600,7 @@ pub(crate) async fn execute_canonical_tts_stream(
                     let voice_bg = req.voice.clone();
                     let fmt_bg = out_fmt.clone();
                     let trace_bg = trace.clone();
+                    let token_id_bg = req.client_token_id;
 
                     tokio::spawn(async move {
                         let _ = tx_pub.send(first).await;
@@ -634,6 +643,14 @@ pub(crate) async fn execute_canonical_tts_stream(
                                 final_in,
                                 final_out,
                             );
+                            if let Some(tid) = token_id_bg {
+                                state_bg.store.record_token_usage(
+                                    tid,
+                                    final_in,
+                                    final_out,
+                                    final_cost,
+                                );
+                            }
                         }
                         state_bg.store.record_request(NewRequestLog {
                             kind: "tts".into(),
@@ -841,6 +858,14 @@ pub(crate) async fn execute_canonical_stt(
                         charge.input_tokens,
                         charge.output_tokens,
                     );
+                    if let Some(tid) = req.client_token_id {
+                        state.store.record_token_usage(
+                            tid,
+                            charge.input_tokens,
+                            charge.output_tokens,
+                            charge.cost_usd,
+                        );
+                    }
                     let total_ms = started.elapsed().as_millis() as u64;
                     let fallback_used =
                         (proto_idx > 0 && !explicit_force) || (attempt_in_proto && rate_limited);

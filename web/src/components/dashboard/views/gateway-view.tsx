@@ -1,0 +1,1005 @@
+"use client";
+
+import {
+  Check,
+  Copy,
+  KeyRound,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Server,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { AnimatedBadge } from "@/components/motion/animated-badge";
+import { Button } from "@/components/motion/button/base";
+import { StatefulButton, type ButtonState } from "@/components/motion/button/stateful";
+import { CopyButton } from "@/components/motion/copy-button";
+import { Input } from "@/components/motion/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/motion/select";
+import { Switch } from "@/components/motion/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
+import { api, type GatewayInfoData, type GatewayTokenItem } from "@/lib/api";
+import { cn } from "@/lib/utils";
+import { formatTs, formatUsd } from "../types";
+
+interface GatewayViewProps {
+  data: GatewayInfoData;
+  onDataChanged: () => Promise<void>;
+  notify: (status: "success" | "error" | "info", title: string, description?: string) => void;
+}
+
+type AddrMode = "lan" | "local" | "public";
+
+const PROTOCOL_BADGE: Record<string, { short: string; label: string }> = {
+  "voice-gateway": { short: "AUTO", label: "通用路由" },
+  openai: { short: "OAI", label: "OpenAI" },
+  gemini: { short: "GEM", label: "Gemini" },
+  minimax: { short: "MM", label: "MiniMax" },
+  xiaomi_mimo: { short: "MiMo", label: "小米 MiMo" },
+  alias: { short: "ALIAS", label: "自定义别名" },
+};
+
+function formatCompactTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+function formatUsageSegment(label: string, reqs: number, toks: number, usd: number): string {
+  if (reqs <= 0) return `${label} —`;
+  return `${label} ${reqs} 次 · ${formatCompactTokens(toks)} tok · ${formatUsd(usd, 4)}`;
+}
+
+export function GatewayView({ data, onDataChanged, notify }: GatewayViewProps) {
+  const [originHost, setOriginHost] = useState("192.168.2.27");
+  const [addrMode, setAddrMode] = useState<AddrMode>("lan");
+  const [editingPublicUrl, setEditingPublicUrl] = useState(false);
+  const [publicUrlDraft, setPublicUrlDraft] = useState(data.gateway_public_url);
+  const [savingPublicUrl, setSavingPublicUrl] = useState(false);
+
+  // Gateway token create / reveal / rotate / delete
+  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newNote, setNewNote] = useState("");
+  const [createState, setCreateState] = useState<ButtonState>("idle");
+  const [revealedBanner, setRevealedBanner] = useState<{
+    name: string;
+    secret: string;
+    reason: "created" | "rotated" | "fallback";
+  } | null>(null);
+  const [copiedTokenId, setCopiedTokenId] = useState<number | null>(null);
+  const [confirmRotateId, setConfirmRotateId] = useState<number | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+
+  // Quick snippets token selection
+  const [snippetTokenId, setSnippetTokenId] = useState<string>("__env__");
+  const [snippetSecret, setSnippetSecret] = useState<string>("$GATEWAY_API_KEY");
+
+  // Models filter
+  const [modelQuery, setModelQuery] = useState("");
+
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.location.hostname) {
+      setOriginHost(window.location.hostname);
+    }
+  }, []);
+
+  useEffect(() => {
+    setPublicUrlDraft(data.gateway_public_url);
+  }, [data.gateway_public_url]);
+
+  const lanBase = `http://${originHost}:${data.listen_port}`;
+  const localBase = `http://127.0.0.1:${data.listen_port}`;
+  const publicBase = data.gateway_public_url.trim();
+  const activeBase =
+    addrMode === "public" && publicBase
+      ? publicBase
+      : addrMode === "local"
+        ? localBase
+        : lanBase;
+
+  const handleSavePublicUrl = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingPublicUrl(true);
+    try {
+      await api.updateSettings({ gateway_public_url: publicUrlDraft.trim() });
+      setEditingPublicUrl(false);
+      notify("success", "公网入口地址已保存");
+      await onDataChanged();
+    } catch (err) {
+      notify("error", "保存失败", err instanceof Error ? err.message : undefined);
+    } finally {
+      setSavingPublicUrl(false);
+    }
+  };
+
+  const handleCreateToken = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!newName.trim()) {
+      notify("error", "请填写客户端密钥名称（如 OpenClaw / Memos）");
+      return;
+    }
+    setCreateState("loading");
+    try {
+      const res = await api.createToken(newName.trim(), newNote.trim());
+      setCreateState("success");
+      setRevealedBanner({
+        name: res.token.name,
+        secret: res.secret,
+        reason: "created",
+      });
+      setNewName("");
+      setNewNote("");
+      setShowCreateForm(false);
+      notify("success", `已创建网关密钥「${res.token.name}」`);
+      await onDataChanged();
+      setTimeout(() => setCreateState("idle"), 1000);
+    } catch (err) {
+      setCreateState("error");
+      notify("error", "创建密钥失败", err instanceof Error ? err.message : undefined);
+      setTimeout(() => setCreateState("idle"), 1500);
+    }
+  };
+
+  const handleCopyTokenSecret = async (tok: GatewayTokenItem) => {
+    try {
+      const res = await api.revealToken(tok.id);
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(res.secret);
+          setCopiedTokenId(tok.id);
+          notify("success", `已复制密钥「${tok.name}」`);
+          setTimeout(() => {
+            setCopiedTokenId((cur) => (cur === tok.id ? null : cur));
+          }, 1800);
+          return;
+        } catch {
+          // Fall back to visible banner when clipboard is blocked on non-HTTPS origin
+        }
+      }
+      setRevealedBanner({
+        name: tok.name,
+        secret: res.secret,
+        reason: "fallback",
+      });
+      notify("info", `已在上方展示「${tok.name}」明文密钥`, "可直接点击右侧复制按钮");
+    } catch (err) {
+      notify("error", "读取密钥失败", err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleToggleToken = async (tok: GatewayTokenItem, nextEnabled: boolean) => {
+    try {
+      await api.updateToken(tok.id, { enabled: nextEnabled });
+      notify("success", nextEnabled ? `已启用「${tok.name}」` : `已停用「${tok.name}」`);
+      await onDataChanged();
+    } catch (err) {
+      notify("error", "状态更新失败", err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleRotateToken = async (tok: GatewayTokenItem) => {
+    try {
+      const res = await api.rotateToken(tok.id);
+      setConfirmRotateId(null);
+      setRevealedBanner({
+        name: res.token.name,
+        secret: res.secret,
+        reason: "rotated",
+      });
+      if (snippetTokenId === String(tok.id)) {
+        setSnippetSecret(res.secret);
+      }
+      notify("success", `已轮换「${tok.name}」密钥`, "旧密钥已立即失效");
+      await onDataChanged();
+    } catch (err) {
+      notify("error", "轮换失败", err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleDeleteToken = async (tok: GatewayTokenItem) => {
+    try {
+      await api.deleteToken(tok.id);
+      setConfirmDeleteId(null);
+      if (snippetTokenId === String(tok.id)) {
+        setSnippetTokenId("__env__");
+        setSnippetSecret("$GATEWAY_API_KEY");
+      }
+      notify("success", `已删除网关密钥「${tok.name}」`);
+      await onDataChanged();
+    } catch (err) {
+      notify("error", "删除失败", err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleSnippetTokenSelect = async (val: string) => {
+    setSnippetTokenId(val);
+    if (val === "__env__") {
+      setSnippetSecret("$GATEWAY_API_KEY");
+      return;
+    }
+    const idNum = Number(val);
+    if (!Number.isFinite(idNum)) return;
+    try {
+      const res = await api.revealToken(idNum);
+      setSnippetSecret(res.secret);
+    } catch (err) {
+      notify("error", "填充密钥失败", err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const filteredModels = useMemo(() => {
+    const q = modelQuery.trim().toLowerCase();
+    if (!q) return data.models;
+    return data.models.filter(
+      (m) =>
+        m.id.toLowerCase().includes(q) ||
+        m.protocol.toLowerCase().includes(q) ||
+        m.note.toLowerCase().includes(q),
+    );
+  }, [data.models, modelQuery]);
+
+  const allModelIdsText = filteredModels.map((m) => m.id).join("\n");
+
+  const curlOpenAiTts = `curl -sS -X POST ${activeBase}/v1/audio/speech \\
+  -H "Authorization: Bearer ${snippetSecret}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"tts-1","voice":"coral","input":"你好，世界","response_format":"mp3"}' \\
+  --output speech.mp3`;
+
+  const curlOpenAiStt = `curl -sS -X POST ${activeBase}/v1/audio/transcriptions \\
+  -H "Authorization: Bearer ${snippetSecret}" \\
+  -F "file=@speech.mp3" \\
+  -F "model=whisper-1"`;
+
+  const curlGeminiTts = `curl -sS -X POST ${activeBase}/v1beta/models/gemini-3.8-flash-tts:generateContent \\
+  -H "x-goog-api-key: ${snippetSecret}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"contents":[{"parts":[{"text":"你好，Gemini 原生协议接入"}]}]}'`;
+
+  const curlMinimaxTts = `curl -sS -X POST ${activeBase}/v1/t2a_v2 \\
+  -H "Authorization: Bearer ${snippetSecret}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"speech-2.8-turbo","text":"你好，MiniMax 原生协议接入","voice_setting":{"voice_id":"female-shaonv"},"audio_setting":{"format":"mp3"}}'`;
+
+  const curlMimoSse = `curl -N -X POST ${activeBase}/v1/chat/completions \\
+  -H "Authorization: Bearer ${snippetSecret}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"mimo-v2.5-tts","stream":true,"audio":{"format":"mp3","voice":"冰糖"},"messages":[{"role":"assistant","content":"你好，小米 MiMo SSE 语音合成"}]}'`;
+
+  return (
+    <div className="space-y-5">
+      {/* Section 1: Gateway Status & Entrypoint URLs */}
+      <section className="rounded-[10px] border border-border bg-card p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="h-9 w-9 rounded-[8px] border border-border bg-background grid place-items-center text-foreground shrink-0">
+              <Server className="h-4 w-4" />
+            </div>
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-foreground">语音网关</h2>
+                <AnimatedBadge size="sm" status="success">
+                  运行中
+                </AnimatedBadge>
+                <span className="mono text-[11px] text-muted-foreground">v{data.version}</span>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {data.models.length} 个模型 · 4 种协议，一个地址 · {data.active_channels}/{data.total_channels} 上游通道活跃
+              </p>
+            </div>
+          </div>
+
+          <Tabs
+            value={addrMode}
+            onValueChange={(v) => setAddrMode(v as AddrMode)}
+            variant="segment"
+            sound={false}
+          >
+            <TabsList className="h-8">
+              <TabsTrigger value="lan" className="text-xs px-2.5 py-1">
+                局域网
+              </TabsTrigger>
+              <TabsTrigger value="local" className="text-xs px-2.5 py-1">
+                本机
+              </TabsTrigger>
+              <TabsTrigger value="public" className="text-xs px-2.5 py-1">
+                公网
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
+        </div>
+
+        <div className="rounded-[8px] border border-border bg-background divide-y divide-border">
+          {/* Row 1: OpenAI / MiMo /v1 Base URL */}
+          <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-3 min-w-0">
+              <span className="text-xs text-muted-foreground w-44 shrink-0">
+                OpenAI / MiMo (Base URL)
+              </span>
+              <span className="mono text-xs text-foreground truncate">
+                {activeBase}/v1
+              </span>
+            </div>
+            <CopyButton
+              value={`${activeBase}/v1`}
+              showLabel
+              sound={false}
+              labels={{ copy: "复制 URL", copied: "已复制" }}
+              className="h-7 px-2.5 rounded-[7px] text-xs shrink-0"
+            />
+          </div>
+
+          {/* Row 2: Root Origin for Gemini / MiniMax */}
+          <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-3 min-w-0">
+              <span className="text-xs text-muted-foreground w-44 shrink-0">
+                网关根地址 (Gemini / MiniMax)
+              </span>
+              <span className="mono text-xs text-foreground truncate">
+                {activeBase}
+              </span>
+            </div>
+            <CopyButton
+              value={activeBase}
+              showLabel
+              sound={false}
+              labels={{ copy: "复制根地址", copied: "已复制" }}
+              className="h-7 px-2.5 rounded-[7px] text-xs shrink-0"
+            />
+          </div>
+
+          {/* Row 3: Optional Public / Cloudflare Tunnel URL */}
+          {(publicBase || addrMode === "public" || editingPublicUrl) ? (
+            <div className="px-3.5 py-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-3 min-w-0 flex-1">
+                  <span className="text-xs text-muted-foreground w-44 shrink-0">
+                    公网域名 (CF Tunnel)
+                  </span>
+                  {!editingPublicUrl ? (
+                    publicBase ? (
+                      <span className="mono text-xs text-foreground truncate">
+                        {publicBase}
+                      </span>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">
+                        尚未设置（可填如 https://voice-gateway.example.com）
+                      </span>
+                    )
+                  ) : null}
+                </div>
+
+                {!editingPublicUrl ? (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {publicBase ? (
+                      <CopyButton
+                        value={`${publicBase}/v1`}
+                        showLabel
+                        sound={false}
+                        labels={{ copy: "复制 /v1", copied: "已复制" }}
+                        className="h-7 px-2.5 rounded-[7px] text-xs"
+                      />
+                    ) : null}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      sound={false}
+                      onClick={() => setEditingPublicUrl(true)}
+                      className="h-7 px-2 rounded-[7px] text-xs"
+                    >
+                      <Pencil className="h-3 w-3" />
+                      {publicBase ? "修改" : "配置公网地址"}
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+
+              {editingPublicUrl ? (
+                <form
+                  onSubmit={handleSavePublicUrl}
+                  className="flex flex-wrap items-center gap-2 pt-1"
+                >
+                  <div className="flex-1 min-w-[220px]">
+                    <Input
+                      placeholder="https://voice-gateway.example.com"
+                      value={publicUrlDraft}
+                      onChange={setPublicUrlDraft}
+                      classNames={{
+                        field: "h-8 rounded-[7px] px-2.5 border-border bg-card",
+                        input: "text-xs mono",
+                      }}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    sound={false}
+                    disabled={savingPublicUrl}
+                    className="h-8 px-3 rounded-[7px] text-xs"
+                  >
+                    {savingPublicUrl ? "保存中…" : "保存"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    sound={false}
+                    onClick={() => {
+                      setPublicUrlDraft(data.gateway_public_url);
+                      setEditingPublicUrl(false);
+                    }}
+                    className="h-8 px-2.5 rounded-[7px] text-xs"
+                  >
+                    取消
+                  </Button>
+                </form>
+              ) : null}
+            </div>
+          ) : (
+            <div className="px-3.5 py-2 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span>已挂载公网域名（如 Cloudflare Tunnel）？</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                sound={false}
+                onClick={() => setEditingPublicUrl(true)}
+                className="h-7 px-2 rounded-[7px] text-xs whitespace-nowrap shrink-0"
+              >
+                <Pencil className="h-3 w-3 shrink-0" />
+                设置公网地址
+              </Button>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Section 2: Gateway Client Tokens */}
+      <section className="rounded-[10px] border border-border bg-card p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">网关密钥</h2>
+            <p className="text-xs text-muted-foreground">
+              为每个客户端创建独立网关密钥，按客户端分别统计调用次数、Token 与费用并支持一键复制或吊销
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            sound={false}
+            onClick={() => setShowCreateForm((v) => !v)}
+            className="h-8 px-3 rounded-[8px] text-xs"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            添加网关密钥
+          </Button>
+        </div>
+
+        {(showCreateForm || data.tokens.length === 0) ? (
+          <form
+            onSubmit={handleCreateToken}
+            className="rounded-[8px] border border-border bg-background p-3 flex flex-wrap items-end gap-2.5"
+          >
+            <div className="flex-1 min-w-[180px]">
+              <Input
+                label="客户端名称"
+                placeholder="例如 OpenClaw / Memos / Alma"
+                value={newName}
+                onChange={setNewName}
+                classNames={{
+                  label: "text-[11px] font-medium text-muted-foreground mb-1",
+                  field: "h-8 rounded-[7px] px-2.5 border-border bg-card",
+                  input: "text-xs",
+                }}
+              />
+            </div>
+            <div className="flex-1 min-w-[180px]">
+              <Input
+                label="备注（可选）"
+                placeholder="例如 家庭笔记本语音插件"
+                value={newNote}
+                onChange={setNewNote}
+                classNames={{
+                  label: "text-[11px] font-medium text-muted-foreground mb-1",
+                  field: "h-8 rounded-[7px] px-2.5 border-border bg-card",
+                  input: "text-xs",
+                }}
+              />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <StatefulButton
+                type="submit"
+                size="sm"
+                state={createState}
+                sound={false}
+                loadingText="生成中…"
+                successText="已生成"
+                errorText="失败"
+                className="h-8 px-3.5 rounded-[7px] text-xs"
+              >
+                创建密钥
+              </StatefulButton>
+              {data.tokens.length > 0 ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  sound={false}
+                  onClick={() => setShowCreateForm(false)}
+                  className="h-8 px-2.5 rounded-[7px] text-xs"
+                >
+                  取消
+                </Button>
+              ) : null}
+            </div>
+          </form>
+        ) : null}
+
+        {revealedBanner ? (
+          <div className="rounded-[8px] border border-[var(--status-ok-fg)]/30 bg-background px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-2 text-xs">
+                <AnimatedBadge size="sm" status="success">
+                  {revealedBanner.reason === "created"
+                    ? "新建密钥已就绪"
+                    : revealedBanner.reason === "rotated"
+                      ? "密钥已轮换"
+                      : "明文密钥"}
+                </AnimatedBadge>
+                <span className="font-medium text-foreground">{revealedBanner.name}</span>
+              </div>
+              <div className="mono text-xs text-foreground break-all select-all">
+                {revealedBanner.secret}
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <CopyButton
+                value={revealedBanner.secret}
+                showLabel
+                sound={false}
+                labels={{ copy: "复制密钥", copied: "已复制" }}
+                className="h-7 px-2.5 rounded-[7px] text-xs"
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                sound={false}
+                aria-label="关闭密钥提示"
+                onClick={() => setRevealedBanner(null)}
+                className="h-7 w-7 rounded-[7px]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {data.tokens.length === 0 ? (
+          <div className="rounded-[8px] border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
+            尚未创建独立的客户端网关密钥。上方填写名称即可一键生成 <code className="mono">sk-vg-...</code> 密钥。
+          </div>
+        ) : (
+          <div className="rounded-[8px] border border-border bg-background divide-y divide-border">
+            {data.tokens.map((tok) => {
+              const isCopied = copiedTokenId === tok.id;
+              const isRotating = confirmRotateId === tok.id;
+              const isDeleting = confirmDeleteId === tok.id;
+              return (
+                <div
+                  key={tok.id}
+                  className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-1 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={cn(
+                          "h-2 w-2 rounded-full shrink-0",
+                          tok.enabled ? "bg-foreground" : "bg-muted-foreground/35",
+                        )}
+                      />
+                      <span className="text-sm font-medium text-foreground">
+                        {tok.name}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyTokenSecret(tok)}
+                        title="点击复制完整密钥"
+                        className="inline-flex items-center gap-1.5 mono text-[11px] px-2 py-0.5 rounded-[6px] border border-border bg-card text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <span>{tok.masked_token}</span>
+                        {isCopied ? (
+                          <Check className="h-3 w-3 text-[var(--status-ok-fg)]" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                      </button>
+                      {!tok.enabled ? (
+                        <AnimatedBadge size="sm" status="neutral">
+                          已停用
+                        </AnimatedBadge>
+                      ) : null}
+                      {tok.note ? (
+                        <span className="text-xs text-muted-foreground truncate">
+                          {tok.note}
+                        </span>
+                      ) : null}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 mono tabular text-[11px] text-muted-foreground pl-4">
+                      <span>
+                        {formatUsageSegment("今天", tok.today_requests, tok.today_tokens, tok.today_spent_usd)}
+                      </span>
+                      <span>
+                        {formatUsageSegment("本月", tok.month_requests, tok.month_tokens, tok.month_spent_usd)}
+                      </span>
+                      <span>
+                        {formatUsageSegment("累计", tok.total_requests, tok.total_tokens, tok.total_spent_usd)}
+                      </span>
+                      {tok.last_used_at > 0 ? (
+                        <span>最近调用 {formatTs(tok.last_used_at)}</span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Switch
+                      checked={tok.enabled}
+                      onCheckedChange={(v) => void handleToggleToken(tok, v)}
+                      sound={false}
+                      aria-label={`切换密钥 ${tok.name} 启用状态`}
+                    />
+
+                    {isRotating ? (
+                      <div className="flex items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          sound={false}
+                          onClick={() => void handleRotateToken(tok)}
+                          className="h-7 px-2 rounded-[6px] text-xs"
+                        >
+                          确认轮换
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          sound={false}
+                          onClick={() => setConfirmRotateId(null)}
+                          className="h-7 px-2 rounded-[6px] text-xs"
+                        >
+                          取消
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        sound={false}
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          setConfirmRotateId(tok.id);
+                        }}
+                        className="h-7 px-2 rounded-[6px] text-xs text-muted-foreground hover:text-foreground"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        轮换
+                      </Button>
+                    )}
+
+                    {isDeleting ? (
+                      <div className="flex items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          sound={false}
+                          onClick={() => void handleDeleteToken(tok)}
+                          className="h-7 px-2 rounded-[6px] text-xs text-destructive border-destructive/40"
+                        >
+                          确认删除
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          sound={false}
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="h-7 px-2 rounded-[6px] text-xs"
+                        >
+                          取消
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        sound={false}
+                        onClick={() => {
+                          setConfirmRotateId(null);
+                          setConfirmDeleteId(tok.id);
+                        }}
+                        className="h-7 px-2 rounded-[6px] text-xs text-muted-foreground hover:text-destructive"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        删除
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {data.env_key_configured ? (
+          <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+            <KeyRound className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              当前仍兼容环境变量 <code className="mono">GATEWAY_API_KEY</code> 主密钥，现有服务无需立刻改动；建议逐步为不同客户端分发独立密钥。
+            </span>
+          </div>
+        ) : null}
+      </section>
+
+      {/* Section 3: Quick Connect Snippets */}
+      <section className="rounded-[10px] border border-border bg-card p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">快速接入</h2>
+            <p className="text-xs text-muted-foreground">
+              地址与密钥选好后直接复制命令测试；支持 OpenAI / Gemini / MiniMax / 小米 MiMo 4 种入站格式
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {data.tokens.length > 0 ? (
+              <Select
+                value={snippetTokenId}
+                onValueChange={(v) => void handleSnippetTokenSelect(v)}
+                sound={false}
+              >
+                <SelectTrigger className="h-7 rounded-[7px] px-2.5 text-xs min-w-[160px]">
+                  <SelectValue placeholder="示例密钥" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__env__" className="text-xs">
+                    变量占位 $GATEWAY_API_KEY
+                  </SelectItem>
+                  {data.tokens
+                    .filter((t) => t.enabled)
+                    .map((t) => (
+                      <SelectItem key={t.id} value={String(t.id)} className="text-xs">
+                        代入密钥：{t.name}
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+            ) : null}
+            <CopyButton
+              value={`${activeBase}/v1`}
+              showLabel
+              sound={false}
+              labels={{ copy: `${activeBase}/v1`, copied: "已复制 Base URL" }}
+              className="h-7 px-2.5 rounded-[7px] text-xs mono"
+            />
+          </div>
+        </div>
+
+        <Tabs defaultValue="openai" sound={false}>
+          <TabsList className="h-8">
+            <TabsTrigger value="openai" className="text-xs px-2.5 py-1">
+              OpenAI
+            </TabsTrigger>
+            <TabsTrigger value="gemini" className="text-xs px-2.5 py-1">
+              Gemini
+            </TabsTrigger>
+            <TabsTrigger value="minimax" className="text-xs px-2.5 py-1">
+              MiniMax
+            </TabsTrigger>
+            <TabsTrigger value="mimo" className="text-xs px-2.5 py-1">
+              MiMo SSE
+            </TabsTrigger>
+          </TabsList>
+
+          <TabsContent value="openai" className="mt-3">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-muted-foreground">TTS 语音合成 (/v1/audio/speech)</span>
+                  <CopyButton
+                    value={curlOpenAiTts}
+                    showLabel
+                    sound={false}
+                    labels={{ copy: "复制", copied: "已复制" }}
+                    className="h-7 px-2.5 rounded-[7px] text-xs"
+                  />
+                </div>
+                <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
+                  {curlOpenAiTts}
+                </pre>
+              </div>
+
+              <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-muted-foreground">STT 语音转写 (/v1/audio/transcriptions)</span>
+                  <CopyButton
+                    value={curlOpenAiStt}
+                    showLabel
+                    sound={false}
+                    labels={{ copy: "复制", copied: "已复制" }}
+                    className="h-7 px-2.5 rounded-[7px] text-xs"
+                  />
+                </div>
+                <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
+                  {curlOpenAiStt}
+                </pre>
+              </div>
+            </div>
+          </TabsContent>
+
+          <TabsContent value="gemini" className="mt-3">
+            <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-muted-foreground">
+                  Gemini 原生 :generateContent（也支持 :streamGenerateContent?alt=sse）
+                </span>
+                <CopyButton
+                  value={curlGeminiTts}
+                  showLabel
+                  sound={false}
+                  labels={{ copy: "复制", copied: "已复制" }}
+                  className="h-7 px-2.5 rounded-[7px] text-xs"
+                />
+              </div>
+              <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
+                {curlGeminiTts}
+              </pre>
+            </div>
+          </TabsContent>
+
+          <TabsContent value="minimax" className="mt-3">
+            <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-muted-foreground">
+                  MiniMax 原生 /v1/t2a_v2（支持 stream: true Hex SSE）
+                </span>
+                <CopyButton
+                  value={curlMinimaxTts}
+                  showLabel
+                  sound={false}
+                  labels={{ copy: "复制", copied: "已复制" }}
+                  className="h-7 px-2.5 rounded-[7px] text-xs"
+                />
+              </div>
+              <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
+                {curlMinimaxTts}
+              </pre>
+            </div>
+          </TabsContent>
+
+          <TabsContent value="mimo" className="mt-3">
+            <div className="rounded-[8px] border border-border bg-background p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-muted-foreground">
+                  小米 MiMo /v1/chat/completions audio SSE 流式
+                </span>
+                <CopyButton
+                  value={curlMimoSse}
+                  showLabel
+                  sound={false}
+                  labels={{ copy: "复制", copied: "已复制" }}
+                  className="h-7 px-2.5 rounded-[7px] text-xs"
+                />
+              </div>
+              <pre className="mono text-[11px] text-foreground overflow-x-auto leading-relaxed">
+                {curlMimoSse}
+              </pre>
+            </div>
+          </TabsContent>
+        </Tabs>
+      </section>
+
+      {/* Section 4: Exposed Models Catalog */}
+      <section className="rounded-[10px] border border-border bg-card p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-foreground">可用模型</h2>
+            <span className="mono text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground tabular">
+              {filteredModels.length}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="w-48 sm:w-56">
+              <Input
+                placeholder="查找模型…"
+                value={modelQuery}
+                onChange={setModelQuery}
+                classNames={{
+                  field: "h-7 rounded-[7px] px-2.5 border-border bg-background",
+                  input: "text-xs",
+                }}
+              />
+            </div>
+            <CopyButton
+              value={allModelIdsText}
+              showLabel
+              sound={false}
+              labels={{ copy: "复制全部 ID", copied: "已复制全部" }}
+              className="h-7 px-2.5 rounded-[7px] text-xs"
+            />
+          </div>
+        </div>
+
+        {filteredModels.length === 0 ? (
+          <div className="rounded-[8px] border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
+            没有匹配「{modelQuery}」的模型。
+          </div>
+        ) : (
+          <div className="rounded-[8px] border border-border bg-background divide-y divide-border">
+            {filteredModels.map((m) => {
+              const badge = PROTOCOL_BADGE[m.protocol] ?? {
+                short: m.protocol.toUpperCase(),
+                label: m.protocol,
+              };
+              return (
+                <div
+                  key={m.id}
+                  className="px-3.5 py-2.5 flex items-center justify-between gap-3"
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="mono text-[10px] px-1.5 py-0.5 rounded bg-muted text-foreground font-medium shrink-0">
+                      {badge.short}
+                    </span>
+                    <span className="mono text-xs font-medium text-foreground truncate">
+                      {m.id}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {m.capabilities.map((cap) => (
+                        <span
+                          key={cap}
+                          className="mono uppercase text-[10px] px-1 py-0.5 rounded border border-border text-muted-foreground"
+                        >
+                          {cap}
+                        </span>
+                      ))}
+                    </div>
+                    {m.note ? (
+                      <span className="text-xs text-muted-foreground truncate">
+                        {m.note}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <CopyButton
+                    value={m.id}
+                    sound={false}
+                    labels={{ copy: "复制模型 ID", copied: "已复制" }}
+                    className="h-7 px-2 rounded-[6px] text-xs shrink-0"
+                  />
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

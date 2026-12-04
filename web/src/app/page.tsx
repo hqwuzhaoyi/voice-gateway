@@ -6,6 +6,7 @@ import { AppShell } from "@/components/dashboard/app-shell";
 import { AuthGate } from "@/components/dashboard/auth-gate";
 import { LogDetailDrawer } from "@/components/dashboard/log-detail-drawer";
 import { type TabId, NAV_ITEMS } from "@/components/dashboard/types";
+import { GatewayView } from "@/components/dashboard/views/gateway-view";
 import { LogsView } from "@/components/dashboard/views/logs-view";
 import { OverviewView } from "@/components/dashboard/views/overview-view";
 import { ProvidersView } from "@/components/dashboard/views/providers-view";
@@ -20,6 +21,7 @@ import {
   type AdminSettings,
   type AuthState,
   type ChannelItem,
+  type GatewayInfoData,
   type ModelAliasItem,
   type OverviewData,
   type RequestLogItem,
@@ -27,7 +29,8 @@ import {
 
 function parseInitialTab(): TabId {
   if (typeof window === "undefined") return "overview";
-  const raw = new URLSearchParams(window.location.search).get("tab");
+  const params = new URLSearchParams(window.location.search);
+  const raw = params.get("tab") ?? params.get("view");
   if (raw && NAV_ITEMS.some((n) => n.id === raw)) {
     return raw as TabId;
   }
@@ -40,6 +43,7 @@ export default function HomePage() {
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [channels, setChannels] = useState<ChannelItem[]>([]);
   const [aliases, setAliases] = useState<ModelAliasItem[]>([]);
+  const [gatewayInfo, setGatewayInfo] = useState<GatewayInfoData | null>(null);
   const [settings, setSettings] = useState<AdminSettings | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [selectedLog, setSelectedLog] = useState<RequestLogItem | null>(null);
@@ -70,15 +74,17 @@ export default function HomePage() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [ov, chs, als, st] = await Promise.all([
+    const [ov, chs, als, gw, st] = await Promise.all([
       api.overview(),
       api.listChannels(),
       api.listAliases(),
+      api.gatewayInfo(),
       api.getSettings(),
     ]);
     setOverview(ov);
     setChannels(chs.channels);
     setAliases(als.aliases);
+    setGatewayInfo(gw);
     setSettings(st);
     setRefreshTick((n) => n + 1);
   }, []);
@@ -186,6 +192,14 @@ export default function HomePage() {
             <RoutingView
               settings={settings}
               aliases={aliases}
+              onDataChanged={loadAll}
+              notify={notify}
+            />
+          ) : null}
+
+          {activeTab === "gateway" && gatewayInfo ? (
+            <GatewayView
+              data={gatewayInfo}
               onDataChanged={loadAll}
               notify={notify}
             />

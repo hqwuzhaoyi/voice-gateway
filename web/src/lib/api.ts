@@ -166,6 +166,7 @@ export interface AdminSettings {
   minimax_default_voice: string;
   minimax_configured: boolean;
   minimax_masked_key: string;
+  gateway_public_url: string;
   fallback_enabled: boolean;
   max_request_logs: number;
 }
@@ -189,8 +190,54 @@ export interface SettingsPatch {
   minimax_tts_model?: string;
   minimax_default_voice?: string;
   minimax_api_key?: string;
+  gateway_public_url?: string;
   fallback_enabled?: boolean;
   max_request_logs?: number;
+}
+
+export interface GatewayTokenItem {
+  id: number;
+  name: string;
+  masked_token: string;
+  note: string;
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+  last_used_at: number;
+  today_requests: number;
+  today_tokens: number;
+  today_spent_usd: number;
+  month_requests: number;
+  month_tokens: number;
+  month_spent_usd: number;
+  total_requests: number;
+  total_tokens: number;
+  total_spent_usd: number;
+}
+
+export interface GatewayModelItem {
+  id: string;
+  object: string;
+  created: number;
+  owned_by: string;
+  protocol: string;
+  capabilities: string[];
+  alias_target: string;
+  note: string;
+}
+
+export interface GatewayInfoData {
+  version: string;
+  uptime_secs: number;
+  listen_port: number;
+  gateway_public_url: string;
+  env_key_configured: boolean;
+  routing_order: string[];
+  protocols: string[];
+  active_channels: number;
+  total_channels: number;
+  models: GatewayModelItem[];
+  tokens: GatewayTokenItem[];
 }
 
 export interface LogsResponse {
@@ -460,6 +507,35 @@ export const api = {
     }),
   deleteAlias: (alias: string) =>
     requestJson<{ ok: boolean }>(`/api/admin/aliases/${encodeURIComponent(alias)}`, {
+      method: "DELETE",
+    }),
+
+  gatewayInfo: () => requestJson<GatewayInfoData>("/api/admin/gateway"),
+  listTokens: () => requestJson<{ tokens: GatewayTokenItem[] }>("/api/admin/tokens"),
+  createToken: (name: string, note = "") =>
+    requestJson<{ token: GatewayTokenItem; secret: string }>("/api/admin/tokens", {
+      method: "POST",
+      body: JSON.stringify({ name, note }),
+    }),
+  updateToken: (
+    id: number,
+    payload: { name?: string; note?: string; enabled?: boolean },
+  ) =>
+    requestJson<{ token: GatewayTokenItem }>(`/api/admin/tokens/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  rotateToken: (id: number) =>
+    requestJson<{ token: GatewayTokenItem; secret: string }>(
+      `/api/admin/tokens/${id}/rotate`,
+      { method: "POST" },
+    ),
+  revealToken: (id: number) =>
+    requestJson<{ secret: string }>(`/api/admin/tokens/${id}/reveal`, {
+      method: "POST",
+    }),
+  deleteToken: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/admin/tokens/${id}`, {
       method: "DELETE",
     }),
 

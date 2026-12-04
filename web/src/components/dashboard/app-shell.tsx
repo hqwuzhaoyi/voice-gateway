@@ -12,6 +12,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   ScrollText,
+  Server,
   SlidersHorizontal,
   Sun,
 } from "lucide-react";
@@ -40,6 +41,7 @@ const ICONS: Record<TabId, typeof LayoutDashboard> = {
   overview: LayoutDashboard,
   providers: KeyRound,
   routing: SlidersHorizontal,
+  gateway: Server,
   logs: ScrollText,
 };
 
@@ -88,12 +90,21 @@ export function AppShell({
     })),
     {
       id: "action-add-key",
-      label: "添加 Gemini API Key",
+      label: "添加上游协议通道",
       group: "快捷操作",
       icon: KeyRound,
       onSelect: () => {
         onTabChange("providers");
         onOpenAddKey();
+      },
+    },
+    {
+      id: "action-gateway-tokens",
+      label: "创建网关密钥 / 复制入口地址",
+      group: "快捷操作",
+      icon: Server,
+      onSelect: () => {
+        onTabChange("gateway");
       },
     },
     {

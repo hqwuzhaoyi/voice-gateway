@@ -1,4 +1,4 @@
-export type TabId = "overview" | "providers" | "routing" | "logs";
+export type TabId = "overview" | "providers" | "routing" | "gateway" | "logs";
 
 export type ProtocolKind = "gemini" | "openai" | "minimax" | "xiaomi_mimo";
 
@@ -6,6 +6,7 @@ export const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; hint: st
   { id: "overview", label: "总览", shortLabel: "总览", hint: "G O" },
   { id: "providers", label: "通道与额度", shortLabel: "通道", hint: "G P" },
   { id: "routing", label: "路由与试听", shortLabel: "路由", hint: "G R" },
+  { id: "gateway", label: "网关", shortLabel: "网关", hint: "G G" },
   { id: "logs", label: "调用流水", shortLabel: "流水", hint: "G L" },
 ];
 
