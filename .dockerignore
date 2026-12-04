@@ -2,6 +2,7 @@ target/
 web/node_modules/
 web/.next/
 web/out/
+macos/
 .git/
 *.db
 *.db-wal

@@ -10,6 +10,7 @@ mod ingress;
 mod openai_upstream;
 mod providers;
 mod quota;
+mod realtime;
 mod router_engine;
 mod store;
 
@@ -296,6 +297,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/audio/translations", post(ingress::openai_transcribe))
         .route("/v1/audio/speech", post(ingress::openai_speech))
         .route("/v1/models", get(ingress::openai_list_models))
+        .route("/v1/realtime", get(realtime::openai_realtime_ws))
         // Gemini native (:generateContent / :streamGenerateContent)
         .route("/v1beta/models/{model_action}", post(ingress::gemini_models_action))
         // MiniMax native (t2a_v2 + speech_to_text)
@@ -349,6 +351,7 @@ async fn index(State(state): State<AppState>) -> Json<Value> {
             "/v1/audio/translations",
             "/v1/audio/speech",
             "/v1/models",
+            "/v1/realtime",
             "/v1beta/models/{model}:generateContent",
             "/v1beta/models/{model}:streamGenerateContent",
             "/v1/t2a_v2",

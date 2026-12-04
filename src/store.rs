@@ -715,6 +715,26 @@ impl Store {
         estimated_usd: f64,
         current_month: &str,
     ) -> Vec<ChannelRecord> {
+        self.query_channels_for_protocol(protocol, current_month, Some(capability), estimated_usd)
+    }
+
+    /// Return all enabled, non-exhausted channels for `protocol` ordered by `priority ASC, id ASC`,
+    /// without filtering by `tts`/`stt` capability tags (used for multi-modal Realtime WS routing).
+    pub fn active_channels_for_protocol(
+        &self,
+        protocol: ProtocolKind,
+        current_month: &str,
+    ) -> Vec<ChannelRecord> {
+        self.query_channels_for_protocol(protocol, current_month, None, 0.0)
+    }
+
+    fn query_channels_for_protocol(
+        &self,
+        protocol: ProtocolKind,
+        current_month: &str,
+        capability: Option<&str>,
+        estimated_usd: f64,
+    ) -> Vec<ChannelRecord> {
         let conn = self.lock();
         let mut stmt = match conn.prepare(
             "SELECT c.id, c.name, c.protocol, c.api_key, c.api_base, c.tts_model, c.stt_model,
@@ -729,7 +749,7 @@ impl Store {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let cap_needle = capability.trim().to_ascii_lowercase();
+        let cap_needle = capability.map(|c| c.trim().to_ascii_lowercase());
         let rows = match stmt.query_map(params![current_month, protocol.as_str()], |r| {
             let proto_str: String = r.get(2)?;
             let proto = ProtocolKind::from_str_loose(&proto_str).unwrap_or(protocol);
@@ -757,10 +777,15 @@ impl Store {
         };
         rows.flatten()
             .filter(|(c, spent, exhausted)| {
-                let caps_ok = c.capabilities.trim().is_empty()
-                    || c.capabilities
-                        .split(',')
-                        .any(|part| part.trim().eq_ignore_ascii_case(&cap_needle));
+                let caps_ok = match cap_needle.as_deref() {
+                    None => true,
+                    Some(needle) => {
+                        c.capabilities.trim().is_empty()
+                            || c.capabilities
+                                .split(',')
+                                .any(|part| part.trim().eq_ignore_ascii_case(needle))
+                    }
+                };
                 if !caps_ok || *exhausted {
                     return false;
                 }
