@@ -437,6 +437,26 @@ pub(crate) fn build_gateway_models_catalog(store: &Store) -> Vec<Value> {
         }
     }
 
+    for g in store.list_route_groups() {
+        if g.enabled && !g.is_default {
+            let member_chain = g
+                .members
+                .iter()
+                .filter(|m| m.enabled)
+                .map(|m| m.protocol.as_str())
+                .collect::<Vec<_>>()
+                .join(" → ");
+            entries.push(CatalogEntry {
+                id: g.slug,
+                owned_by: "group".to_string(),
+                protocol: "group",
+                capabilities: &["tts", "stt", "sse"],
+                alias_target: member_chain,
+                note: format!("路由组 · {}", g.name),
+            });
+        }
+    }
+
     let mut seen = std::collections::HashSet::new();
     let mut data = Vec::new();
     for item in entries {
@@ -2677,5 +2697,655 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_del.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn route_groups_admin_api_models_catalog_and_member_defaults() {
+        let recorded_tts_bodies: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_stt_models: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tts_cap = recorded_tts_bodies.clone();
+        let stt_cap = recorded_stt_models.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = Router::new()
+            .route(
+                "/v1/audio/speech",
+                post(move |Json(body): Json<Value>| {
+                    let cap = tts_cap.clone();
+                    async move {
+                        cap.lock().unwrap().push(body);
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "audio/mpeg")],
+                            b"OAI_MP3".to_vec(),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v1/audio/transcriptions",
+                post(move |mut multipart: Multipart| {
+                    let cap = stt_cap.clone();
+                    async move {
+                        let mut model_seen = String::new();
+                        while let Some(field) = multipart.next_field().await.unwrap() {
+                            if field.name() == Some("model") {
+                                model_seen = field.text().await.unwrap_or_default();
+                            }
+                        }
+                        cap.lock().unwrap().push(model_seen);
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "text": "route group stt ok", "duration": 1.0 })),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let state = test_state();
+        state
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "oai-rg".into(),
+                protocol: "openai".into(),
+                api_key: "sk-oai-rg".into(),
+                api_base: format!("http://{addr}/v1"),
+                tts_model: "gpt-4o-mini-tts".into(),
+                stt_model: "gpt-transcribe".into(),
+                default_voice: "coral".into(),
+                capabilities: "tts,stt".into(),
+                monthly_limit_usd: 20.0,
+                enabled: true,
+                extra_json: "{}".into(),
+            })
+            .unwrap();
+
+        let admin_app = admin_router(state.clone(), None);
+        let login = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"password":"admin-secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 1. List route groups returns built-in default
+        let list_r = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/admin/route-groups")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_r.status(), StatusCode::OK);
+        let list_v: Value =
+            serde_json::from_slice(&list_r.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(list_v["groups"][0]["slug"], "default");
+        assert_eq!(list_v["groups"][0]["is_default"], true);
+
+        // 2. Deleting default group is rejected with 400
+        let del_def = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri("/api/admin/route-groups/default")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_def.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Upsert custom route group `story-cn` + one disabled group `hidden-grp`
+        let put_custom = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/route-groups")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "slug": "story-cn",
+                            "name": "中文播客组",
+                            "description": "使用 sage 音色和指定指令",
+                            "strategy": "priority",
+                            "fallback_enabled": true,
+                            "enabled": true,
+                            "members": [{
+                                "protocol": "openai",
+                                "tts_model": "tts-1-hd",
+                                "stt_model": "gpt-4o-transcribe",
+                                "voice": "sage",
+                                "instructions": "温柔讲故事语气",
+                                "enabled": true
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_custom.status(), StatusCode::OK);
+
+        let put_disabled = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/route-groups")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "slug": "hidden-grp",
+                            "name": "隐藏组",
+                            "strategy": "priority",
+                            "fallback_enabled": true,
+                            "enabled": false,
+                            "members": [{ "protocol": "openai", "enabled": true }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_disabled.status(), StatusCode::OK);
+
+        // 4. Gateway catalog & /v1/models expose enabled custom group, not disabled/default
+        let gw_r = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/admin/gateway")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let gw_v: Value =
+            serde_json::from_slice(&gw_r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let models = gw_v["models"].as_array().unwrap();
+        let story_entry = models.iter().find(|m| m["id"] == "story-cn").unwrap();
+        assert_eq!(story_entry["protocol"], "group");
+        assert_eq!(story_entry["owned_by"], "group");
+        assert_eq!(story_entry["capabilities"], json!(["tts", "stt", "sse"]));
+        assert_eq!(story_entry["note"], "路由组 · 中文播客组");
+        assert!(!models.iter().any(|m| m["id"] == "hidden-grp"));
+        assert!(!models.iter().any(|m| m["id"] == "default"));
+
+        let app = router(state.clone());
+        let v1_models_r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v1_models_v: Value =
+            serde_json::from_slice(&v1_models_r.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let v1_story = v1_models_v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "story-cn")
+            .unwrap();
+        assert_eq!(v1_story["owned_by"], "group");
+
+        // 5. TTS using route group slug applies member tts_model, voice, instructions when unset
+        let tts_default = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model":"group/story-cn","input":"从前有座山"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tts_default.status(), StatusCode::OK);
+
+        // 6. TTS with explicit voice & instructions preserves client's values
+        let tts_override = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"story-cn","input":"你好","voice":"alloy","instructions":"兴奋语气"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tts_override.status(), StatusCode::OK);
+
+        {
+            let calls = recorded_tts_bodies.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["model"], "tts-1-hd");
+            assert_eq!(calls[0]["voice"], "sage");
+            assert_eq!(calls[0]["instructions"], "温柔讲故事语气");
+
+            assert_eq!(calls[1]["model"], "tts-1-hd");
+            assert_eq!(calls[1]["voice"], "alloy");
+            assert_eq!(calls[1]["instructions"], "兴奋语气");
+        }
+
+        // 7. STT using route group slug applies member stt_model
+        let boundary = "BOUNDARY_RG";
+        let mut stt_body = Vec::new();
+        stt_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+                .as_bytes(),
+        );
+        stt_body.extend_from_slice(&dummy_wav_bytes());
+        stt_body.extend_from_slice(
+            format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstory-cn\r\n--{boundary}--\r\n")
+                .as_bytes(),
+        );
+        let stt_r = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/transcriptions")
+                    .header("authorization", "Bearer bridge-key")
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(stt_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stt_r.status(), StatusCode::OK);
+        assert_eq!(
+            recorded_stt_models.lock().unwrap().as_slice(),
+            &["gpt-4o-transcribe".to_string()]
+        );
+
+        // 8. Delete custom route group works
+        let del_custom = admin_app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri("/api/admin/route-groups/story-cn")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_custom.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn route_group_quota_first_and_provider_summary_reset_api() {
+        let fail_gemini = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_gem_flag = fail_gemini.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pcm_bytes = vec![0u8; 4800];
+        let upstream = Router::new()
+            .route(
+                "/v1beta/models/{model_action}",
+                post(move || {
+                    let pcm = pcm_bytes.clone();
+                    let fail = fail_gem_flag.load(Ordering::SeqCst);
+                    async move {
+                        if fail {
+                            return (
+                                StatusCode::BAD_GATEWAY,
+                                Json(json!({ "error": { "message": "upstream err" } })),
+                            )
+                                .into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "candidates": [{
+                                    "content": {
+                                        "parts": [{
+                                            "inlineData": {
+                                                "mimeType": "audio/pcm;rate=24000",
+                                                "data": BASE64.encode(&pcm)
+                                            }
+                                        }]
+                                    }
+                                }],
+                                "usageMetadata": {
+                                    "promptTokenCount": 12,
+                                    "candidatesTokenCount": 34
+                                }
+                            })),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v1/audio/speech",
+                post(|| async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "audio/mpeg")],
+                        b"OAI_OK".to_vec(),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/v1/t2a_v2",
+                post(|| async move {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "base_resp": { "status_code": 0, "status_msg": "success" },
+                            "data": { "audio": hex::encode(b"MM_OK") }
+                        })),
+                    )
+                        .into_response()
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let state = test_state();
+        let (_, current_month) = utc_year_month(SystemTime::now());
+        state
+            .store
+            .update_settings(SettingsPatch {
+                gemini_api_base: Some(format!("http://{addr}")),
+                openai_api_base: Some(format!("http://{addr}/v1")),
+                minimax_api_base: Some(format!("http://{addr}")),
+                minimax_api_key: Some("".into()), // start without minimax enabled
+                ..Default::default()
+            })
+            .unwrap();
+
+        let oai_ch = state
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "oai-capped".into(),
+                protocol: "openai".into(),
+                api_key: "sk-oai".into(),
+                api_base: format!("http://{addr}/v1"),
+                monthly_limit_usd: 10.0,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let gem_ch = state
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "gem-capped".into(),
+                protocol: "gemini".into(),
+                api_key: "AIza-gem".into(),
+                api_base: format!("http://{addr}"),
+                monthly_limit_usd: 10.0,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // OpenAI has 20% remaining ($8/$10 spent), Gemini has 90% remaining ($1/$10 spent)
+        state.store.record_channel_spend(&current_month, oai_ch.id, 8.0, 10, 20);
+        state.store.record_channel_spend(&current_month, gem_ch.id, 1.0, 10, 20);
+
+        let admin_app = admin_router(state.clone(), None);
+        let login = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"password":"admin-secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 1. quota_first with members [openai, gemini] picks Gemini (90% > 20%)
+        admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/route-groups")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "slug": "quota-grp",
+                            "name": "余量优先",
+                            "strategy": "quota_first",
+                            "fallback_enabled": false,
+                            "enabled": true,
+                            "members": [
+                                { "protocol": "openai", "enabled": true },
+                                { "protocol": "gemini", "enabled": true }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let app = router(state.clone());
+        let r1 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model":"quota-grp","input":"hi","response_format":"wav"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.headers().get(PROVIDER_HEADER).unwrap(), "gemini:gem-capped");
+
+        // 2. With fallback_enabled = false, if Gemini fails upstream, it MUST NOT fall back to OpenAI
+        fail_gemini.store(true, Ordering::SeqCst);
+        let r_no_fb = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model":"quota-grp","input":"hi","response_format":"wav"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_no_fb.status(), StatusCode::BAD_GATEWAY);
+        fail_gemini.store(false, Ordering::SeqCst);
+
+        // 3. Adding uncapped (monthly_limit_usd = 0) MiniMax channel places MiniMax (1.0) ahead of 90% Gemini & 20% OpenAI
+        state
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "mm-uncapped".into(),
+                protocol: "minimax".into(),
+                api_key: "mm-k".into(),
+                api_base: format!("http://{addr}"),
+                monthly_limit_usd: 0.0,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/route-groups")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "slug": "quota-grp",
+                            "name": "余量优先",
+                            "strategy": "quota_first",
+                            "fallback_enabled": true,
+                            "enabled": true,
+                            "members": [
+                                { "protocol": "openai", "enabled": true },
+                                { "protocol": "gemini", "enabled": true },
+                                { "protocol": "minimax", "enabled": true }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let r2 = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model":"quota-grp","input":"hi","response_format":"mp3"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(r2.headers().get(PROVIDER_HEADER).unwrap(), "minimax:mm-uncapped");
+
+        // 4. GET /api/admin/providers/summary returns accurate per-provider spend & catalogs
+        let sum_r = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/admin/providers/summary")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sum_r.status(), StatusCode::OK);
+        let sum_v: Value =
+            serde_json::from_slice(&sum_r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(sum_v["month"], current_month);
+        let provs = sum_v["providers"].as_array().unwrap();
+        assert_eq!(provs.len(), 4);
+        let gem_sum = provs.iter().find(|p| p["protocol"] == "gemini").unwrap();
+        assert!(gem_sum["spent_usd"].as_f64().unwrap() > 1.0);
+        assert!(gem_sum["voices"].as_array().unwrap().len() >= 30);
+
+        // 5. POST /api/admin/providers/gemini/reset-ledger resets ONLY Gemini, keeping OpenAI's $8.0 spend
+        let reset_r = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/providers/gemini/reset-ledger")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_r.status(), StatusCode::OK);
+        let reset_v: Value =
+            serde_json::from_slice(&reset_r.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(reset_v["ok"], true);
+        assert_eq!(reset_v["protocol"], "gemini");
+        assert_eq!(reset_v["month"], current_month);
+
+        let sum_after_r = admin_app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/admin/providers/summary")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sum_after_v: Value = serde_json::from_slice(
+            &sum_after_r.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let after_provs = sum_after_v["providers"].as_array().unwrap();
+        let gem_after = after_provs.iter().find(|p| p["protocol"] == "gemini").unwrap();
+        let oai_after = after_provs.iter().find(|p| p["protocol"] == "openai").unwrap();
+        assert_eq!(gem_after["spent_usd"].as_f64().unwrap(), 0.0);
+        assert_eq!(gem_after["requests"].as_u64().unwrap(), 0);
+        assert!((oai_after["spent_usd"].as_f64().unwrap() - 8.0).abs() < 1e-6);
+        assert_eq!(oai_after["requests"].as_u64().unwrap(), 1);
     }
 }

@@ -8,7 +8,7 @@ Gemini  (/v1beta/models/{m}:generateContent|stream)  ├──▶ Canonical IR �
 MiniMax (/v1/t2a_v2, /v1/speech_to_text)             │    (:8091 Bridge)   ├── OpenAI     (/v1/audio/* sync & SSE + NewAPI compatible)
 MiMo    (/v1/chat/completions audio sync/SSE & STT)  ┘         ▲           └── Xiaomi MiMo (mimo-v2.5-tts SSE + mimo-v2.6-pro input_audio)
                                                                │
-operator ──HTTP LAN/Tailscale──────────────────────▶ admin  (:8092) ──▶ SQLite (channels, channel_monthly_usage, model_aliases)
+operator ──HTTP LAN/Tailscale──────────────────────▶ admin  (:8092) ──▶ SQLite (channels, channel_monthly_usage, route_groups, model_aliases)
 ```
 
 ## Key Capabilities (`v1.0.0`)
@@ -23,8 +23,9 @@ operator ──HTTP LAN/Tailscale───────────────�
   - Each upstream channel lives in the unified SQLite `channels` & `channel_monthly_usage` tables (`monthly_limit_usd = 0` means uncapped / subscription Token Plan).
   - Existing v0.6.0 ledgers (`gemini_keys`, `monthly_usage`, `openai_keys`, `openai_monthly_usage`, and `settings.minimax_api_key`) are migrated **additively and losslessly** on first boot.
   - Streaming requests buffer/race the first upstream audio chunk before sending `200 OK text/event-stream`, allowing transparent automatic failover to the next candidate channel on 429/5xx or stream-start failure.
-- **Model Aliases & Forced Prefix Routing**:
-  - **Exact Model Aliases** (`model_aliases` table, hot-managed in `:8092` -> *路由与试听*) resolve custom client model names (e.g. `tts-hd-cn` -> `xiaomi_mimo / mimo-v2.5-tts` + voice) prior to prefix matching.
+- **Route Groups, Model Aliases & Forced Prefix Routing**:
+  - **Custom Route Groups** (`route_groups` table, hot-managed in `:8092` -> *路由 Router -> 路由组 Groups*): built-in `default` route group synced bidirectionally with global protocol defaults (`routing_order` / `fallback_enabled`), plus custom route groups supporting `priority` and `quota_first` strategies (exposed in `/v1/models` with `protocol: "group"`, addressable directly or via `group/<slug>`).
+  - **Exact Model Aliases** (`model_aliases` table, hot-managed in `:8092` -> *路由 Router -> 路由组 Groups*) resolve custom client model names (e.g. `tts-hd-cn` -> `xiaomi_mimo / mimo-v2.5-tts` + voice) prior to route-group and prefix matching.
   - **Explicit Prefixes**:
     - `mimo-*` / `xiaomi/*` -> Xiaomi MiMo (`xiaomi/` stripped)
     - `speech-*` / `asr-*` / `minimax*` -> MiniMax
@@ -83,7 +84,13 @@ operator ──HTTP LAN/Tailscale───────────────�
   - `GET /v1/quota` — Current UTC month usage across legacy pools and unified `channels` (never exposes keys)
   - `GET /healthz` — Liveness probe
 - `:8092` (LAN / Tailscale admin only — never exposed on `:8091`):
-  - Web dashboard (`/`, supporting `?tab=gateway` / `?view=gateway`) + `/api/admin/overview`, `/api/admin/gateway`, `/api/admin/tokens*` (issue/copy/rotate/revoke `sk-vg-...` client keys with per-token daily/monthly/total usage attribution), `/api/admin/channels*`, `/api/admin/aliases*`, `/api/admin/settings`, `/api/admin/test/tts`, `/api/admin/test/stt`, `/api/admin/logs` protected by HttpOnly cookie auth.
+  - **Web Dashboard (`/`)** with 5 views (`?tab=overview|providers|routing|gateway|logs` and legacy `?view=groups|routing|gateway`):
+    - **总览**: Live system KPIs, 24h usage, and recent request stream.
+    - **供应商 Provider**: Per-provider monthly ledger & isolated reset, unified channel pool, official models & voices list, and embedded per-provider audition sandbox (TTS/STT).
+    - **路由 Router**: **路由组 Groups** (built-in `default` route group synced bidirectionally with global protocol defaults, custom route groups with `priority` / `quota_first` strategies, and Model Aliases) & **实时决策 Live** (routing topology, live decision feed, and per-provider/channel quotas).
+    - **网关**: Per-client `sk-vg-...` tokens (issue/copy/rotate/revoke + attribution), entry URLs (LAN/Local/Public), and per-provider models & voices directory.
+    - **调用流水**: Searchable request logs with full detail drawer.
+  - **Admin APIs** (HttpOnly cookie auth): `/api/admin/overview`, `/api/admin/gateway`, `/api/admin/tokens*`, `/api/admin/channels*`, `/api/admin/route-groups*`, `/api/admin/providers/summary`, `/api/admin/providers/{protocol}/reset-ledger`, `/api/admin/aliases*`, `/api/admin/settings`, `/api/admin/test/tts`, `/api/admin/test/stt`, `/api/admin/logs`.
 
 ## Verification
 

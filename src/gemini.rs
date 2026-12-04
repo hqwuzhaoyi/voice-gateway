@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const GEMINI_PREBUILT_VOICES: &[&str] = &[
+pub const GEMINI_PREBUILT_VOICES: &[&str] = &[
     // Female voices
     "Aoede",
     "Kore",

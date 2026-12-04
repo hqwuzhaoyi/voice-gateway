@@ -24,25 +24,43 @@ import {
   type GatewayInfoData,
   type ModelAliasItem,
   type OverviewData,
+  type ProviderSummaryItem,
   type RequestLogItem,
+  type RouteGroupItem,
 } from "@/lib/api";
 
 function parseInitialTab(): TabId {
   if (typeof window === "undefined") return "overview";
   const params = new URLSearchParams(window.location.search);
-  const raw = params.get("tab") ?? params.get("view");
+  const view = params.get("view");
+  const raw = params.get("tab") ?? view;
+  if (view === "groups") {
+    return "routing";
+  }
   if (raw && NAV_ITEMS.some((n) => n.id === raw)) {
     return raw as TabId;
   }
   return "overview";
 }
 
+function parseInitialRoutingSubTab(): "groups" | "live" {
+  if (typeof window === "undefined") return "groups";
+  const params = new URLSearchParams(window.location.search);
+  const view = params.get("view");
+  if (view === "groups") return "groups";
+  if (view === "routing") return "live";
+  return "groups";
+}
+
 export default function HomePage() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("overview");
+  const [initialRoutingSubTab, setInitialRoutingSubTab] = useState<"groups" | "live">("groups");
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [channels, setChannels] = useState<ChannelItem[]>([]);
   const [aliases, setAliases] = useState<ModelAliasItem[]>([]);
+  const [routeGroups, setRouteGroups] = useState<RouteGroupItem[]>([]);
+  const [providerSummaries, setProviderSummaries] = useState<ProviderSummaryItem[]>([]);
   const [gatewayInfo, setGatewayInfo] = useState<GatewayInfoData | null>(null);
   const [settings, setSettings] = useState<AdminSettings | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -74,16 +92,20 @@ export default function HomePage() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [ov, chs, als, gw, st] = await Promise.all([
+    const [ov, chs, als, rgs, psum, gw, st] = await Promise.all([
       api.overview(),
       api.listChannels(),
       api.listAliases(),
+      api.listRouteGroups(),
+      api.providersSummary(),
       api.gatewayInfo(),
       api.getSettings(),
     ]);
     setOverview(ov);
     setChannels(chs.channels);
     setAliases(als.aliases);
+    setRouteGroups(rgs.groups);
+    setProviderSummaries(psum.providers);
     setGatewayInfo(gw);
     setSettings(st);
     setRefreshTick((n) => n + 1);
@@ -107,6 +129,7 @@ export default function HomePage() {
 
   useEffect(() => {
     setActiveTab(parseInitialTab());
+    setInitialRoutingSubTab(parseInitialRoutingSubTab());
     setUnauthorizedHandler(() => {
       setAuth((prev) =>
         prev ? { ...prev, authenticated: false } : { authenticated: false, auth_configured: true, auth_source: "ADMIN_PASSWORD" },
@@ -178,6 +201,7 @@ export default function HomePage() {
           {activeTab === "providers" ? (
             <ProvidersView
               channels={channels}
+              providerSummaries={providerSummaries}
               settings={settings}
               month={overview.month}
               pricingYear={overview.pricing_year}
@@ -190,8 +214,14 @@ export default function HomePage() {
 
           {activeTab === "routing" ? (
             <RoutingView
-              settings={settings}
+              routeGroups={routeGroups}
               aliases={aliases}
+              providerSummaries={providerSummaries}
+              channels={channels}
+              overview={overview}
+              settings={settings}
+              initialSubTab={initialRoutingSubTab}
+              onSelectLog={setSelectedLog}
               onDataChanged={loadAll}
               notify={notify}
             />
@@ -200,6 +230,7 @@ export default function HomePage() {
           {activeTab === "gateway" && gatewayInfo ? (
             <GatewayView
               data={gatewayInfo}
+              providerSummaries={providerSummaries}
               onDataChanged={loadAll}
               notify={notify}
             />

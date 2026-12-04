@@ -21,7 +21,10 @@ use crate::canonical::{
 };
 use crate::providers;
 use crate::router_engine::{execute_canonical_stt, execute_canonical_tts};
-use crate::store::{ChannelInput, ChannelPatch, LogQuery, SettingsPatch, StoreError};
+use crate::store::{
+    ChannelInput, ChannelPatch, LogQuery, RouteGroupInput, RouteGroupMember, SettingsPatch,
+    StoreError,
+};
 use crate::{constant_time_eq, read_upload, wants_verbose, AppState, MAX_BODY_BYTES};
 
 const SESSION_COOKIE_NAME: &str = "vg_admin_session";
@@ -96,6 +99,16 @@ pub fn admin_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/admin/channels/{id}/test", post(test_channel))
         .route("/api/admin/aliases", get(list_aliases).put(upsert_alias))
         .route("/api/admin/aliases/{alias}", delete(delete_alias))
+        .route(
+            "/api/admin/route-groups",
+            get(list_route_groups).put(upsert_route_group),
+        )
+        .route("/api/admin/route-groups/{slug}", delete(delete_route_group))
+        .route("/api/admin/providers/summary", get(providers_summary))
+        .route(
+            "/api/admin/providers/{protocol}/reset-ledger",
+            post(reset_provider_ledger),
+        )
         .route("/api/admin/gateway", get(get_gateway_info))
         .route("/api/admin/tokens", get(list_tokens).post(create_token))
         .route(
@@ -1080,6 +1093,116 @@ async fn delete_alias(
     }
     match state.store.delete_model_alias(&alias) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Route Groups & Per-Provider Summary / Ledger Reset Handlers
+// ---------------------------------------------------------------------------
+
+fn default_strategy() -> String {
+    "priority".to_string()
+}
+
+#[derive(Deserialize)]
+struct UpsertRouteGroupReq {
+    slug: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_strategy")]
+    strategy: String,
+    #[serde(default = "default_true")]
+    fallback_enabled: bool,
+    #[serde(default)]
+    members: Vec<RouteGroupMember>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+async fn list_route_groups(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "groups": state.store.list_route_groups() })),
+    )
+        .into_response()
+}
+
+async fn upsert_route_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertRouteGroupReq>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.upsert_route_group(RouteGroupInput {
+        slug: req.slug,
+        name: req.name,
+        description: req.description,
+        strategy: req.strategy,
+        fallback_enabled: req.fallback_enabled,
+        members: req.members,
+        enabled: req.enabled,
+    }) {
+        Ok(group) => (StatusCode::OK, Json(json!({ "group": group }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn delete_route_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.delete_route_group(&slug) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn providers_summary(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    let (month, pricing_year, providers) = state.store.providers_summary();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "month": month,
+            "pricing_year": pricing_year,
+            "providers": providers,
+        })),
+    )
+        .into_response()
+}
+
+async fn reset_provider_ledger(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(protocol): Path<String>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.reset_provider_month_ledger(&protocol) {
+        Ok((proto, month)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "protocol": proto,
+                "month": month,
+            })),
+        )
+            .into_response(),
         Err(e) => store_err_response(e),
     }
 }

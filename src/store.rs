@@ -216,6 +216,87 @@ pub struct ModelAliasRecord {
     pub updated_at: i64,
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteGroupMember {
+    pub protocol: String,
+    #[serde(default)]
+    pub tts_model: String,
+    #[serde(default)]
+    pub stt_model: String,
+    #[serde(default)]
+    pub voice: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminRouteGroupView {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub strategy: String,
+    pub fallback_enabled: bool,
+    pub members: Vec<RouteGroupMember>,
+    pub is_default: bool,
+    pub enabled: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RouteGroupInput {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub strategy: String,
+    pub fallback_enabled: bool,
+    pub members: Vec<RouteGroupMember>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderModelSpec {
+    pub id: String,
+    pub kind: &'static str,
+    pub capabilities: Vec<&'static str>,
+    pub is_default: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderVoiceSpec {
+    pub id: String,
+    pub label: String,
+    pub gender: &'static str,
+    pub note: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderSummaryItem {
+    pub protocol: String,
+    pub label: &'static str,
+    pub short: &'static str,
+    pub api_base: String,
+    pub tts_model: String,
+    pub stt_model: String,
+    pub default_voice: String,
+    pub month: String,
+    pub spent_usd: f64,
+    pub limit_usd: f64,
+    pub remaining_usd: f64,
+    pub requests: u64,
+    pub active_channels: usize,
+    pub total_channels: usize,
+    pub models: Vec<ProviderModelSpec>,
+    pub voices: Vec<ProviderVoiceSpec>,
+}
+
 /// Stored Gemini key entry (priority ordered, retained for unit test compatibility).
 #[cfg(test)]
 #[derive(Clone, Debug)]
@@ -503,6 +584,7 @@ impl Store {
         bootstrap_once(&mut conn, &seed)?;
         ensure_openai_defaults_and_seed(&mut conn, &seed)?;
         migrate_legacy_pools_to_channels(&mut conn, &seed)?;
+        ensure_default_route_group(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -1145,6 +1227,326 @@ impl Store {
         Ok(())
     }
 
+    // ---- Route groups & quota-aware protocol ranking ----
+
+    pub fn list_route_groups(&self) -> Vec<AdminRouteGroupView> {
+        let conn = self.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT slug, name, description, strategy, fallback_enabled, members_json, is_default, enabled, updated_at
+             FROM route_groups
+             ORDER BY is_default DESC, slug ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], map_route_group_row) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn resolve_route_group(&self, requested_model: Option<&str>) -> Option<AdminRouteGroupView> {
+        let raw = requested_model.map(str::trim).filter(|s| !s.is_empty())?;
+        let alt = match strip_group_prefix(raw) {
+            Some(stripped) if !stripped.is_empty() => stripped.to_string(),
+            _ => format!("group/{raw}"),
+        };
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT slug, name, description, strategy, fallback_enabled, members_json, is_default, enabled, updated_at
+                 FROM route_groups
+                 WHERE enabled = 1",
+            )
+            .ok()?;
+        let groups: Vec<AdminRouteGroupView> = stmt
+            .query_map([], map_route_group_row)
+            .ok()?
+            .flatten()
+            .collect();
+        groups
+            .iter()
+            .find(|g| g.slug.eq_ignore_ascii_case(raw))
+            .cloned()
+            .or_else(|| groups.into_iter().find(|g| g.slug.eq_ignore_ascii_case(&alt)))
+    }
+
+    pub fn upsert_route_group(&self, input: RouteGroupInput) -> Result<AdminRouteGroupView, StoreError> {
+        let raw_slug = input.slug.trim().to_string();
+        if raw_slug.is_empty() {
+            return Err(StoreError::Validation("slug is required".into()));
+        }
+        let clean_strategy = if input.strategy.trim().is_empty() {
+            "priority".to_string()
+        } else {
+            input.strategy.trim().to_ascii_lowercase()
+        };
+        if !matches!(clean_strategy.as_str(), "priority" | "quota_first") {
+            return Err(StoreError::Validation(format!(
+                "invalid route group strategy '{clean_strategy}' (expected 'priority' or 'quota_first')"
+            )));
+        }
+
+        let mut normalized_members: Vec<RouteGroupMember> = Vec::new();
+        let mut seen_protos: Vec<ProtocolKind> = Vec::new();
+        for m in input.members {
+            let proto = ProtocolKind::from_str_loose(&m.protocol).ok_or_else(|| {
+                StoreError::Validation(format!(
+                    "invalid member protocol '{}' (expected gemini, openai, minimax, or xiaomi_mimo)",
+                    m.protocol
+                ))
+            })?;
+            if seen_protos.contains(&proto) {
+                continue;
+            }
+            seen_protos.push(proto);
+            normalized_members.push(RouteGroupMember {
+                protocol: proto.as_str().to_string(),
+                tts_model: m.tts_model.trim().to_string(),
+                stt_model: m.stt_model.trim().to_string(),
+                voice: m.voice.trim().to_string(),
+                instructions: m.instructions.trim().to_string(),
+                enabled: m.enabled,
+            });
+        }
+
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+
+        let existing_slug: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT slug, is_default FROM route_groups WHERE slug = ?1 COLLATE NOCASE LIMIT 1",
+                [&raw_slug],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?;
+
+        let is_default = raw_slug.eq_ignore_ascii_case("default")
+            || existing_slug.as_ref().is_some_and(|(_, def)| *def);
+        let final_slug = if is_default {
+            "default".to_string()
+        } else {
+            existing_slug.map(|(s, _)| s).unwrap_or(raw_slug)
+        };
+
+        let clean_name = if input.name.trim().is_empty() {
+            if is_default {
+                "默认路由组".to_string()
+            } else {
+                return Err(StoreError::Validation("name is required".into()));
+            }
+        } else {
+            input.name.trim().to_string()
+        };
+
+        if !is_default && normalized_members.is_empty() {
+            return Err(StoreError::Validation(
+                "route group must contain at least one member".into(),
+            ));
+        }
+
+        let clean_desc = input.description.trim().to_string();
+        let final_enabled = if is_default { true } else { input.enabled };
+        let now = now_unix();
+
+        if is_default {
+            let map = load_settings_map(&tx)?;
+            for def_proto in ALL_PROTOCOLS {
+                if let Some(pk) = ProtocolKind::from_str_loose(def_proto) {
+                    if !seen_protos.contains(&pk) {
+                        seen_protos.push(pk);
+                        let (tts_m, stt_m, voice) = member_defaults_from_settings(&map, pk);
+                        normalized_members.push(RouteGroupMember {
+                            protocol: pk.as_str().to_string(),
+                            tts_model: tts_m,
+                            stt_model: stt_m,
+                            voice,
+                            instructions: String::new(),
+                            enabled: true,
+                        });
+                    }
+                }
+            }
+
+            let mut settings_updates: Vec<(&'static str, String)> = Vec::new();
+            for m in &mut normalized_members {
+                let pk = ProtocolKind::from_str_loose(&m.protocol).expect("validated protocol");
+                let (tts_k, stt_k, voice_k) = protocol_settings_keys(pk);
+                let (cur_tts, cur_stt, cur_voice) = member_defaults_from_settings(&map, pk);
+                if m.tts_model.is_empty() {
+                    m.tts_model = cur_tts;
+                } else {
+                    settings_updates.push((tts_k, m.tts_model.clone()));
+                }
+                if m.stt_model.is_empty() {
+                    m.stt_model = cur_stt;
+                } else {
+                    settings_updates.push((stt_k, m.stt_model.clone()));
+                }
+                if m.voice.is_empty() {
+                    m.voice = cur_voice;
+                } else {
+                    settings_updates.push((voice_k, m.voice.clone()));
+                }
+            }
+
+            let order: Vec<String> = normalized_members
+                .iter()
+                .map(|m| m.protocol.clone())
+                .collect();
+            let validated_order = validate_routing_order(&order)?;
+            settings_updates.push(("routing_order", validated_order.join(",")));
+            settings_updates.push((
+                "fallback_enabled",
+                if input.fallback_enabled {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string(),
+            ));
+
+            for (k, v) in settings_updates {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![k, v],
+                )?;
+            }
+        }
+
+        let members_json = serde_json::to_string(&normalized_members)
+            .map_err(|e| StoreError::Internal(e.into()))?;
+
+        tx.execute(
+            "INSERT INTO route_groups (slug, name, description, strategy, fallback_enabled, members_json, is_default, enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(slug) DO UPDATE SET
+               name = excluded.name,
+               description = excluded.description,
+               strategy = excluded.strategy,
+               fallback_enabled = excluded.fallback_enabled,
+               members_json = excluded.members_json,
+               is_default = excluded.is_default,
+               enabled = excluded.enabled,
+               updated_at = excluded.updated_at",
+            params![
+                final_slug,
+                clean_name,
+                clean_desc,
+                clean_strategy,
+                i64::from(input.fallback_enabled),
+                members_json,
+                i64::from(is_default),
+                i64::from(final_enabled),
+                now
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(AdminRouteGroupView {
+            slug: final_slug,
+            name: clean_name,
+            description: clean_desc,
+            strategy: clean_strategy,
+            fallback_enabled: input.fallback_enabled,
+            members: normalized_members,
+            is_default,
+            enabled: final_enabled,
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_route_group(&self, slug: &str) -> Result<(), StoreError> {
+        let clean = slug.trim();
+        if clean.is_empty() {
+            return Err(StoreError::Validation("slug is required".into()));
+        }
+        let conn = self.lock();
+        let found: Option<(String, bool)> = conn
+            .query_row(
+                "SELECT slug, is_default FROM route_groups WHERE slug = ?1 COLLATE NOCASE LIMIT 1",
+                [clean],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?;
+        let Some((actual_slug, is_default)) = found else {
+            return Err(StoreError::NotFound(format!("route group '{clean}' not found")));
+        };
+        if is_default {
+            return Err(StoreError::Validation(
+                "cannot delete built-in default route group".into(),
+            ));
+        }
+        conn.execute("DELETE FROM route_groups WHERE slug = ?1", [actual_slug])?;
+        Ok(())
+    }
+
+    /// Best remaining monthly quota ratio (`0.0..=1.0`) per protocol across healthy channels
+    /// supporting `capability`. Uncapped active channels (`monthly_limit_usd <= 0`) receive `1.0`
+    /// so they rank alongside healthy full-quota capped channels.
+    pub fn protocol_best_remaining_ratios(
+        &self,
+        capability: &str,
+        current_month: &str,
+    ) -> HashMap<ProtocolKind, f64> {
+        let conn = self.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT c.protocol, c.capabilities, c.monthly_limit_usd,
+                    COALESCE(u.spent_usd, 0.0), COALESCE(u.exhausted, 0)
+             FROM channels c
+             LEFT JOIN channel_monthly_usage u
+               ON u.channel_id = c.id AND u.month = ?1
+             WHERE c.enabled = 1 AND trim(c.api_key) != ''",
+        ) {
+            Ok(s) => s,
+            Err(_) => return HashMap::new(),
+        };
+        let cap_needle = capability.trim().to_ascii_lowercase();
+        let rows = match stmt.query_map([current_month], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, i64>(4)? != 0,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(_) => return HashMap::new(),
+        };
+        let mut best: HashMap<ProtocolKind, f64> = HashMap::new();
+        for (proto_str, caps, limit, spent, exhausted) in rows.flatten() {
+            let Some(proto) = ProtocolKind::from_str_loose(&proto_str) else {
+                continue;
+            };
+            let caps_ok = caps.trim().is_empty()
+                || caps
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case(&cap_needle));
+            if !caps_ok || exhausted {
+                continue;
+            }
+            let ratio = if limit > 0.0 {
+                if spent >= limit {
+                    continue;
+                }
+                ((limit - spent) / limit).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            best.entry(proto)
+                .and_modify(|prev| {
+                    if ratio > *prev {
+                        *prev = ratio;
+                    }
+                })
+                .or_insert(ratio);
+        }
+        best
+    }
+
     // ---- Gateway client tokens & per-token usage ledger ----
 
     pub fn list_gateway_tokens(&self) -> Result<Vec<AdminGatewayTokenView>, StoreError> {
@@ -1686,6 +2088,50 @@ impl Store {
         Ok(current_month)
     }
 
+    pub fn reset_provider_month_ledger(&self, protocol: &str) -> Result<(String, String), StoreError> {
+        let proto = ProtocolKind::from_str_loose(protocol).ok_or_else(|| {
+            StoreError::Validation(format!(
+                "unsupported protocol '{protocol}' (expected gemini, openai, minimax, or xiaomi_mimo)"
+            ))
+        })?;
+        let (_, current_month) = utc_year_month(SystemTime::now());
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM channel_monthly_usage
+             WHERE month = ?1 AND channel_id IN (SELECT id FROM channels WHERE protocol = ?2)",
+            params![&current_month, proto.as_str()],
+        )?;
+        match proto {
+            ProtocolKind::Gemini => {
+                tx.execute("DELETE FROM monthly_usage WHERE month = ?1", [&current_month])?;
+            }
+            ProtocolKind::OpenAi => {
+                tx.execute(
+                    "DELETE FROM openai_monthly_usage WHERE month = ?1",
+                    [&current_month],
+                )?;
+            }
+            ProtocolKind::MiniMax | ProtocolKind::XiaomiMimo => {}
+        }
+        tx.commit()?;
+        Ok((proto.as_str().to_string(), current_month))
+    }
+
+    pub fn providers_summary(&self) -> (String, i32, Vec<ProviderSummaryItem>) {
+        let now = SystemTime::now();
+        let (pricing_year, current_month) = utc_year_month(now);
+        let cfg = self.runtime_config();
+        let all_channels = self.list_channels_with_usage();
+
+        let providers = ALL_PROTOCOLS
+            .iter()
+            .filter_map(|p| ProtocolKind::from_str_loose(p))
+            .map(|proto| build_provider_summary_item(proto, &cfg, &all_channels, &current_month))
+            .collect();
+        (current_month, pricing_year, providers)
+    }
+
     pub fn get_settings_masked(&self) -> AdminSettingsView {
         let cfg = self.runtime_config();
         let raw_mm = cfg.minimax_api_key.as_deref().unwrap_or("");
@@ -1716,6 +2162,22 @@ impl Store {
     }
 
     pub fn update_settings(&self, patch: SettingsPatch) -> Result<AdminSettingsView, StoreError> {
+        let routing_order_patched = patch.routing_order.is_some();
+        let sync_default_group = routing_order_patched
+            || patch.fallback_enabled.is_some()
+            || patch.gemini_tts_model.is_some()
+            || patch.gemini_stt_model.is_some()
+            || patch.gemini_default_voice.is_some()
+            || patch.openai_tts_model.is_some()
+            || patch.openai_stt_model.is_some()
+            || patch.openai_default_voice.is_some()
+            || patch.minimax_tts_model.is_some()
+            || patch.minimax_stt_model.is_some()
+            || patch.minimax_default_voice.is_some()
+            || patch.xiaomi_mimo_tts_model.is_some()
+            || patch.xiaomi_mimo_stt_model.is_some()
+            || patch.xiaomi_mimo_default_voice.is_some();
+
         let mut conn = self.lock();
         let tx = conn.transaction()?;
 
@@ -1897,6 +2359,9 @@ impl Store {
                     params![mm_name, mm_key, next_prio, now],
                 )?;
             }
+        }
+        if sync_default_group {
+            sync_default_route_group_from_settings_conn(&tx, routing_order_patched)?;
         }
         tx.commit()?;
         drop(conn);
@@ -2208,6 +2673,498 @@ fn load_settings_map(conn: &Connection) -> anyhow::Result<BTreeMap<String, Strin
         map.insert(k, v);
     }
     Ok(map)
+}
+
+fn strip_group_prefix(raw: &str) -> Option<&str> {
+    if raw.len() > 6 && raw[..6].eq_ignore_ascii_case("group/") {
+        Some(raw[6..].trim())
+    } else {
+        None
+    }
+}
+
+fn map_route_group_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AdminRouteGroupView> {
+    let members_raw: String = r.get(5)?;
+    let members: Vec<RouteGroupMember> = serde_json::from_str(&members_raw).unwrap_or_default();
+    Ok(AdminRouteGroupView {
+        slug: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        strategy: r.get(3)?,
+        fallback_enabled: r.get::<_, i64>(4)? != 0,
+        members,
+        is_default: r.get::<_, i64>(6)? != 0,
+        enabled: r.get::<_, i64>(7)? != 0,
+        updated_at: r.get(8)?,
+    })
+}
+
+fn protocol_settings_keys(proto: ProtocolKind) -> (&'static str, &'static str, &'static str) {
+    match proto {
+        ProtocolKind::Gemini => ("gemini_tts_model", "gemini_stt_model", "gemini_default_voice"),
+        ProtocolKind::OpenAi => ("openai_tts_model", "openai_stt_model", "openai_default_voice"),
+        ProtocolKind::MiniMax => ("minimax_tts_model", "minimax_stt_model", "minimax_default_voice"),
+        ProtocolKind::XiaomiMimo => (
+            "xiaomi_mimo_tts_model",
+            "xiaomi_mimo_stt_model",
+            "xiaomi_mimo_default_voice",
+        ),
+    }
+}
+
+fn member_defaults_from_settings(
+    map: &BTreeMap<String, String>,
+    proto: ProtocolKind,
+) -> (String, String, String) {
+    let (tts_k, stt_k, voice_k) = protocol_settings_keys(proto);
+    (
+        get_setting(map, tts_k, proto.default_tts_model()),
+        get_setting(map, stt_k, proto.default_stt_model()),
+        get_setting(map, voice_k, proto.default_voice()),
+    )
+}
+
+fn sync_default_route_group_from_settings_conn(
+    conn: &Connection,
+    reorder_from_settings: bool,
+) -> anyhow::Result<()> {
+    let map = load_settings_map(conn)?;
+    let routing_order = parse_routing_order(&get_setting(
+        &map,
+        "routing_order",
+        "gemini,minimax,openai,xiaomi_mimo",
+    ));
+    let fallback_enabled = map
+        .get("fallback_enabled")
+        .map(|v| v != "false" && v != "0")
+        .unwrap_or(true);
+
+    let existing: Option<(String, String, String, Vec<RouteGroupMember>)> = conn
+        .query_row(
+            "SELECT name, description, strategy, members_json
+             FROM route_groups WHERE slug = 'default' LIMIT 1",
+            [],
+            |r| {
+                let raw_members: String = r.get(3)?;
+                let parsed: Vec<RouteGroupMember> =
+                    serde_json::from_str(&raw_members).unwrap_or_default();
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, parsed))
+            },
+        )
+        .optional()?;
+
+    let (name, description, strategy, existing_members) = match existing {
+        Some((n, d, s, m)) => (
+            if n.trim().is_empty() {
+                "默认路由组".to_string()
+            } else {
+                n
+            },
+            d,
+            if matches!(s.as_str(), "priority" | "quota_first") {
+                s
+            } else {
+                "priority".to_string()
+            },
+            m,
+        ),
+        None => (
+            "默认路由组".to_string(),
+            "系统默认全局路由组，与全局协议默认参数实时双向同步".to_string(),
+            "priority".to_string(),
+            Vec::new(),
+        ),
+    };
+
+    let mut ordered_protos: Vec<String> = Vec::new();
+    if reorder_from_settings || existing_members.is_empty() {
+        ordered_protos.extend(routing_order);
+    } else {
+        for m in &existing_members {
+            if let Some(pk) = ProtocolKind::from_str_loose(&m.protocol) {
+                let s = pk.as_str().to_string();
+                if !ordered_protos.contains(&s) {
+                    ordered_protos.push(s);
+                }
+            }
+        }
+        for p in routing_order {
+            if !ordered_protos.contains(&p) {
+                ordered_protos.push(p);
+            }
+        }
+    }
+
+    let members: Vec<RouteGroupMember> = ordered_protos
+        .into_iter()
+        .filter_map(|p| {
+            let pk = ProtocolKind::from_str_loose(&p)?;
+            let prev = existing_members
+                .iter()
+                .find(|m| ProtocolKind::from_str_loose(&m.protocol) == Some(pk));
+            let (tts_model, stt_model, voice) = member_defaults_from_settings(&map, pk);
+            Some(RouteGroupMember {
+                protocol: pk.as_str().to_string(),
+                tts_model,
+                stt_model,
+                voice,
+                instructions: prev.map(|m| m.instructions.clone()).unwrap_or_default(),
+                enabled: prev.map(|m| m.enabled).unwrap_or(true),
+            })
+        })
+        .collect();
+
+    let members_json = serde_json::to_string(&members)?;
+    let now = now_unix();
+    conn.execute(
+        "INSERT INTO route_groups (slug, name, description, strategy, fallback_enabled, members_json, is_default, enabled, updated_at)
+         VALUES ('default', ?1, ?2, ?3, ?4, ?5, 1, 1, ?6)
+         ON CONFLICT(slug) DO UPDATE SET
+           name = excluded.name,
+           description = excluded.description,
+           strategy = excluded.strategy,
+           fallback_enabled = excluded.fallback_enabled,
+           members_json = excluded.members_json,
+           is_default = 1,
+           enabled = 1,
+           updated_at = excluded.updated_at",
+        params![
+            name,
+            description,
+            strategy,
+            i64::from(fallback_enabled),
+            members_json,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn ensure_default_route_group(conn: &mut Connection) -> anyhow::Result<()> {
+    let tx = conn.transaction()?;
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT is_default FROM route_groups WHERE slug = 'default' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match exists {
+        None => {
+            sync_default_route_group_from_settings_conn(&tx, true)?;
+        }
+        Some(0) => {
+            tx.execute(
+                "UPDATE route_groups SET is_default = 1, enabled = 1 WHERE slug = 'default'",
+                [],
+            )?;
+        }
+        Some(_) => {}
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn build_model_specs(
+    presets: &[(&str, &'static str, &[&'static str], &str)],
+    default_tts: &str,
+    default_stt: &str,
+) -> Vec<ProviderModelSpec> {
+    let mut out: Vec<ProviderModelSpec> = presets
+        .iter()
+        .map(|(id, kind, caps, note)| {
+            let is_default = if *kind == "tts" {
+                id.eq_ignore_ascii_case(default_tts.trim())
+            } else {
+                id.eq_ignore_ascii_case(default_stt.trim())
+            };
+            ProviderModelSpec {
+                id: (*id).to_string(),
+                kind,
+                capabilities: caps.to_vec(),
+                is_default,
+                note: (*note).to_string(),
+            }
+        })
+        .collect();
+
+    if !default_tts.trim().is_empty() && !out.iter().any(|m| m.kind == "tts" && m.is_default) {
+        out.push(ProviderModelSpec {
+            id: default_tts.trim().to_string(),
+            kind: "tts",
+            capabilities: vec!["tts", "sse"],
+            is_default: true,
+            note: "当前默认 TTS 模型".to_string(),
+        });
+    }
+    if !default_stt.trim().is_empty() && !out.iter().any(|m| m.kind == "stt" && m.is_default) {
+        out.push(ProviderModelSpec {
+            id: default_stt.trim().to_string(),
+            kind: "stt",
+            capabilities: vec!["stt"],
+            is_default: true,
+            note: "当前默认 STT 模型".to_string(),
+        });
+    }
+    out
+}
+
+fn build_voice_specs(
+    presets: &[(&str, &str, &'static str, &str)],
+    default_voice: &str,
+) -> Vec<ProviderVoiceSpec> {
+    let mut out: Vec<ProviderVoiceSpec> = presets
+        .iter()
+        .map(|(id, label, gender, note)| ProviderVoiceSpec {
+            id: (*id).to_string(),
+            label: (*label).to_string(),
+            gender,
+            note: (*note).to_string(),
+            is_default: id.eq_ignore_ascii_case(default_voice.trim()),
+        })
+        .collect();
+
+    if !default_voice.trim().is_empty() && !out.iter().any(|v| v.is_default) {
+        out.push(ProviderVoiceSpec {
+            id: default_voice.trim().to_string(),
+            label: default_voice.trim().to_string(),
+            gender: "neutral",
+            note: "当前默认音色".to_string(),
+            is_default: true,
+        });
+    }
+    out
+}
+
+fn gemini_voice_meta(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "Aoede" => ("female", "柔和自然女声（默认）"),
+        "Kore" => ("female", "清晰明快女声"),
+        "Leda" => ("female", "温和叙事女声"),
+        "Zephyr" => ("female", "轻盈清亮女声"),
+        "Callirrhoe" => ("female", "温柔舒缓女声"),
+        "Autonoe" => ("female", "稳重知性女声"),
+        "Despina" => ("female", "亲切自然女声"),
+        "Erinome" => ("female", "清澈细腻女声"),
+        "Laomedeia" => ("female", "活力明朗女声"),
+        "Achernar" => ("female", "沉稳优雅女声"),
+        "Gacrux" => ("female", "端庄大气女声"),
+        "Pulcherrima" => ("female", "明亮表现力女声"),
+        "Achird" => ("female", "柔和陪伴女声"),
+        "Zubenelgenubi" => ("female", "平实自然女声"),
+        "Vindemiatrix" => ("female", "轻柔优雅女声"),
+        "Sadachbia" => ("female", "活泼灵动女声"),
+        "Sadaltager" => ("female", "知性播报女声"),
+        "Sulafat" => ("female", "温暖抒情女声"),
+        "Puck" => ("male", "活力青年男声"),
+        "Charon" => ("male", "低沉叙事男声"),
+        "Fenrir" => ("male", "浑厚有力男声"),
+        "Orus" => ("male", "沉稳磁性男声"),
+        "Enceladus" => ("male", "轻快明朗男声"),
+        "Iapetus" => ("male", "清晰标准男声"),
+        "Umbriel" => ("male", "温和舒缓男声"),
+        "Algieba" => ("male", "稳重播报男声"),
+        "Algenib" => ("male", "深沉质感男声"),
+        "Rasalgethi" => ("male", "自然对话男声"),
+        "Alnilam" => ("male", "坚定清晰男声"),
+        "Schedar" => ("male", "平衡自然男声"),
+        _ => ("neutral", "Gemini 官方预置音色"),
+    }
+}
+
+fn openai_voice_meta(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "alloy" => ("neutral", "均衡中性音色"),
+        "ash" => ("male", "清晰沉稳男声"),
+        "ballad" => ("male", "叙事抒情男声"),
+        "cedar" => ("male", "自然稳重男声"),
+        "coral" => ("female", "温暖自然女声（默认）"),
+        "echo" => ("male", "温和清晰男声"),
+        "fable" => ("neutral", "故事讲述音色"),
+        "marin" => ("female", "明亮现代女声"),
+        "nova" => ("female", "明快亲切女声"),
+        "onyx" => ("male", "低沉磁性男声"),
+        "sage" => ("female", "知性从容女声"),
+        "shimmer" => ("female", "轻盈柔和女声"),
+        "verse" => ("male", "富有表现力男声"),
+        _ => ("neutral", "OpenAI 官方预置音色"),
+    }
+}
+
+fn mimo_voice_meta(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "mimo_default" => ("neutral", "MiMo 默认音色"),
+        "冰糖" => ("female", "甜美清亮中文女声（默认）"),
+        "茉莉" => ("female", "温柔细腻中文女声"),
+        "苏打" => ("neutral", "轻快活力音色"),
+        "白桦" => ("male", "沉稳清晰中文男声"),
+        "Mia" => ("female", "自然英文女声"),
+        "Chloe" => ("female", "知性英文女声"),
+        "Milo" => ("male", "明朗英文男声"),
+        "Dean" => ("male", "稳重英文男声"),
+        _ => ("neutral", "Xiaomi MiMo 官方预置音色"),
+    }
+}
+
+fn build_provider_summary_item(
+    proto: ProtocolKind,
+    cfg: &RuntimeConfig,
+    all_channels: &[AdminChannelView],
+    current_month: &str,
+) -> ProviderSummaryItem {
+    let proto_str = proto.as_str();
+    let (label, short, api_base, tts_model, stt_model, default_voice) = match proto {
+        ProtocolKind::Gemini => (
+            "Google Gemini",
+            "GEM",
+            cfg.gemini_api_base.clone(),
+            cfg.gemini_tts_model.clone(),
+            cfg.gemini_stt_model.clone(),
+            cfg.gemini_default_voice.clone(),
+        ),
+        ProtocolKind::OpenAi => (
+            "OpenAI",
+            "OAI",
+            cfg.openai_api_base.clone(),
+            cfg.openai_tts_model.clone(),
+            cfg.openai_stt_model.clone(),
+            cfg.openai_default_voice.clone(),
+        ),
+        ProtocolKind::MiniMax => (
+            "MiniMax",
+            "MM",
+            cfg.minimax_api_base.clone(),
+            cfg.minimax_tts_model.clone(),
+            cfg.minimax_stt_model.clone(),
+            cfg.minimax_default_voice.clone(),
+        ),
+        ProtocolKind::XiaomiMimo => (
+            "Xiaomi MiMo",
+            "MIMO",
+            cfg.xiaomi_mimo_api_base.clone(),
+            cfg.xiaomi_mimo_tts_model.clone(),
+            cfg.xiaomi_mimo_stt_model.clone(),
+            cfg.xiaomi_mimo_default_voice.clone(),
+        ),
+    };
+
+    let chs: Vec<&AdminChannelView> = all_channels
+        .iter()
+        .filter(|c| c.protocol == proto_str)
+        .collect();
+    let spent_usd = round_usd(chs.iter().map(|c| c.spent_usd).sum());
+    let limit_usd = round_usd(chs.iter().filter(|c| c.enabled).map(|c| c.monthly_limit_usd).sum());
+    let remaining_usd = round_usd(
+        chs.iter()
+            .filter(|c| c.enabled && c.monthly_limit_usd > 0.0)
+            .map(|c| c.remaining_usd)
+            .sum(),
+    );
+    let requests: u64 = chs.iter().map(|c| c.requests).sum();
+    let active_channels = chs.iter().filter(|c| c.enabled && !c.exhausted).count();
+    let total_channels = chs.len();
+
+    let (models, voices) = match proto {
+        ProtocolKind::Gemini => {
+            let model_presets: &[(&str, &'static str, &[&'static str], &str)] = &[
+                ("gemini-3.8-flash-tts", "tts", &["tts", "sse"], "Gemini 3.8 Flash TTS（低延迟高性价比）"),
+                ("gemini-3.8-flash-lite-tts", "tts", &["tts", "sse"], "Gemini 3.8 Flash-Lite TTS（极速轻量）"),
+                ("gemini-2.5-flash-preview-tts", "tts", &["tts", "sse"], "Gemini 2.5 Flash Preview TTS"),
+                ("gemini-2.5-pro-preview-tts", "tts", &["tts", "sse"], "Gemini 2.5 Pro Preview TTS（高表现力）"),
+                ("gemini-3.8-flash", "stt", &["stt"], "Gemini 3.8 Flash 语音理解转写"),
+                ("gemini-2.5-flash", "stt", &["stt"], "Gemini 2.5 Flash 语音理解转写"),
+            ];
+            let voice_rows: Vec<(&str, &str, &'static str, &str)> = crate::gemini::GEMINI_PREBUILT_VOICES
+                .iter()
+                .map(|&id| {
+                    let (gender, note) = gemini_voice_meta(id);
+                    (id, id, gender, note)
+                })
+                .collect();
+            (
+                build_model_specs(model_presets, &tts_model, &stt_model),
+                build_voice_specs(&voice_rows, &default_voice),
+            )
+        }
+        ProtocolKind::OpenAi => {
+            let model_presets: &[(&str, &'static str, &[&'static str], &str)] = &[
+                ("gpt-4o-mini-tts", "tts", &["tts", "sse"], "支持 instructions 语气指令与 SSE 流式"),
+                ("tts-1-hd", "tts", &["tts", "sse"], "OpenAI 高清语音合成"),
+                ("gpt-transcribe", "stt", &["stt"], "OpenAI 通用高精度语音转写"),
+                ("gpt-4o-mini-transcribe", "stt", &["stt"], "OpenAI 轻量快速语音转写"),
+                ("gpt-4o-transcribe", "stt", &["stt"], "OpenAI GPT-4o 旗舰语音转写"),
+            ];
+            let voice_rows: Vec<(&str, &str, &'static str, &str)> = crate::openai_upstream::OPENAI_PREBUILT_VOICES
+                .iter()
+                .map(|&id| {
+                    let (gender, note) = openai_voice_meta(id);
+                    (id, id, gender, note)
+                })
+                .collect();
+            (
+                build_model_specs(model_presets, &tts_model, &stt_model),
+                build_voice_specs(&voice_rows, &default_voice),
+            )
+        }
+        ProtocolKind::MiniMax => {
+            let model_presets: &[(&str, &'static str, &[&'static str], &str)] = &[
+                ("speech-2.8-turbo", "tts", &["tts", "sse"], "MiniMax Speech 2.8 Turbo（低延迟流式）"),
+                ("speech-2.8-hd", "tts", &["tts", "sse"], "MiniMax Speech 2.8 HD（高保真音质）"),
+                ("asr-1.0", "stt", &["stt"], "MiniMax ASR 1.0 语音识别"),
+            ];
+            let voice_presets: &[(&str, &str, &'static str, &str)] = &[
+                ("female-shaonv", "少女音色", "female", "清甜自然少女声（默认）"),
+                ("female-yujie", "御姐音色", "female", "成熟知性御姐声"),
+                ("female-chengshu", "成熟女声", "female", "稳重端庄女声"),
+                ("female-tianmei", "甜美女声", "female", "温柔甜美亲切女声"),
+                ("male-qn-qingse", "青涩男声", "male", "清朗青年男声"),
+                ("male-qn-jingying", "精英男声", "male", "干练磁性商务男声"),
+                ("audiobook_female_1", "有声书女声", "female", "长文本叙事有声书女声"),
+                ("audiobook_male_1", "有声书男声", "male", "长文本叙事有声书男声"),
+            ];
+            (
+                build_model_specs(model_presets, &tts_model, &stt_model),
+                build_voice_specs(voice_presets, &default_voice),
+            )
+        }
+        ProtocolKind::XiaomiMimo => {
+            let model_presets: &[(&str, &'static str, &[&'static str], &str)] = &[
+                ("mimo-v2.5-tts", "tts", &["tts", "sse"], "小米 MiMo v2.5 TTS（支持 SSE 与语气指令）"),
+                ("mimo-v2.5-tts-voicedesign", "tts", &["tts", "sse"], "小米 MiMo 自由音色设计模型"),
+                ("mimo-v2.6-pro", "stt", &["stt"], "小米 MiMo v2.6 Pro 多模态语音理解"),
+            ];
+            let voice_rows: Vec<(&str, &str, &'static str, &str)> = crate::providers::xiaomi_mimo::MIMO_VOICES
+                .iter()
+                .map(|&id| {
+                    let (gender, note) = mimo_voice_meta(id);
+                    (id, id, gender, note)
+                })
+                .collect();
+            (
+                build_model_specs(model_presets, &tts_model, &stt_model),
+                build_voice_specs(&voice_rows, &default_voice),
+            )
+        }
+    };
+
+    ProviderSummaryItem {
+        protocol: proto_str.to_string(),
+        label,
+        short,
+        api_base,
+        tts_model,
+        stt_model,
+        default_voice,
+        month: current_month.to_string(),
+        spent_usd,
+        limit_usd,
+        remaining_usd,
+        requests,
+        active_channels,
+        total_channels,
+        models,
+        voices,
+    }
 }
 
 fn normalize_capabilities(raw: &str) -> String {
@@ -3101,6 +4058,18 @@ CREATE TABLE IF NOT EXISTS token_daily_usage (
     PRIMARY KEY (day, token_id),
     FOREIGN KEY (token_id) REFERENCES gateway_tokens(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS route_groups (
+    slug TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    strategy TEXT NOT NULL DEFAULT 'priority',
+    fallback_enabled INTEGER NOT NULL DEFAULT 1,
+    members_json TEXT NOT NULL DEFAULT '[]',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+);
 "#;
 
 #[cfg(test)]
@@ -3490,5 +4459,299 @@ mod tests {
 
         store.delete_gateway_token(tok_view.id).unwrap();
         assert!(store.list_gateway_tokens().unwrap().is_empty());
+    }
+
+    #[test]
+    fn route_groups_bidirectional_sync_resolution_and_quota_ranking() {
+        let store = Store::open_in_memory(sample_seed(None)).unwrap();
+
+        // 1. Built-in default route group is auto-created from settings
+        let groups = store.list_route_groups();
+        assert_eq!(groups.len(), 1);
+        let def = &groups[0];
+        assert_eq!(def.slug, "default");
+        assert_eq!(def.name, "默认路由组");
+        assert!(def.is_default);
+        assert!(def.enabled);
+        assert_eq!(def.strategy, "priority");
+        assert!(def.fallback_enabled);
+        assert_eq!(
+            def.members.iter().map(|m| m.protocol.as_str()).collect::<Vec<_>>(),
+            vec!["gemini", "minimax", "openai", "xiaomi_mimo"]
+        );
+
+        // 2. Updating default route group syncs order, fallback_enabled, and protocol defaults -> settings
+        let updated_def = store
+            .upsert_route_group(RouteGroupInput {
+                slug: "default".into(),
+                name: "默认路由组".into(),
+                description: "synced".into(),
+                strategy: "quota_first".into(),
+                fallback_enabled: false,
+                members: vec![
+                    RouteGroupMember {
+                        protocol: "openai".into(),
+                        tts_model: "tts-1-hd".into(),
+                        stt_model: "gpt-4o-transcribe".into(),
+                        voice: "nova".into(),
+                        instructions: "warm".into(),
+                        enabled: true,
+                    },
+                    RouteGroupMember {
+                        protocol: "gemini".into(),
+                        tts_model: "gemini-2.5-pro-preview-tts".into(),
+                        stt_model: "".into(),
+                        voice: "Kore".into(),
+                        instructions: "".into(),
+                        enabled: true,
+                    },
+                ],
+                enabled: false, // forced true for default
+            })
+            .unwrap();
+        assert!(updated_def.is_default);
+        assert!(updated_def.enabled);
+        assert!(!updated_def.fallback_enabled);
+        assert_eq!(updated_def.members.len(), 4);
+
+        let cfg = store.runtime_config();
+        assert_eq!(
+            cfg.routing_order,
+            vec!["openai", "gemini", "minimax", "xiaomi_mimo"]
+        );
+        assert!(!cfg.fallback_enabled);
+        assert_eq!(cfg.openai_tts_model, "tts-1-hd");
+        assert_eq!(cfg.openai_stt_model, "gpt-4o-transcribe");
+        assert_eq!(cfg.openai_default_voice, "nova");
+        assert_eq!(cfg.gemini_tts_model, "gemini-2.5-pro-preview-tts");
+        assert_eq!(cfg.gemini_default_voice, "Kore");
+
+        // 3. Updating settings syncs back -> default route group while preserving strategy & instructions
+        store
+            .update_settings(SettingsPatch {
+                routing_order: Some(vec![
+                    "minimax".into(),
+                    "openai".into(),
+                    "gemini".into(),
+                    "xiaomi_mimo".into(),
+                ]),
+                fallback_enabled: Some(true),
+                minimax_tts_model: Some("speech-2.8-hd".into()),
+                minimax_default_voice: Some("female-yujie".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let def_after = store.resolve_route_group(Some("default")).unwrap();
+        assert_eq!(def_after.strategy, "quota_first");
+        assert!(def_after.fallback_enabled);
+        assert_eq!(
+            def_after
+                .members
+                .iter()
+                .map(|m| m.protocol.as_str())
+                .collect::<Vec<_>>(),
+            vec!["minimax", "openai", "gemini", "xiaomi_mimo"]
+        );
+        assert_eq!(def_after.members[0].tts_model, "speech-2.8-hd");
+        assert_eq!(def_after.members[0].voice, "female-yujie");
+        assert_eq!(def_after.members[1].instructions, "warm");
+
+        // 4. Cannot delete built-in default route group
+        let del_def = store.delete_route_group("default");
+        assert!(matches!(del_def, Err(StoreError::Validation(_))));
+
+        // 5. Custom route group resolution (case-insensitive & optional group/ prefix)
+        store
+            .upsert_route_group(RouteGroupInput {
+                slug: "podcast-hd".into(),
+                name: "播客高保真".into(),
+                description: "".into(),
+                strategy: "priority".into(),
+                fallback_enabled: true,
+                members: vec![RouteGroupMember {
+                    protocol: "openai".into(),
+                    tts_model: "gpt-4o-mini-tts".into(),
+                    stt_model: "gpt-4o-transcribe".into(),
+                    voice: "sage".into(),
+                    instructions: "calm host".into(),
+                    enabled: true,
+                }],
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(
+            store.resolve_route_group(Some("PODCAST-HD")).unwrap().slug,
+            "podcast-hd"
+        );
+        assert_eq!(
+            store
+                .resolve_route_group(Some("group/podcast-hd"))
+                .unwrap()
+                .slug,
+            "podcast-hd"
+        );
+        assert!(store.resolve_route_group(Some("tts-1")).is_none());
+        assert!(store.resolve_route_group(None).is_none());
+
+        // Group created with group/ prefix also resolves without prefix
+        store
+            .upsert_route_group(RouteGroupInput {
+                slug: "group/prefixed-slug".into(),
+                name: "带前缀组".into(),
+                description: "".into(),
+                strategy: "priority".into(),
+                fallback_enabled: true,
+                members: vec![RouteGroupMember {
+                    protocol: "gemini".into(),
+                    tts_model: "".into(),
+                    stt_model: "".into(),
+                    voice: "".into(),
+                    instructions: "".into(),
+                    enabled: true,
+                }],
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_route_group(Some("prefixed-slug"))
+                .unwrap()
+                .slug,
+            "group/prefixed-slug"
+        );
+        assert_eq!(
+            store
+                .resolve_route_group(Some("group/prefixed-slug"))
+                .unwrap()
+                .slug,
+            "group/prefixed-slug"
+        );
+
+        // Disabled custom group does not resolve
+        store
+            .upsert_route_group(RouteGroupInput {
+                slug: "podcast-hd".into(),
+                name: "播客高保真".into(),
+                description: "".into(),
+                strategy: "priority".into(),
+                fallback_enabled: true,
+                members: vec![RouteGroupMember {
+                    protocol: "openai".into(),
+                    tts_model: "".into(),
+                    stt_model: "".into(),
+                    voice: "".into(),
+                    instructions: "".into(),
+                    enabled: true,
+                }],
+                enabled: false,
+            })
+            .unwrap();
+        assert!(store.resolve_route_group(Some("podcast-hd")).is_none());
+        store.delete_route_group("podcast-hd").unwrap();
+    }
+
+    #[test]
+    fn provider_summary_models_voices_and_isolated_ledger_reset() {
+        let store = Store::open_in_memory(sample_seed(None)).unwrap();
+        let (_, current_month) = utc_year_month(SystemTime::now());
+
+        let oai_ch = store
+            .create_channel(ChannelInput {
+                name: "oai-main".into(),
+                protocol: "openai".into(),
+                api_key: "sk-oai-123".into(),
+                monthly_limit_usd: 20.0,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let gem_channels = store
+            .list_channels_with_usage()
+            .into_iter()
+            .filter(|c| c.protocol == "gemini")
+            .collect::<Vec<_>>();
+        let gem_id = gem_channels[0].id;
+
+        store.record_channel_spend(&current_month, gem_id, 4.5, 100, 200);
+        store.record_channel_spend(&current_month, oai_ch.id, 3.0, 50, 80);
+
+        // Also seed legacy tables to confirm per-provider reset clears only matching legacy table
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT OR REPLACE INTO monthly_usage (month, key_name, spent_usd, requests, input_tokens, output_tokens, exhausted)
+                 VALUES (?1, 'ultra', 4.5, 1, 100, 200, 0)",
+                [&current_month],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO openai_monthly_usage (month, key_name, spent_usd, requests, input_tokens, output_tokens, exhausted)
+                 VALUES (?1, 'oai-main', 3.0, 1, 50, 80, 0)",
+                [&current_month],
+            )
+            .unwrap();
+        }
+
+        let (month, _year, providers) = store.providers_summary();
+        assert_eq!(month, current_month);
+        assert_eq!(providers.len(), 4);
+
+        let gem = providers.iter().find(|p| p.protocol == "gemini").unwrap();
+        assert_eq!(gem.voices.len(), crate::gemini::GEMINI_PREBUILT_VOICES.len());
+        assert!(gem.voices.iter().any(|v| v.id == "Aoede" && v.is_default));
+        assert!(gem.models.iter().any(|m| m.id == "gemini-3.8-flash-tts" && m.is_default));
+        assert!((gem.spent_usd - 4.5).abs() < 1e-6);
+
+        let oai = providers.iter().find(|p| p.protocol == "openai").unwrap();
+        assert_eq!(
+            oai.voices.len(),
+            crate::openai_upstream::OPENAI_PREBUILT_VOICES.len()
+        );
+        assert!(oai.voices.iter().any(|v| v.id == "coral" && v.is_default));
+        assert!((oai.spent_usd - 3.0).abs() < 1e-6);
+
+        let mm = providers.iter().find(|p| p.protocol == "minimax").unwrap();
+        assert_eq!(mm.voices.len(), 8);
+        assert!(mm.voices.iter().any(|v| v.id == "female-shaonv" && v.is_default));
+        assert!(mm.models.iter().any(|m| m.id == "speech-2.8-turbo" && m.is_default));
+        assert!(mm.models.iter().any(|m| m.id == "speech-2.8-hd"));
+        assert!(mm.models.iter().any(|m| m.id == "asr-1.0" && m.is_default));
+
+        let mimo = providers.iter().find(|p| p.protocol == "xiaomi_mimo").unwrap();
+        assert_eq!(mimo.voices.len(), crate::providers::xiaomi_mimo::MIMO_VOICES.len());
+        assert!(mimo.voices.iter().any(|v| v.id == "冰糖" && v.is_default));
+
+        // Reset ONLY openai ledger -> gemini stays intact in both channel_monthly_usage & monthly_usage!
+        let (reset_proto, reset_month) = store.reset_provider_month_ledger("openai").unwrap();
+        assert_eq!(reset_proto, "openai");
+        assert_eq!(reset_month, current_month);
+
+        let (_, _, after) = store.providers_summary();
+        let gem_after = after.iter().find(|p| p.protocol == "gemini").unwrap();
+        let oai_after = after.iter().find(|p| p.protocol == "openai").unwrap();
+        assert!((gem_after.spent_usd - 4.5).abs() < 1e-6);
+        assert_eq!(gem_after.requests, 1);
+        assert!((oai_after.spent_usd - 0.0).abs() < 1e-6);
+        assert_eq!(oai_after.requests, 0);
+
+        {
+            let conn = store.lock();
+            let gem_legacy: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM monthly_usage WHERE month = ?1",
+                    [&current_month],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let oai_legacy: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM openai_monthly_usage WHERE month = ?1",
+                    [&current_month],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(gem_legacy, 1);
+            assert_eq!(oai_legacy, 0);
+        }
     }
 }

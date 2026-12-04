@@ -33,6 +33,68 @@ export interface ModelAliasItem {
   updated_at: number;
 }
 
+export interface RouteGroupMember {
+  protocol: ProtocolKind;
+  tts_model: string;
+  stt_model: string;
+  voice: string;
+  instructions: string;
+  enabled: boolean;
+}
+
+export interface RouteGroupItem {
+  slug: string;
+  name: string;
+  description: string;
+  strategy: "priority" | "quota_first";
+  fallback_enabled: boolean;
+  members: RouteGroupMember[];
+  is_default: boolean;
+  enabled: boolean;
+  updated_at: number;
+}
+
+export interface ProviderModelSpec {
+  id: string;
+  kind: "tts" | "stt";
+  capabilities: string[];
+  is_default: boolean;
+  note: string;
+}
+
+export interface ProviderVoiceSpec {
+  id: string;
+  label: string;
+  gender: string;
+  note: string;
+  is_default: boolean;
+}
+
+export interface ProviderSummaryItem {
+  protocol: ProtocolKind;
+  label: string;
+  short: string;
+  api_base: string;
+  tts_model: string;
+  stt_model: string;
+  default_voice: string;
+  month: string;
+  spent_usd: number;
+  limit_usd: number;
+  remaining_usd: number;
+  requests: number;
+  active_channels: number;
+  total_channels: number;
+  models: ProviderModelSpec[];
+  voices: ProviderVoiceSpec[];
+}
+
+export interface ProvidersSummaryResponse {
+  month: string;
+  pricing_year: number;
+  providers: ProviderSummaryItem[];
+}
+
 export interface GeminiKeyItem {
   id: number;
   name: string;
@@ -509,6 +571,35 @@ export const api = {
     requestJson<{ ok: boolean }>(`/api/admin/aliases/${encodeURIComponent(alias)}`, {
       method: "DELETE",
     }),
+
+  listRouteGroups: () =>
+    requestJson<{ groups: RouteGroupItem[] }>("/api/admin/route-groups"),
+  upsertRouteGroup: (payload: {
+    slug: string;
+    name: string;
+    description?: string;
+    strategy: "priority" | "quota_first";
+    fallback_enabled: boolean;
+    members: RouteGroupMember[];
+    enabled: boolean;
+  }) =>
+    requestJson<{ group: RouteGroupItem }>("/api/admin/route-groups", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteRouteGroup: (slug: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/admin/route-groups/${encodeURIComponent(slug)}`,
+      { method: "DELETE" },
+    ),
+
+  providersSummary: () =>
+    requestJson<ProvidersSummaryResponse>("/api/admin/providers/summary"),
+  resetProviderLedger: (protocol: ProtocolKind) =>
+    requestJson<{ ok: boolean; protocol: string; month: string }>(
+      `/api/admin/providers/${encodeURIComponent(protocol)}/reset-ledger`,
+      { method: "POST" },
+    ),
 
   gatewayInfo: () => requestJson<GatewayInfoData>("/api/admin/gateway"),
   listTokens: () => requestJson<{ tokens: GatewayTokenItem[] }>("/api/admin/tokens"),

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::gemini::{content_type_for, UsageCharge};
 
-const OPENAI_PREBUILT_VOICES: &[&str] = &[
+pub const OPENAI_PREBUILT_VOICES: &[&str] = &[
     "alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage",
     "shimmer", "verse",
 ];

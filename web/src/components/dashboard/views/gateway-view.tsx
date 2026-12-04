@@ -26,17 +26,31 @@ import {
 } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
-import { api, type GatewayInfoData, type GatewayTokenItem } from "@/lib/api";
+import {
+  api,
+  type GatewayInfoData,
+  type GatewayTokenItem,
+  type ProviderSummaryItem,
+} from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { formatTs, formatUsd } from "../types";
 
 interface GatewayViewProps {
   data: GatewayInfoData;
+  providerSummaries?: ProviderSummaryItem[];
   onDataChanged: () => Promise<void>;
   notify: (status: "success" | "error" | "info", title: string, description?: string) => void;
 }
 
 type AddrMode = "lan" | "local" | "public";
+type CatalogProviderFilter =
+  | "all"
+  | "gemini"
+  | "openai"
+  | "minimax"
+  | "xiaomi_mimo"
+  | "group_alias";
+type CatalogSubTab = "models" | "voices";
 
 const PROTOCOL_BADGE: Record<string, { short: string; label: string }> = {
   "voice-gateway": { short: "AUTO", label: "通用路由" },
@@ -44,7 +58,23 @@ const PROTOCOL_BADGE: Record<string, { short: string; label: string }> = {
   gemini: { short: "GEM", label: "Gemini" },
   minimax: { short: "MM", label: "MiniMax" },
   xiaomi_mimo: { short: "MiMo", label: "小米 MiMo" },
+  group: { short: "GROUP", label: "路由组" },
   alias: { short: "ALIAS", label: "自定义别名" },
+};
+
+const CATALOG_PROVIDER_FILTERS: { id: CatalogProviderFilter; label: string }[] = [
+  { id: "all", label: "全部" },
+  { id: "gemini", label: "Gemini" },
+  { id: "openai", label: "OpenAI" },
+  { id: "minimax", label: "MiniMax" },
+  { id: "xiaomi_mimo", label: "小米 MiMo" },
+  { id: "group_alias", label: "路由组 & 别名" },
+];
+
+const GENDER_LABELS: Record<string, string> = {
+  female: "女声",
+  male: "男声",
+  neutral: "中性",
 };
 
 function formatCompactTokens(n: number): string {
@@ -59,7 +89,12 @@ function formatUsageSegment(label: string, reqs: number, toks: number, usd: numb
   return `${label} ${reqs} 次 · ${formatCompactTokens(toks)} tok · ${formatUsd(usd, 4)}`;
 }
 
-export function GatewayView({ data, onDataChanged, notify }: GatewayViewProps) {
+export function GatewayView({
+  data,
+  providerSummaries = [],
+  onDataChanged,
+  notify,
+}: GatewayViewProps) {
   const [originHost, setOriginHost] = useState("192.168.2.27");
   const [effectivePort, setEffectivePort] = useState(data.listen_port);
   const [addrMode, setAddrMode] = useState<AddrMode>("lan");
@@ -85,7 +120,9 @@ export function GatewayView({ data, onDataChanged, notify }: GatewayViewProps) {
   const [snippetTokenId, setSnippetTokenId] = useState<string>("__env__");
   const [snippetSecret, setSnippetSecret] = useState<string>("$GATEWAY_API_KEY");
 
-  // Models filter
+  // Models & voices filter
+  const [catalogTab, setCatalogTab] = useState<CatalogSubTab>("models");
+  const [providerFilter, setProviderFilter] = useState<CatalogProviderFilter>("all");
   const [modelQuery, setModelQuery] = useState("");
 
   useEffect(() => {
@@ -246,18 +283,78 @@ export function GatewayView({ data, onDataChanged, notify }: GatewayViewProps) {
     }
   };
 
+  const defaultModelKeys = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of providerSummaries) {
+      if (p.tts_model) set.add(`${p.protocol}:${p.tts_model}`);
+      if (p.stt_model) set.add(`${p.protocol}:${p.stt_model}`);
+      for (const m of p.models) {
+        if (m.is_default) set.add(`${p.protocol}:${m.id}`);
+      }
+    }
+    return set;
+  }, [providerSummaries]);
+
   const filteredModels = useMemo(() => {
     const q = modelQuery.trim().toLowerCase();
-    if (!q) return data.models;
-    return data.models.filter(
-      (m) =>
+    return data.models.filter((m) => {
+      if (providerFilter === "group_alias") {
+        if (
+          m.protocol !== "group" &&
+          m.protocol !== "alias" &&
+          m.protocol !== "voice-gateway"
+        ) {
+          return false;
+        }
+      } else if (providerFilter !== "all" && m.protocol !== providerFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         m.id.toLowerCase().includes(q) ||
         m.protocol.toLowerCase().includes(q) ||
-        m.note.toLowerCase().includes(q),
-    );
-  }, [data.models, modelQuery]);
+        m.note.toLowerCase().includes(q) ||
+        m.alias_target.toLowerCase().includes(q)
+      );
+    });
+  }, [data.models, providerFilter, modelQuery]);
+
+  const allVoices = useMemo(
+    () =>
+      providerSummaries.flatMap((p) =>
+        p.voices.map((v) => ({
+          ...v,
+          protocol: p.protocol,
+          providerShort: p.short,
+          providerLabel: p.label,
+        })),
+      ),
+    [providerSummaries],
+  );
+
+  const filteredVoices = useMemo(() => {
+    const q = modelQuery.trim().toLowerCase();
+    return allVoices.filter((v) => {
+      if (providerFilter === "group_alias") return false;
+      if (providerFilter !== "all" && v.protocol !== providerFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const genderLabel = GENDER_LABELS[v.gender] ?? v.gender;
+      return (
+        v.id.toLowerCase().includes(q) ||
+        v.label.toLowerCase().includes(q) ||
+        v.note.toLowerCase().includes(q) ||
+        v.protocol.toLowerCase().includes(q) ||
+        v.providerShort.toLowerCase().includes(q) ||
+        v.providerLabel.toLowerCase().includes(q) ||
+        genderLabel.toLowerCase().includes(q)
+      );
+    });
+  }, [allVoices, providerFilter, modelQuery]);
 
   const allModelIdsText = filteredModels.map((m) => m.id).join("\n");
+  const allVoiceIdsText = filteredVoices.map((v) => v.id).join("\n");
 
   const curlOpenAiTts = `curl -sS -X POST ${activeBase}/v1/audio/speech \\
   -H "Authorization: Bearer ${snippetSecret}" \\
@@ -925,20 +1022,38 @@ export function GatewayView({ data, onDataChanged, notify }: GatewayViewProps) {
         </Tabs>
       </section>
 
-      {/* Section 4: Exposed Models Catalog */}
+      {/* Section 4: Exposed Models & Prebuilt Voices Catalog */}
       <section className="rounded-[10px] border border-border bg-card p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-foreground">可用模型</h2>
-            <span className="mono text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground tabular">
-              {filteredModels.length}
-            </span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-foreground">可用模型与指定音色</h2>
+              <span className="mono text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground tabular">
+                {catalogTab === "models" ? filteredModels.length : filteredVoices.length}
+              </span>
+            </div>
+
+            <Tabs
+              value={catalogTab}
+              onValueChange={(v) => setCatalogTab(v as CatalogSubTab)}
+              variant="segment"
+              sound={false}
+            >
+              <TabsList className="h-7">
+                <TabsTrigger value="models" className="text-xs px-2.5 py-0.5">
+                  可用模型 ({filteredModels.length})
+                </TabsTrigger>
+                <TabsTrigger value="voices" className="text-xs px-2.5 py-0.5">
+                  指定音色 ({filteredVoices.length})
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <div className="w-48 sm:w-56">
               <Input
-                placeholder="查找模型…"
+                placeholder={catalogTab === "models" ? "查找模型…" : "查找音色 ID / 风格…"}
                 value={modelQuery}
                 onChange={setModelQuery}
                 classNames={{
@@ -948,59 +1063,154 @@ export function GatewayView({ data, onDataChanged, notify }: GatewayViewProps) {
               />
             </div>
             <CopyButton
-              value={allModelIdsText}
+              value={catalogTab === "models" ? allModelIdsText : allVoiceIdsText}
               showLabel
               sound={false}
-              labels={{ copy: "复制全部 ID", copied: "已复制全部" }}
+              labels={{
+                copy: catalogTab === "models" ? "复制全部 ID" : "复制全部音色 ID",
+                copied: "已复制全部",
+              }}
               className="h-7 px-2.5 rounded-[7px] text-xs"
             />
           </div>
         </div>
 
-        {filteredModels.length === 0 ? (
+        {/* Provider Filter Bar */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {CATALOG_PROVIDER_FILTERS.map((f) => {
+            const active = providerFilter === f.id;
+            return (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setProviderFilter(f.id)}
+                className={cn(
+                  "h-7 px-2.5 rounded-[7px] border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap",
+                  active
+                    ? "bg-foreground text-background border-foreground"
+                    : "bg-background text-muted-foreground border-border hover:text-foreground hover:bg-muted/50",
+                )}
+              >
+                {f.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {catalogTab === "models" ? (
+          filteredModels.length === 0 ? (
+            <div className="rounded-[8px] border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
+              {modelQuery.trim()
+                ? `没有匹配「${modelQuery}」的模型。`
+                : "当前筛选条件下暂无可用模型。"}
+            </div>
+          ) : (
+            <div className="rounded-[8px] border border-border bg-background divide-y divide-border">
+              {filteredModels.map((m) => {
+                const badge = PROTOCOL_BADGE[m.protocol] ?? {
+                  short: m.protocol.toUpperCase(),
+                  label: m.protocol,
+                };
+                const isDefault = defaultModelKeys.has(`${m.protocol}:${m.id}`);
+                return (
+                  <div
+                    key={m.id}
+                    className="px-3.5 py-2.5 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="mono text-[10px] px-1.5 py-0.5 rounded bg-muted text-foreground font-medium shrink-0">
+                        {badge.short}
+                      </span>
+                      <span className="mono text-xs font-medium text-foreground truncate">
+                        {m.id}
+                      </span>
+                      {isDefault ? (
+                        <AnimatedBadge size="sm" status="success">
+                          默认
+                        </AnimatedBadge>
+                      ) : null}
+                      <div className="flex items-center gap-1 shrink-0">
+                        {m.capabilities.map((cap) => (
+                          <span
+                            key={cap}
+                            className="mono uppercase text-[10px] px-1 py-0.5 rounded border border-border text-muted-foreground"
+                          >
+                            {cap}
+                          </span>
+                        ))}
+                      </div>
+                      {m.note ? (
+                        <span className="text-xs text-muted-foreground truncate">
+                          {m.note}
+                        </span>
+                      ) : null}
+                    </div>
+
+                    <CopyButton
+                      value={m.id}
+                      sound={false}
+                      labels={{ copy: "复制模型 ID", copied: "已复制" }}
+                      className="h-7 px-2 rounded-[6px] text-xs shrink-0"
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : providerSummaries.length === 0 ? (
           <div className="rounded-[8px] border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
-            没有匹配「{modelQuery}」的模型。
+            暂无供应商音色目录数据。
+          </div>
+        ) : filteredVoices.length === 0 ? (
+          <div className="rounded-[8px] border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
+            {providerFilter === "group_alias"
+              ? "路由组与别名沿用各成员通道音色，请切换具体供应商查看指定音色。"
+              : modelQuery.trim()
+                ? `没有匹配「${modelQuery}」的音色。`
+                : "当前筛选条件下暂无指定音色。"}
           </div>
         ) : (
           <div className="rounded-[8px] border border-border bg-background divide-y divide-border">
-            {filteredModels.map((m) => {
-              const badge = PROTOCOL_BADGE[m.protocol] ?? {
-                short: m.protocol.toUpperCase(),
-                label: m.protocol,
-              };
+            {filteredVoices.map((v) => {
+              const genderLabel = GENDER_LABELS[v.gender] ?? v.gender;
               return (
                 <div
-                  key={m.id}
+                  key={`${v.protocol}:${v.id}`}
                   className="px-3.5 py-2.5 flex items-center justify-between gap-3"
                 >
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <span className="mono text-[10px] px-1.5 py-0.5 rounded bg-muted text-foreground font-medium shrink-0">
-                      {badge.short}
+                      {v.providerShort}
                     </span>
                     <span className="mono text-xs font-medium text-foreground truncate">
-                      {m.id}
+                      {v.id}
                     </span>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {m.capabilities.map((cap) => (
-                        <span
-                          key={cap}
-                          className="mono uppercase text-[10px] px-1 py-0.5 rounded border border-border text-muted-foreground"
-                        >
-                          {cap}
-                        </span>
-                      ))}
-                    </div>
-                    {m.note ? (
+                    {v.label && v.label !== v.id ? (
+                      <span className="text-xs text-foreground/80 shrink-0">
+                        {v.label}
+                      </span>
+                    ) : null}
+                    {genderLabel ? (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded border border-border text-muted-foreground shrink-0">
+                        {genderLabel}
+                      </span>
+                    ) : null}
+                    {v.is_default ? (
+                      <AnimatedBadge size="sm" status="success">
+                        默认
+                      </AnimatedBadge>
+                    ) : null}
+                    {v.note ? (
                       <span className="text-xs text-muted-foreground truncate">
-                        {m.note}
+                        {v.note}
                       </span>
                     ) : null}
                   </div>
 
                   <CopyButton
-                    value={m.id}
+                    value={v.id}
                     sound={false}
-                    labels={{ copy: "复制模型 ID", copied: "已复制" }}
+                    labels={{ copy: "复制音色 ID", copied: "已复制" }}
                     className="h-7 px-2 rounded-[6px] text-xs shrink-0"
                   />
                 </div>

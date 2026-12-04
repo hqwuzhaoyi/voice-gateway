@@ -90,7 +90,7 @@ export function AppShell({
     })),
     {
       id: "action-add-key",
-      label: "添加上游协议通道",
+      label: "添加供应商通道",
       group: "快捷操作",
       icon: KeyRound,
       onSelect: () => {
@@ -207,7 +207,7 @@ export function AppShell({
               !mobile && collapsed && "opacity-0 w-0 overflow-hidden",
             )}
           >
-            {activeKeys}/{totalKeys} Key 活跃 · {formatUptime(uptimeSecs)}
+            {activeKeys}/{totalKeys} 通道活跃 · {formatUptime(uptimeSecs)}
           </span>
         </div>
 

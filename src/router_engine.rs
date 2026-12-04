@@ -15,7 +15,9 @@ use crate::providers::{
     ProviderError,
 };
 use crate::quota::utc_year_month;
-use crate::store::{ChannelRecord, NewRequestLog, RuntimeConfig, Store};
+use crate::store::{
+    AdminRouteGroupView, ChannelRecord, NewRequestLog, RouteGroupMember, RuntimeConfig, Store,
+};
 use crate::AppState;
 
 pub struct TtsStreamSession {
@@ -31,6 +33,8 @@ struct RoutePlan {
     alias_protocol: Option<ProtocolKind>,
     alias_model: Option<String>,
     alias_voice: Option<String>,
+    group: Option<AdminRouteGroupView>,
+    apply_group_model_default: bool,
 }
 
 fn is_explicit_mimo_model(model: Option<&str>) -> bool {
@@ -67,10 +71,152 @@ fn is_explicit_gemini_model(model: Option<&str>) -> bool {
         .is_some_and(|m| m.to_ascii_lowercase().starts_with("gemini-"))
 }
 
+fn strip_group_prefix_loose(raw: &str) -> &str {
+    if raw.len() > 6 && raw[..6].eq_ignore_ascii_case("group/") {
+        raw[6..].trim()
+    } else {
+        raw
+    }
+}
+
+fn is_generic_or_group_model(requested_model: Option<&str>, group_slug: &str) -> bool {
+    let Some(raw) = requested_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if raw.eq_ignore_ascii_case("tts-1") || raw.eq_ignore_ascii_case("whisper-1") {
+        return true;
+    }
+    let raw_stripped = strip_group_prefix_loose(raw);
+    let slug_stripped = strip_group_prefix_loose(group_slug.trim());
+    raw.eq_ignore_ascii_case(group_slug.trim()) || raw_stripped.eq_ignore_ascii_case(slug_stripped)
+}
+
+fn plan_from_route_group(
+    store: &Store,
+    group: AdminRouteGroupView,
+    requested_model: Option<&str>,
+    capability: &str,
+    current_month: &str,
+) -> RoutePlan {
+    let mut enabled_members: Vec<(usize, ProtocolKind)> = group
+        .members
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.enabled)
+        .filter_map(|(idx, m)| ProtocolKind::from_str_loose(&m.protocol).map(|pk| (idx, pk)))
+        .collect();
+
+    if group.strategy == "quota_first" && enabled_members.len() > 1 {
+        let ratios = store.protocol_best_remaining_ratios(capability, current_month);
+        enabled_members.sort_by(|(idx_a, pa), (idx_b, pb)| {
+            let ra = ratios.get(pa).copied().unwrap_or(-1.0);
+            let rb = ratios.get(pb).copied().unwrap_or(-1.0);
+            rb.partial_cmp(&ra)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| idx_a.cmp(idx_b))
+        });
+    }
+
+    let mut protocols: Vec<ProtocolKind> = enabled_members.into_iter().map(|(_, p)| p).collect();
+    if !group.fallback_enabled {
+        protocols.truncate(1);
+    }
+    let apply_group_model_default = is_generic_or_group_model(requested_model, &group.slug);
+
+    RoutePlan {
+        protocols,
+        alias_protocol: None,
+        alias_model: None,
+        alias_voice: None,
+        group: Some(group),
+        apply_group_model_default,
+    }
+}
+
+fn group_member_for(
+    plan: &RoutePlan,
+    proto: ProtocolKind,
+) -> Option<&RouteGroupMember> {
+    plan.group.as_ref().and_then(|g| {
+        g.members
+            .iter()
+            .find(|m| m.enabled && ProtocolKind::from_str_loose(&m.protocol) == Some(proto))
+    })
+}
+
+fn tts_overrides_for_step<'a>(
+    plan: &'a RoutePlan,
+    proto: ProtocolKind,
+    ch: &ChannelRecord,
+    req: &CanonicalTtsRequest,
+) -> (Option<&'a str>, Option<&'a str>, Option<String>) {
+    if plan.alias_protocol == Some(proto) {
+        return (
+            plan.alias_model.as_deref(),
+            plan.alias_voice.as_deref(),
+            req.instructions.clone(),
+        );
+    }
+    let Some(member) = group_member_for(plan, proto) else {
+        return (None, None, req.instructions.clone());
+    };
+    let is_default_group = plan.group.as_ref().is_some_and(|g| g.is_default);
+    let override_model = if plan.apply_group_model_default
+        && !member.tts_model.trim().is_empty()
+        && (!is_default_group || ch.tts_model.trim().is_empty())
+    {
+        Some(member.tts_model.trim())
+    } else {
+        None
+    };
+    let client_has_voice = req.voice.as_deref().is_some_and(|v| !v.trim().is_empty());
+    let override_voice = if !client_has_voice
+        && !member.voice.trim().is_empty()
+        && (!is_default_group || ch.default_voice.trim().is_empty())
+    {
+        Some(member.voice.trim())
+    } else {
+        None
+    };
+    let client_has_instructions = req
+        .instructions
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let effective_instructions = if !client_has_instructions && !member.instructions.trim().is_empty()
+    {
+        Some(member.instructions.trim().to_string())
+    } else {
+        req.instructions.clone()
+    };
+    (override_model, override_voice, effective_instructions)
+}
+
+fn stt_override_model_for_step<'a>(
+    plan: &'a RoutePlan,
+    proto: ProtocolKind,
+    ch: &ChannelRecord,
+) -> Option<&'a str> {
+    if plan.alias_protocol == Some(proto) {
+        return plan.alias_model.as_deref();
+    }
+    let member = group_member_for(plan, proto)?;
+    let is_default_group = plan.group.as_ref().is_some_and(|g| g.is_default);
+    if plan.apply_group_model_default
+        && !member.stt_model.trim().is_empty()
+        && (!is_default_group || ch.stt_model.trim().is_empty())
+    {
+        Some(member.stt_model.trim())
+    } else {
+        None
+    }
+}
+
 fn resolve_route_plan(
     store: &Store,
     cfg: &RuntimeConfig,
     requested_model: Option<&str>,
+    capability: &str,
+    current_month: &str,
     force_protocol: Option<ProtocolKind>,
 ) -> RoutePlan {
     let order: Vec<ProtocolKind> = cfg
@@ -85,6 +231,8 @@ fn resolve_route_plan(
             alias_protocol: None,
             alias_model: None,
             alias_voice: None,
+            group: None,
+            apply_group_model_default: false,
         };
     }
 
@@ -107,8 +255,14 @@ fn resolve_route_plan(
                 } else {
                     Some(alias.target_voice)
                 },
+                group: None,
+                apply_group_model_default: false,
             };
         }
+    }
+
+    if let Some(group) = store.resolve_route_group(requested_model) {
+        return plan_from_route_group(store, group, requested_model, capability, current_month);
     }
 
     if is_explicit_mimo_model(requested_model) {
@@ -117,6 +271,8 @@ fn resolve_route_plan(
             alias_protocol: None,
             alias_model: None,
             alias_voice: None,
+            group: None,
+            apply_group_model_default: false,
         };
     }
     if is_explicit_minimax_model(requested_model) {
@@ -125,6 +281,8 @@ fn resolve_route_plan(
             alias_protocol: None,
             alias_model: None,
             alias_voice: None,
+            group: None,
+            apply_group_model_default: false,
         };
     }
     if is_explicit_openai_model(requested_model) {
@@ -133,6 +291,8 @@ fn resolve_route_plan(
             alias_protocol: None,
             alias_model: None,
             alias_voice: None,
+            group: None,
+            apply_group_model_default: false,
         };
     }
     if is_explicit_gemini_model(requested_model) {
@@ -149,7 +309,19 @@ fn resolve_route_plan(
             alias_protocol: None,
             alias_model: None,
             alias_voice: None,
+            group: None,
+            apply_group_model_default: false,
         };
+    }
+
+    if let Some(default_group) = store.resolve_route_group(Some("default")) {
+        return plan_from_route_group(
+            store,
+            default_group,
+            requested_model,
+            capability,
+            current_month,
+        );
     }
 
     let protocols = if cfg.fallback_enabled {
@@ -163,6 +335,8 @@ fn resolve_route_plan(
         alias_protocol: None,
         alias_model: None,
         alias_voice: None,
+        group: None,
+        apply_group_model_default: false,
     }
 }
 
@@ -233,9 +407,18 @@ pub(crate) async fn execute_canonical_tts(
             alias_protocol: None,
             alias_model: None,
             alias_voice: None,
+            group: None,
+            apply_group_model_default: false,
         }
     } else {
-        resolve_route_plan(&state.store, &cfg, req.requested_model.as_deref(), force_protocol)
+        resolve_route_plan(
+            &state.store,
+            &cfg,
+            req.requested_model.as_deref(),
+            "tts",
+            &current_month,
+            force_protocol,
+        )
     };
 
     tracing::info!(
@@ -270,7 +453,13 @@ pub(crate) async fn execute_canonical_tts(
             protocol: *proto,
             api_key: String::new(),
             api_base: String::new(),
-            tts_model: String::new(),
+            tts_model: if plan.apply_group_model_default {
+                group_member_for(&plan, *proto)
+                    .map(|m| m.tts_model.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
             stt_model: String::new(),
             default_voice: String::new(),
             capabilities: "tts".into(),
@@ -304,14 +493,12 @@ pub(crate) async fn execute_canonical_tts(
             continue;
         }
 
-        let (override_model, override_voice) = if plan.alias_protocol == Some(*proto) {
-            (plan.alias_model.as_deref(), plan.alias_voice.as_deref())
-        } else {
-            (None, None)
-        };
-
         let mut attempt_in_proto = false;
         for ch in candidates {
+            let (override_model, override_voice, step_instructions) =
+                tts_overrides_for_step(&plan, *proto, &ch, &req);
+            let mut step_req = req.clone();
+            step_req.instructions = step_instructions;
             attempt_in_proto = true;
             any_attempted = true;
             let step_start = Instant::now();
@@ -319,7 +506,7 @@ pub(crate) async fn execute_canonical_tts(
                 &state.http,
                 &ch,
                 &cfg,
-                &req,
+                &step_req,
                 utc_year,
                 override_model,
                 override_voice,
@@ -467,9 +654,18 @@ pub(crate) async fn execute_canonical_tts_stream(
             alias_protocol: None,
             alias_model: None,
             alias_voice: None,
+            group: None,
+            apply_group_model_default: false,
         }
     } else {
-        resolve_route_plan(&state.store, &cfg, req.requested_model.as_deref(), force_protocol)
+        resolve_route_plan(
+            &state.store,
+            &cfg,
+            req.requested_model.as_deref(),
+            "tts",
+            &current_month,
+            force_protocol,
+        )
     };
 
     let mut trace: Vec<Value> = vec![trace_step(
@@ -494,7 +690,13 @@ pub(crate) async fn execute_canonical_tts_stream(
             protocol: *proto,
             api_key: String::new(),
             api_base: String::new(),
-            tts_model: String::new(),
+            tts_model: if plan.apply_group_model_default {
+                group_member_for(&plan, *proto)
+                    .map(|m| m.tts_model.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
             stt_model: String::new(),
             default_voice: String::new(),
             capabilities: "tts".into(),
@@ -528,14 +730,12 @@ pub(crate) async fn execute_canonical_tts_stream(
             continue;
         }
 
-        let (override_model, override_voice) = if plan.alias_protocol == Some(*proto) {
-            (plan.alias_model.clone(), plan.alias_voice.clone())
-        } else {
-            (None, None)
-        };
-
         let mut attempt_in_proto = false;
         for ch in candidates {
+            let (ov_m_ref, ov_v_ref, step_instructions) =
+                tts_overrides_for_step(&plan, *proto, &ch, &req);
+            let override_model = ov_m_ref.map(ToString::to_string);
+            let override_voice = ov_v_ref.map(ToString::to_string);
             attempt_in_proto = true;
             any_attempted = true;
             let step_start = Instant::now();
@@ -543,7 +743,8 @@ pub(crate) async fn execute_canonical_tts_stream(
             let http = state.http.clone();
             let ch_clone = ch.clone();
             let cfg_clone = cfg.clone();
-            let req_clone = req.clone();
+            let mut req_clone = req.clone();
+            req_clone.instructions = step_instructions;
             let ov_m = override_model.clone();
             let ov_v = override_voice.clone();
             let resolved_model_hint = ov_m
@@ -675,7 +876,12 @@ pub(crate) async fn execute_canonical_tts_stream(
                     return Ok(TtsStreamSession {
                         provider: prov_label,
                         resolved_model: resolved_model_hint,
-                        resolved_voice: req.voice.clone().unwrap_or_else(|| ch.default_voice.clone()),
+                        resolved_voice: req
+                            .voice
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .or(override_voice)
+                            .unwrap_or_else(|| ch.default_voice.clone()),
                         fallback_used,
                         rx: rx_pub,
                     });
@@ -759,9 +965,18 @@ pub(crate) async fn execute_canonical_stt(
             alias_protocol: None,
             alias_model: None,
             alias_voice: None,
+            group: None,
+            apply_group_model_default: false,
         }
     } else {
-        resolve_route_plan(&state.store, &cfg, req.requested_model.as_deref(), force_protocol)
+        resolve_route_plan(
+            &state.store,
+            &cfg,
+            req.requested_model.as_deref(),
+            "stt",
+            &current_month,
+            force_protocol,
+        )
     };
 
     tracing::info!(
@@ -796,7 +1011,13 @@ pub(crate) async fn execute_canonical_stt(
             api_key: String::new(),
             api_base: String::new(),
             tts_model: String::new(),
-            stt_model: String::new(),
+            stt_model: if plan.apply_group_model_default {
+                group_member_for(&plan, *proto)
+                    .map(|m| m.stt_model.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
             default_voice: String::new(),
             capabilities: "stt".into(),
             monthly_limit_usd: 0.0,
@@ -829,14 +1050,9 @@ pub(crate) async fn execute_canonical_stt(
             continue;
         }
 
-        let override_model = if plan.alias_protocol == Some(*proto) {
-            plan.alias_model.as_deref()
-        } else {
-            None
-        };
-
         let mut attempt_in_proto = false;
         for ch in candidates {
+            let override_model = stt_override_model_for_step(&plan, *proto, &ch);
             attempt_in_proto = true;
             any_attempted = true;
             let step_start = Instant::now();

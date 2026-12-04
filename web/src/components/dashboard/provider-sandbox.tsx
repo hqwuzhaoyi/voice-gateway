@@ -1,0 +1,925 @@
+"use client";
+
+import { Mic, Play, Square, Upload, Volume2 } from "lucide-react";
+import { useMotionValue } from "motion/react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { VoiceNote } from "@/components/agents/voice-note";
+import { AnimatedBadge } from "@/components/motion/animated-badge";
+import { Button } from "@/components/motion/button/base";
+import { StatefulButton, type ButtonState } from "@/components/motion/button/stateful";
+import { Input } from "@/components/motion/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/motion/select";
+import {
+  api,
+  type AdminSettings,
+  type ChannelItem,
+  type ProviderModelSpec,
+  type ProviderSummaryItem,
+  type ProviderVoiceSpec,
+  type TestSttResult,
+  type TestTtsResult,
+} from "@/lib/api";
+import {
+  GEMINI_FEMALE_VOICES,
+  OPENAI_FEMALE_VOICES,
+  PROVIDER_META,
+  XIAOMI_MIMO_VOICES,
+  type ProtocolKind,
+  formatUsd,
+} from "./types";
+
+export const VOICE_GENDER_LABELS: Record<string, string> = {
+  female: "女声",
+  male: "男声",
+  neutral: "中性",
+};
+
+const FALLBACK_MODELS: Record<ProtocolKind, ProviderModelSpec[]> = {
+  gemini: [
+    {
+      id: "gemini-3.8-flash-tts",
+      kind: "tts",
+      capabilities: ["tts", "sse"],
+      is_default: true,
+      note: "Gemini 3.8 Flash TTS（低延迟高性价比）",
+    },
+    {
+      id: "gemini-3.8-flash-lite-tts",
+      kind: "tts",
+      capabilities: ["tts", "sse"],
+      is_default: false,
+      note: "Gemini 3.8 Flash-Lite TTS（极速轻量）",
+    },
+    {
+      id: "gemini-2.5-flash-preview-tts",
+      kind: "tts",
+      capabilities: ["tts", "sse"],
+      is_default: false,
+      note: "Gemini 2.5 Flash Preview TTS",
+    },
+    {
+      id: "gemini-2.5-pro-preview-tts",
+      kind: "tts",
+      capabilities: ["tts", "sse"],
+      is_default: false,
+      note: "Gemini 2.5 Pro Preview TTS（高表现力）",
+    },
+    {
+      id: "gemini-3.8-flash",
+      kind: "stt",
+      capabilities: ["stt"],
+      is_default: true,
+      note: "Gemini 3.8 Flash 语音理解转写",
+    },
+    {
+      id: "gemini-2.5-flash",
+      kind: "stt",
+      capabilities: ["stt"],
+      is_default: false,
+      note: "Gemini 2.5 Flash 语音理解转写",
+    },
+  ],
+  openai: [
+    {
+      id: "gpt-4o-mini-tts",
+      kind: "tts",
+      capabilities: ["tts", "sse"],
+      is_default: true,
+      note: "支持 instructions 语气指令与 SSE 流式",
+    },
+    {
+      id: "tts-1-hd",
+      kind: "tts",
+      capabilities: ["tts", "sse"],
+      is_default: false,
+      note: "OpenAI 高清语音合成",
+    },
+    {
+      id: "gpt-transcribe",
+      kind: "stt",
+      capabilities: ["stt"],
+      is_default: true,
+      note: "OpenAI 通用高精度语音转写",
+    },
+    {
+      id: "gpt-4o-mini-transcribe",
+      kind: "stt",
+      capabilities: ["stt"],
+      is_default: false,
+      note: "OpenAI 轻量快速语音转写",
+    },
+    {
+      id: "gpt-4o-transcribe",
+      kind: "stt",
+      capabilities: ["stt"],
+      is_default: false,
+      note: "OpenAI GPT-4o 旗舰语音转写",
+    },
+  ],
+  minimax: [
+    {
+      id: "speech-2.8-turbo",
+      kind: "tts",
+      capabilities: ["tts", "sse"],
+      is_default: true,
+      note: "MiniMax Speech 2.8 Turbo（低延迟流式）",
+    },
+    {
+      id: "speech-2.8-hd",
+      kind: "tts",
+      capabilities: ["tts", "sse"],
+      is_default: false,
+      note: "MiniMax Speech 2.8 HD（高保真音质）",
+    },
+    {
+      id: "asr-1.0",
+      kind: "stt",
+      capabilities: ["stt"],
+      is_default: true,
+      note: "MiniMax ASR 1.0 语音识别",
+    },
+  ],
+  xiaomi_mimo: [
+    {
+      id: "mimo-v2.5-tts",
+      kind: "tts",
+      capabilities: ["tts", "sse"],
+      is_default: true,
+      note: "小米 MiMo v2.5 TTS（支持 SSE 与语气指令）",
+    },
+    {
+      id: "mimo-v2.5-tts-voicedesign",
+      kind: "tts",
+      capabilities: ["tts", "sse"],
+      is_default: false,
+      note: "小米 MiMo 自由音色设计模型",
+    },
+    {
+      id: "mimo-v2.6-pro",
+      kind: "stt",
+      capabilities: ["stt"],
+      is_default: true,
+      note: "小米 MiMo v2.6 Pro 多模态语音理解",
+    },
+  ],
+};
+
+const FALLBACK_MINIMAX_VOICES: ProviderVoiceSpec[] = [
+  { id: "female-shaonv", label: "少女音色", gender: "female", note: "清甜自然少女声（默认）", is_default: true },
+  { id: "female-yujie", label: "御姐音色", gender: "female", note: "成熟知性御姐声", is_default: false },
+  { id: "female-chengshu", label: "成熟女声", gender: "female", note: "稳重端庄女声", is_default: false },
+  { id: "female-tianmei", label: "甜美女声", gender: "female", note: "温柔甜美亲切女声", is_default: false },
+  { id: "male-qn-qingse", label: "青涩男声", gender: "male", note: "清朗青年男声", is_default: false },
+  { id: "male-qn-jingying", label: "精英男声", gender: "male", note: "干练磁性商务男声", is_default: false },
+  { id: "audiobook_female_1", label: "有声书女声", gender: "female", note: "长文本叙事有声书女声", is_default: false },
+  { id: "audiobook_male_1", label: "有声书男声", gender: "male", note: "长文本叙事有声书男声", is_default: false },
+];
+
+export function getProviderDefaultModels(
+  protocol: ProtocolKind,
+  settings: AdminSettings,
+): { apiBase: string; ttsModel: string; sttModel: string; defaultVoice: string } {
+  switch (protocol) {
+    case "gemini":
+      return {
+        apiBase: settings.gemini_api_base,
+        ttsModel: settings.gemini_tts_model,
+        sttModel: settings.gemini_stt_model,
+        defaultVoice: settings.gemini_default_voice,
+      };
+    case "openai":
+      return {
+        apiBase: settings.openai_api_base,
+        ttsModel: settings.openai_tts_model,
+        sttModel: settings.openai_stt_model,
+        defaultVoice: settings.openai_default_voice,
+      };
+    case "minimax":
+      return {
+        apiBase: settings.minimax_api_base,
+        ttsModel: settings.minimax_tts_model,
+        sttModel: settings.minimax_stt_model,
+        defaultVoice: settings.minimax_default_voice,
+      };
+    case "xiaomi_mimo":
+      return {
+        apiBase: settings.xiaomi_mimo_api_base,
+        ttsModel: settings.xiaomi_mimo_tts_model,
+        sttModel: settings.xiaomi_mimo_stt_model,
+        defaultVoice: settings.xiaomi_mimo_default_voice,
+      };
+  }
+}
+
+export function getProviderCatalogModels(
+  protocol: ProtocolKind,
+  summary: ProviderSummaryItem | undefined,
+  settings: AdminSettings,
+): ProviderModelSpec[] {
+  if (summary && summary.models.length > 0) {
+    return summary.models;
+  }
+  const defaults = getProviderDefaultModels(protocol, settings);
+  const base = FALLBACK_MODELS[protocol];
+  const mapped = base.map((m) => ({
+    ...m,
+    is_default:
+      (m.kind === "tts" && m.id === defaults.ttsModel) ||
+      (m.kind === "stt" && m.id === defaults.sttModel),
+  }));
+  if (defaults.ttsModel && !mapped.some((m) => m.id === defaults.ttsModel)) {
+    mapped.unshift({
+      id: defaults.ttsModel,
+      kind: "tts",
+      capabilities: ["tts"],
+      is_default: true,
+      note: "当前默认 TTS 模型",
+    });
+  }
+  if (defaults.sttModel && !mapped.some((m) => m.id === defaults.sttModel)) {
+    mapped.push({
+      id: defaults.sttModel,
+      kind: "stt",
+      capabilities: ["stt"],
+      is_default: true,
+      note: "当前默认 STT 模型",
+    });
+  }
+  return mapped;
+}
+
+export function getProviderCatalogVoices(
+  protocol: ProtocolKind,
+  summary: ProviderSummaryItem | undefined,
+  settings: AdminSettings,
+): ProviderVoiceSpec[] {
+  if (summary && summary.voices.length > 0) {
+    return summary.voices;
+  }
+  const defaults = getProviderDefaultModels(protocol, settings);
+  if (protocol === "minimax") {
+    return FALLBACK_MINIMAX_VOICES.map((v) => ({
+      ...v,
+      is_default: v.id === defaults.defaultVoice,
+    }));
+  }
+  const list =
+    protocol === "openai"
+      ? OPENAI_FEMALE_VOICES
+      : protocol === "xiaomi_mimo"
+        ? XIAOMI_MIMO_VOICES
+        : GEMINI_FEMALE_VOICES;
+  const specs: ProviderVoiceSpec[] = list.map((v) => ({
+    id: v.value,
+    label: v.value,
+    gender: "female",
+    note: v.note,
+    is_default: v.value === defaults.defaultVoice,
+  }));
+  if (defaults.defaultVoice && !specs.some((v) => v.id === defaults.defaultVoice)) {
+    specs.unshift({
+      id: defaults.defaultVoice,
+      label: defaults.defaultVoice,
+      gender: "neutral",
+      note: "当前默认音色",
+      is_default: true,
+    });
+  }
+  return specs;
+}
+
+export interface ProviderSandboxProps {
+  protocol: ProtocolKind;
+  summary?: ProviderSummaryItem;
+  channels: ChannelItem[];
+  settings: AdminSettings;
+  isActive?: boolean;
+  selectedVoice?: string;
+  onSelectedVoiceChange?: (voice: string) => void;
+  onDataChanged: () => Promise<void>;
+  notify: (status: "success" | "error" | "info", title: string, description?: string) => void;
+}
+
+export function ProviderSandbox({
+  protocol,
+  summary,
+  channels,
+  settings,
+  isActive = true,
+  selectedVoice,
+  onSelectedVoiceChange,
+  onDataChanged,
+  notify,
+}: ProviderSandboxProps) {
+  const meta = PROVIDER_META[protocol];
+  const defaults = useMemo(
+    () => getProviderDefaultModels(protocol, settings),
+    [protocol, settings],
+  );
+  const catalogModels = useMemo(
+    () => getProviderCatalogModels(protocol, summary, settings),
+    [protocol, summary, settings],
+  );
+  const ttsModels = useMemo(
+    () => catalogModels.filter((m) => m.kind === "tts"),
+    [catalogModels],
+  );
+  const sttModelName = useMemo(() => {
+    const defStt = catalogModels.find((m) => m.kind === "stt" && m.is_default);
+    return defStt?.id ?? summary?.stt_model ?? defaults.sttModel ?? meta.defaultStt;
+  }, [catalogModels, summary?.stt_model, defaults.sttModel, meta.defaultStt]);
+
+  const catalogVoices = useMemo(
+    () => getProviderCatalogVoices(protocol, summary, settings),
+    [protocol, summary, settings],
+  );
+
+  const enabledChannels = useMemo(
+    () => channels.filter((c) => c.protocol === protocol && c.enabled && !c.exhausted),
+    [channels, protocol],
+  );
+
+  const defaultTtsId =
+    ttsModels.find((m) => m.is_default)?.id ??
+    ttsModels[0]?.id ??
+    defaults.ttsModel ??
+    meta.defaultTts;
+
+  const defaultVoiceId =
+    catalogVoices.find((v) => v.is_default)?.id ??
+    catalogVoices[0]?.id ??
+    defaults.defaultVoice ??
+    meta.defaultVoice;
+
+  const [sampleText, setSampleText] = useState(
+    "你好，这是来自 voice-gateway 管理台的实时语音合成与回环测试。",
+  );
+  const [selectedModel, setSelectedModel] = useState(defaultTtsId);
+  const [internalVoice, setInternalVoice] = useState(selectedVoice ?? defaultVoiceId);
+  const [selectedChannelId, setSelectedChannelId] = useState<string>("__auto__");
+  const [format, setFormat] = useState<"mp3" | "wav" | "opus">("mp3");
+  const [instructions, setInstructions] = useState("");
+  const [ttsState, setTtsState] = useState<ButtonState>("idle");
+  const [ttsResult, setTtsResult] = useState<TestTtsResult | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  const [sttState, setSttState] = useState<ButtonState>("idle");
+  const [sttResult, setSttResult] = useState<TestSttResult | null>(null);
+  const micLevel = useMotionValue(0);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const streamRef = useRef<MediaStream | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeVoice = selectedVoice ?? internalVoice;
+
+  const updateVoice = (nextVoice: string) => {
+    setInternalVoice(nextVoice);
+    onSelectedVoiceChange?.(nextVoice);
+  };
+
+  useEffect(() => {
+    if (!ttsModels.some((m) => m.id === selectedModel)) {
+      setSelectedModel(defaultTtsId);
+    }
+  }, [ttsModels, selectedModel, defaultTtsId]);
+
+  useEffect(() => {
+    if (selectedVoice !== undefined) {
+      setInternalVoice(selectedVoice);
+    } else if (!catalogVoices.some((v) => v.id === internalVoice)) {
+      setInternalVoice(defaultVoiceId);
+    }
+  }, [selectedVoice, catalogVoices, internalVoice, defaultVoiceId]);
+
+  useEffect(() => {
+    if (
+      selectedChannelId !== "__auto__" &&
+      !enabledChannels.some((c) => String(c.id) === selectedChannelId)
+    ) {
+      setSelectedChannelId("__auto__");
+    }
+  }, [enabledChannels, selectedChannelId]);
+
+  const stopMicHardware = () => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    micLevel.set(0);
+  };
+
+  useEffect(() => {
+    if (!isActive) {
+      if (audioRef.current && !audioRef.current.paused) {
+        audioRef.current.pause();
+        setPlaying(false);
+      }
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        recorderRef.current.stop();
+      }
+      stopMicHardware();
+    }
+  }, [isActive]);
+
+  useEffect(() => {
+    return () => {
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        recorderRef.current.stop();
+      }
+      stopMicHardware();
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (ttsResult?.url) URL.revokeObjectURL(ttsResult.url);
+    };
+  }, [ttsResult]);
+
+  const voiceOptions = useMemo(() => {
+    if (!activeVoice || catalogVoices.some((v) => v.id === activeVoice)) {
+      return catalogVoices;
+    }
+    return [
+      {
+        id: activeVoice,
+        label: activeVoice,
+        gender: "neutral",
+        note: "当前选中音色",
+        is_default: false,
+      },
+      ...catalogVoices,
+    ];
+  }, [catalogVoices, activeVoice]);
+
+  const modelOptions = useMemo(() => {
+    if (!selectedModel || ttsModels.some((m) => m.id === selectedModel)) {
+      return ttsModels;
+    }
+    return [
+      {
+        id: selectedModel,
+        kind: "tts" as const,
+        capabilities: ["tts"],
+        is_default: false,
+        note: "当前模型",
+      },
+      ...ttsModels,
+    ];
+  }, [ttsModels, selectedModel]);
+
+  const handleSynthesize = async () => {
+    if (!sampleText.trim()) return;
+    setTtsState("loading");
+    setSttResult(null);
+    setPlaying(false);
+    try {
+      const forceChannelId =
+        selectedChannelId !== "__auto__" ? Number(selectedChannelId) : undefined;
+      const res = await api.testTts({
+        input: sampleText,
+        model: selectedModel || undefined,
+        voice: activeVoice || undefined,
+        response_format: format,
+        instructions: instructions.trim() || undefined,
+        force_provider: protocol,
+        force_channel_id:
+          forceChannelId !== undefined && Number.isFinite(forceChannelId)
+            ? forceChannelId
+            : undefined,
+      });
+      setTtsResult((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return res;
+      });
+      setTtsState("success");
+      await onDataChanged();
+      setTimeout(() => setTtsState("idle"), 1400);
+    } catch (err) {
+      setTtsState("error");
+      notify("error", `${meta.label} TTS 合成失败`, err instanceof Error ? err.message : undefined);
+      setTimeout(() => setTtsState("idle"), 1600);
+    }
+  };
+
+  const togglePlayback = () => {
+    const el = audioRef.current;
+    if (!el) return;
+    if (el.paused) {
+      void el.play();
+      setPlaying(true);
+    } else {
+      el.pause();
+      setPlaying(false);
+    }
+  };
+
+  const runSttOnBlob = async (blob: Blob, filename: string) => {
+    setSttState("loading");
+    try {
+      const res = await api.testStt(blob, filename, protocol);
+      setSttResult(res);
+      setSttState("success");
+      await onDataChanged();
+      setTimeout(() => setSttState("idle"), 1400);
+    } catch (err) {
+      setSttState("error");
+      notify("error", `${meta.label} STT 识别失败`, err instanceof Error ? err.message : undefined);
+      setTimeout(() => setSttState("idle"), 1600);
+    }
+  };
+
+  const handleRoundtripStt = async () => {
+    if (!ttsResult) return;
+    await runSttOnBlob(ttsResult.blob, `sandbox.${format === "opus" ? "ogg" : format}`);
+  };
+
+  const handleFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    await runSttOnBlob(file, file.name);
+  };
+
+  const handleMicStart = async () => {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      notify(
+        "error",
+        "当前浏览器上下文不支持麦克风录音",
+        "HTTP 非本机地址可能受安全限制，可改用上方回环或上传文件测试",
+      );
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
+      const ctx = new AudioContext();
+      audioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const buf = new Uint8Array(analyser.frequencyBinCount);
+      const tick = () => {
+        analyser.getByteTimeDomainData(buf);
+        let maxDev = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const d = Math.abs(buf[i] - 128) / 128;
+          if (d > maxDev) maxDev = d;
+        }
+        micLevel.set(Math.min(1, maxDev * 2.4));
+        rafRef.current = requestAnimationFrame(tick);
+      };
+      rafRef.current = requestAnimationFrame(tick);
+
+      const rec = new MediaRecorder(stream);
+      chunksRef.current = [];
+      rec.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+      recorderRef.current = rec;
+      rec.start();
+    } catch (err) {
+      stopMicHardware();
+      notify("error", "无法启用麦克风", err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleMicDiscard = () => {
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      recorderRef.current.stop();
+    }
+    chunksRef.current = [];
+    stopMicHardware();
+  };
+
+  const handleMicSend = () => {
+    const rec = recorderRef.current;
+    if (!rec) {
+      stopMicHardware();
+      return;
+    }
+    rec.onstop = () => {
+      const mime = rec.mimeType || "audio/webm";
+      const blob = new Blob(chunksRef.current, { type: mime });
+      stopMicHardware();
+      if (blob.size > 0) {
+        const ext = mime.includes("ogg") ? "ogg" : mime.includes("mp4") ? "m4a" : "webm";
+        void runSttOnBlob(blob, `mic.${ext}`);
+      }
+    };
+    if (rec.state !== "inactive") {
+      rec.stop();
+    }
+  };
+
+  const showChannelSelector = enabledChannels.length > 1;
+
+  return (
+    <section
+      id={`provider-sandbox-${protocol}`}
+      className="rounded-[10px] border border-border bg-card p-4 space-y-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold text-foreground">
+              {meta.label} 实时试听与 STT 回环测试台
+            </h3>
+            <span className="mono text-[11px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+              锁定 {meta.short}
+            </span>
+          </div>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            直连当前供应商通道实测 TTS 合成与 STT 转写，复用 :8091 统一 IR 与本月计费账本
+          </p>
+        </div>
+
+        <AnimatedBadge
+          size="sm"
+          status={enabledChannels.length > 0 ? "success" : "neutral"}
+        >
+          {enabledChannels.length > 0
+            ? `${enabledChannels.length} 条可用通道`
+            : "暂无已启用通道"}
+        </AnimatedBadge>
+      </div>
+
+      <div className="space-y-3">
+        <label className="block space-y-1">
+          <span className="text-xs font-medium text-muted-foreground">试听文本</span>
+          <textarea
+            rows={2}
+            value={sampleText}
+            onChange={(e) => setSampleText(e.target.value)}
+            className="w-full rounded-[8px] border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring resize-y"
+            placeholder="输入一段测试文本…"
+          />
+        </label>
+
+        <Input
+          label="语气 / 风格指令 (instructions，可选)"
+          placeholder="例如：温柔开心，语速稍慢，像朋友轻声聊天"
+          value={instructions}
+          onChange={setInstructions}
+          classNames={{
+            label: "text-xs font-medium text-muted-foreground mb-1",
+            field: "h-8 rounded-[8px] px-3 border-border bg-background",
+            input: "text-xs",
+          }}
+        />
+
+        <div
+          className={
+            showChannelSelector
+              ? "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3"
+              : "grid grid-cols-1 sm:grid-cols-3 gap-3"
+          }
+        >
+          <div className="space-y-1">
+            <div className="text-xs font-medium text-muted-foreground">TTS 模型</div>
+            <Select value={selectedModel} onValueChange={setSelectedModel} sound={false}>
+              <SelectTrigger className="h-8 rounded-[8px] px-2.5 text-xs mono">
+                <SelectValue placeholder="选择模型" />
+              </SelectTrigger>
+              <SelectContent>
+                {modelOptions.map((m) => (
+                  <SelectItem key={m.id} value={m.id} className="text-xs mono">
+                    {m.id}
+                    {m.is_default ? " (默认)" : ""}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="space-y-1">
+            <div className="text-xs font-medium text-muted-foreground">指定音色</div>
+            <Select value={activeVoice} onValueChange={updateVoice} sound={false}>
+              <SelectTrigger className="h-8 rounded-[8px] px-2.5 text-xs">
+                <SelectValue placeholder="选择音色" />
+              </SelectTrigger>
+              <SelectContent>
+                {voiceOptions.map((v) => {
+                  const gender = VOICE_GENDER_LABELS[v.gender] ?? "";
+                  const desc = v.label && v.label !== v.id ? v.label : v.note;
+                  return (
+                    <SelectItem key={v.id} value={v.id} className="text-xs">
+                      <span className="mono">{v.id}</span>
+                      {gender ? ` · ${gender}` : ""}
+                      {desc ? ` · ${desc}` : ""}
+                    </SelectItem>
+                  );
+                })}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="space-y-1">
+            <div className="text-xs font-medium text-muted-foreground">输出格式</div>
+            <Select
+              value={format}
+              onValueChange={(v) => setFormat(v as "mp3" | "wav" | "opus")}
+              sound={false}
+            >
+              <SelectTrigger className="h-8 rounded-[8px] px-2.5 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="mp3" className="text-xs">mp3 (audio/mpeg)</SelectItem>
+                <SelectItem value="wav" className="text-xs">wav (audio/wav)</SelectItem>
+                <SelectItem value="opus" className="text-xs">opus (ogg/opus)</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          {showChannelSelector ? (
+            <div className="space-y-1">
+              <div className="text-xs font-medium text-muted-foreground">指定通道</div>
+              <Select
+                value={selectedChannelId}
+                onValueChange={setSelectedChannelId}
+                sound={false}
+              >
+                <SelectTrigger className="h-8 rounded-[8px] px-2.5 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__auto__" className="text-xs">
+                    按优先级自动调度 ({enabledChannels.length} 条)
+                  </SelectItem>
+                  {enabledChannels.map((ch, idx) => (
+                    <SelectItem key={ch.id} value={String(ch.id)} className="text-xs">
+                      #{idx + 1} {ch.name} ({ch.masked_key})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+          <StatefulButton
+            type="button"
+            size="sm"
+            state={ttsState}
+            disabled={!sampleText.trim()}
+            sound={false}
+            icon={<Volume2 className="h-3.5 w-3.5" />}
+            loadingText="合成中…"
+            successText="合成完成"
+            errorText="合成失败"
+            onClick={handleSynthesize}
+            className="h-8 px-3.5 rounded-[8px] text-xs font-medium"
+          >
+            合成并试听
+          </StatefulButton>
+
+          {ttsResult ? (
+            <StatefulButton
+              type="button"
+              variant="outline"
+              size="sm"
+              state={sttState}
+              sound={false}
+              loadingText="识别中…"
+              successText="回环完成"
+              errorText="识别失败"
+              onClick={handleRoundtripStt}
+              className="h-8 px-3 rounded-[8px] text-xs"
+            >
+              STT 回环识别 ({sttModelName})
+            </StatefulButton>
+          ) : null}
+        </div>
+      </div>
+
+      {ttsResult ? (
+        <div className="rounded-[10px] border border-border bg-background p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AnimatedBadge
+                size="sm"
+                status={ttsResult.fallbackUsed ? "warning" : "success"}
+              >
+                {ttsResult.provider}
+              </AnimatedBadge>
+              <span className="mono text-xs text-foreground">{ttsResult.model}</span>
+            </div>
+            <div className="flex items-center gap-3 mono tabular text-xs text-muted-foreground">
+              <span>{ttsResult.latencyMs} ms</span>
+              <span>{formatUsd(ttsResult.costUsd, 6)}</span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              sound={false}
+              aria-label={playing ? "暂停试听" : "播放试听"}
+              onClick={togglePlayback}
+              className="h-8 w-8 rounded-full shrink-0"
+            >
+              {playing ? <Square className="h-3 w-3" /> : <Play className="h-3.5 w-3.5" />}
+            </Button>
+            <audio
+              ref={audioRef}
+              src={ttsResult.url}
+              controls
+              onPlay={() => setPlaying(true)}
+              onPause={() => setPlaying(false)}
+              onEnded={() => setPlaying(false)}
+              className="w-full h-8"
+            />
+          </div>
+        </div>
+      ) : null}
+
+      <div className="rounded-[10px] border border-border bg-background p-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Mic className="h-3.5 w-3.5 text-foreground shrink-0" />
+            <span>
+              STT 实时校验（<span className="mono text-foreground">{sttModelName}</span> · 麦克风或上传音频）
+            </span>
+          </div>
+
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+            <VoiceNote
+              level={micLevel}
+              onRecordStart={handleMicStart}
+              onDiscard={handleMicDiscard}
+              onSend={handleMicSend}
+              maxDuration={45}
+              labels={{
+                record: "录音识别",
+                send: "发送识别",
+                discard: "取消录音",
+                recording: "正在录音",
+                sent: "已发送",
+              }}
+            />
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="audio/*"
+              onChange={handleFileUpload}
+              className="hidden"
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              sound={false}
+              onClick={() => fileInputRef.current?.click()}
+              className="h-8 px-3 rounded-[8px] text-xs whitespace-nowrap shrink-0"
+            >
+              <Upload className="h-3.5 w-3.5 shrink-0" />
+              <span>上传音频</span>
+            </Button>
+          </div>
+        </div>
+
+        {sttResult ? (
+          <div className="rounded-[8px] border border-border bg-card p-3 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <AnimatedBadge
+                  size="sm"
+                  status={sttResult.fallback_used ? "warning" : "success"}
+                >
+                  {sttResult.provider}
+                </AnimatedBadge>
+                <span className="mono text-muted-foreground">{sttResult.model}</span>
+              </div>
+              <div className="mono tabular text-muted-foreground">
+                {sttResult.latency_ms} ms · {formatUsd(sttResult.cost_usd, 6)}
+              </div>
+            </div>
+            <p className="text-sm text-foreground leading-relaxed">{sttResult.text}</p>
+          </div>
+        ) : null}
+      </div>
+    </section>
+  );
+}

@@ -2,17 +2,25 @@
 
 import {
   Activity,
+  ArrowRight,
   Pencil,
   Plus,
   RotateCcw,
   Trash2,
+  Volume2,
   X,
 } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/motion/alert";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button } from "@/components/motion/button/base";
 import { StatefulButton, type ButtonState } from "@/components/motion/button/stateful";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleIndicator,
+  CollapsibleTrigger,
+} from "@/components/motion/collapsible";
+import { CopyButton } from "@/components/motion/copy-button";
 import { Drawer } from "@/components/motion/drawer";
 import { Input } from "@/components/motion/input";
 import {
@@ -36,18 +44,22 @@ import {
   api,
   type AdminSettings,
   type ChannelItem,
+  type ProviderSummaryItem,
+  type SettingsPatch,
 } from "@/lib/api";
+import { cn } from "@/lib/utils";
 import {
-  GEMINI_FEMALE_VOICES,
-  OPENAI_FEMALE_VOICES,
-  PROVIDER_META,
-  XIAOMI_MIMO_VOICES,
-  type ProtocolKind,
-  formatUsd,
-} from "../types";
+  ProviderSandbox,
+  VOICE_GENDER_LABELS,
+  getProviderCatalogModels,
+  getProviderCatalogVoices,
+  getProviderDefaultModels,
+} from "../provider-sandbox";
+import { PROVIDER_META, type ProtocolKind, formatUsd } from "../types";
 
-interface ProvidersViewProps {
+export interface ProvidersViewProps {
   channels: ChannelItem[];
+  providerSummaries?: ProviderSummaryItem[];
   settings: AdminSettings;
   month: string;
   pricingYear: number;
@@ -57,7 +69,7 @@ interface ProvidersViewProps {
   notify: (status: "success" | "error" | "info", title: string, description?: string) => void;
 }
 
-type ProviderTab = "all" | ProtocolKind | "defaults";
+type ProviderTab = "all" | ProtocolKind;
 type SortableChannelItem = Omit<ChannelItem, "id"> & { id: string; numId: number };
 
 const PROTOCOLS: ProtocolKind[] = ["gemini", "openai", "minimax", "xiaomi_mimo"];
@@ -109,8 +121,83 @@ function defaultSecretPlaceholder(proto: ProtocolKind): string {
   }
 }
 
+function buildApiBasePatch(proto: ProtocolKind, apiBase: string): SettingsPatch {
+  switch (proto) {
+    case "gemini":
+      return { gemini_api_base: apiBase };
+    case "openai":
+      return { openai_api_base: apiBase };
+    case "minimax":
+      return { minimax_api_base: apiBase };
+    case "xiaomi_mimo":
+      return { xiaomi_mimo_api_base: apiBase };
+  }
+}
+
+interface ProviderLedgerStats {
+  spentUsd: number;
+  limitUsd: number;
+  remainingUsd: number;
+  requests: number;
+  activeChannels: number;
+  totalChannels: number;
+  apiBase: string;
+  ttsModel: string;
+  sttModel: string;
+  defaultVoice: string;
+}
+
+function resolveProviderStats(
+  proto: ProtocolKind,
+  summary: ProviderSummaryItem | undefined,
+  channels: ChannelItem[],
+  settings: AdminSettings,
+): ProviderLedgerStats {
+  const defaults = getProviderDefaultModels(proto, settings);
+  if (summary) {
+    return {
+      spentUsd: summary.spent_usd,
+      limitUsd: summary.limit_usd,
+      remainingUsd: summary.remaining_usd,
+      requests: summary.requests,
+      activeChannels: summary.active_channels,
+      totalChannels: summary.total_channels,
+      apiBase: summary.api_base || defaults.apiBase,
+      ttsModel: summary.tts_model || defaults.ttsModel,
+      sttModel: summary.stt_model || defaults.sttModel,
+      defaultVoice: summary.default_voice || defaults.defaultVoice,
+    };
+  }
+  const chs = channels.filter((c) => c.protocol === proto);
+  const spentUsd = chs.reduce((sum, c) => sum + c.spent_usd, 0);
+  const limitUsd = chs.reduce(
+    (sum, c) => sum + (c.enabled ? c.monthly_limit_usd : 0),
+    0,
+  );
+  const remainingUsd = chs.reduce(
+    (sum, c) =>
+      sum + (c.enabled && c.monthly_limit_usd > 0 ? c.remaining_usd : 0),
+    0,
+  );
+  const requests = chs.reduce((sum, c) => sum + c.requests, 0);
+  const activeChannels = chs.filter((c) => c.enabled && !c.exhausted).length;
+  return {
+    spentUsd,
+    limitUsd,
+    remainingUsd,
+    requests,
+    activeChannels,
+    totalChannels: chs.length,
+    apiBase: defaults.apiBase,
+    ttsModel: defaults.ttsModel,
+    sttModel: defaults.sttModel,
+    defaultVoice: defaults.defaultVoice,
+  };
+}
+
 export function ProvidersView({
   channels,
+  providerSummaries = [],
   settings,
   month,
   pricingYear,
@@ -120,6 +207,33 @@ export function ProvidersView({
   notify,
 }: ProvidersViewProps) {
   const [activeTab, setActiveTab] = useState<ProviderTab>("all");
+
+  // Per-provider API base inline draft & save state
+  const [baseDrafts, setBaseDrafts] = useState<Record<ProtocolKind, string>>({
+    gemini: settings.gemini_api_base,
+    openai: settings.openai_api_base,
+    minimax: settings.minimax_api_base,
+    xiaomi_mimo: settings.xiaomi_mimo_api_base,
+  });
+  const [baseSaveState, setBaseSaveState] = useState<Record<ProtocolKind, ButtonState>>({
+    gemini: "idle",
+    openai: "idle",
+    minimax: "idle",
+    xiaomi_mimo: "idle",
+  });
+
+  // Per-provider monthly ledger reset inline confirmation
+  const [confirmResetProto, setConfirmResetProto] = useState<ProtocolKind | null>(null);
+  const [resettingProto, setResettingProto] = useState<ProtocolKind | null>(null);
+  const [probingMinimaxGlobal, setProbingMinimaxGlobal] = useState(false);
+
+  // Per-provider sandbox selected voice (synced when clicking "试听此音色" in catalog)
+  const [sandboxVoiceByProto, setSandboxVoiceByProto] = useState<Record<ProtocolKind, string>>({
+    gemini: settings.gemini_default_voice,
+    openai: settings.openai_default_voice,
+    minimax: settings.minimax_default_voice,
+    xiaomi_mimo: settings.xiaomi_mimo_default_voice,
+  });
 
   // Add / Edit Channel Drawer
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -141,51 +255,29 @@ export function ProvidersView({
   // Inline row actions
   const [probingId, setProbingId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
-  const [confirmLedgerReset, setConfirmLedgerReset] = useState(false);
-
-  // Global defaults form (all 4 protocols)
-  const [gemBase, setGemBase] = useState(settings.gemini_api_base);
-  const [gemTts, setGemTts] = useState(settings.gemini_tts_model);
-  const [gemStt, setGemStt] = useState(settings.gemini_stt_model);
-  const [gemVoice, setGemVoice] = useState(settings.gemini_default_voice);
-
-  const [oaiBase, setOaiBase] = useState(settings.openai_api_base);
-  const [oaiTts, setOaiTts] = useState(settings.openai_tts_model);
-  const [oaiStt, setOaiStt] = useState(settings.openai_stt_model);
-  const [oaiVoice, setOaiVoice] = useState(settings.openai_default_voice);
-
-  const [mmBase, setMmBase] = useState(settings.minimax_api_base);
-  const [mmTts, setMmTts] = useState(settings.minimax_tts_model);
-  const [mmStt, setMmStt] = useState(settings.minimax_stt_model);
-  const [mmVoice, setMmVoice] = useState(settings.minimax_default_voice);
-
-  const [mimoBase, setMimoBase] = useState(settings.xiaomi_mimo_api_base);
-  const [mimoTts, setMimoTts] = useState(settings.xiaomi_mimo_tts_model);
-  const [mimoStt, setMimoStt] = useState(settings.xiaomi_mimo_stt_model);
-  const [mimoVoice, setMimoVoice] = useState(settings.xiaomi_mimo_default_voice);
-
-  const [fallbackEnabled, setFallbackEnabled] = useState(settings.fallback_enabled);
-  const [defaultsSaveState, setDefaultsSaveState] = useState<ButtonState>("idle");
 
   useEffect(() => {
-    setGemBase(settings.gemini_api_base);
-    setGemTts(settings.gemini_tts_model);
-    setGemStt(settings.gemini_stt_model);
-    setGemVoice(settings.gemini_default_voice);
-    setOaiBase(settings.openai_api_base);
-    setOaiTts(settings.openai_tts_model);
-    setOaiStt(settings.openai_stt_model);
-    setOaiVoice(settings.openai_default_voice);
-    setMmBase(settings.minimax_api_base);
-    setMmTts(settings.minimax_tts_model);
-    setMmStt(settings.minimax_stt_model);
-    setMmVoice(settings.minimax_default_voice);
-    setMimoBase(settings.xiaomi_mimo_api_base);
-    setMimoTts(settings.xiaomi_mimo_tts_model);
-    setMimoStt(settings.xiaomi_mimo_stt_model);
-    setMimoVoice(settings.xiaomi_mimo_default_voice);
-    setFallbackEnabled(settings.fallback_enabled);
+    setBaseDrafts({
+      gemini: settings.gemini_api_base,
+      openai: settings.openai_api_base,
+      minimax: settings.minimax_api_base,
+      xiaomi_mimo: settings.xiaomi_mimo_api_base,
+    });
+    setSandboxVoiceByProto((prev) => ({
+      gemini: prev.gemini || settings.gemini_default_voice,
+      openai: prev.openai || settings.openai_default_voice,
+      minimax: prev.minimax || settings.minimax_default_voice,
+      xiaomi_mimo: prev.xiaomi_mimo || settings.xiaomi_mimo_default_voice,
+    }));
   }, [settings]);
+
+  const summaryByProto = useMemo(() => {
+    const map = new Map<ProtocolKind, ProviderSummaryItem>();
+    for (const item of providerSummaries) {
+      map.set(item.protocol, item);
+    }
+    return map;
+  }, [providerSummaries]);
 
   const applyProtocolDefaults = (proto: ProtocolKind, prevProto?: ProtocolKind) => {
     const nextMeta = PROVIDER_META[proto];
@@ -206,14 +298,17 @@ export function ProvidersView({
 
   const openCreateDrawer = (initialProto?: ProtocolKind) => {
     const proto: ProtocolKind =
-      initialProto ?? (PROTOCOLS.includes(activeTab as ProtocolKind) ? (activeTab as ProtocolKind) : "gemini");
+      initialProto ??
+      (PROTOCOLS.includes(activeTab as ProtocolKind)
+        ? (activeTab as ProtocolKind)
+        : "gemini");
     const meta = PROVIDER_META[proto];
     setEditingId(null);
     setEditingMasked("");
     setFormProtocol(proto);
     setFormName("");
     setFormSecret("");
-    setFormApiBase(meta.defaultBase);
+    setFormApiBase(baseDrafts[proto] || meta.defaultBase);
     setFormTtsModel(meta.defaultTts);
     setFormSttModel(meta.defaultStt);
     setFormDefaultVoice(meta.defaultVoice);
@@ -313,6 +408,26 @@ export function ProvidersView({
     }
   };
 
+  const handleProbeMinimaxGlobal = async () => {
+    setProbingMinimaxGlobal(true);
+    try {
+      const res = await api.testMinimax();
+      if (res.ok) {
+        notify(
+          "success",
+          "全局 MiniMax 连通正常",
+          `${res.model ?? ""} · ${res.latency_ms ?? 0} ms`,
+        );
+      } else {
+        notify("error", "全局 MiniMax 探测异常", res.error);
+      }
+    } catch (err) {
+      notify("error", "全局 MiniMax 探测失败", err instanceof Error ? err.message : undefined);
+    } finally {
+      setProbingMinimaxGlobal(false);
+    }
+  };
+
   const handleResetChannel = async (item: ChannelItem) => {
     try {
       await api.resetChannel(item.id, false);
@@ -394,59 +509,54 @@ export function ProvidersView({
     }
   };
 
-  const handleToggleGlobalFallback = async (nextVal: boolean) => {
-    setFallbackEnabled(nextVal);
-    try {
-      await api.updateSettings({ fallback_enabled: nextVal });
-      notify("success", nextVal ? "已开启自动跨协议回退" : "已关闭自动回退");
-      await onDataChanged();
-    } catch (err) {
-      setFallbackEnabled(!nextVal);
-      notify("error", "更新回退开关失败", err instanceof Error ? err.message : undefined);
-    }
-  };
-
-  const handleSaveDefaults = async (e: FormEvent) => {
+  const handleSaveProviderBase = async (proto: ProtocolKind, e: FormEvent) => {
     e.preventDefault();
-    setDefaultsSaveState("loading");
+    const cleaned = baseDrafts[proto].trim();
+    if (!cleaned) {
+      notify("error", "API Base URL 不能为空");
+      return;
+    }
+    setBaseSaveState((prev) => ({ ...prev, [proto]: "loading" }));
     try {
-      await api.updateSettings({
-        gemini_api_base: gemBase.trim(),
-        gemini_tts_model: gemTts.trim(),
-        gemini_stt_model: gemStt.trim(),
-        gemini_default_voice: gemVoice.trim(),
-        openai_api_base: oaiBase.trim(),
-        openai_tts_model: oaiTts.trim(),
-        openai_stt_model: oaiStt.trim(),
-        openai_default_voice: oaiVoice.trim(),
-        minimax_api_base: mmBase.trim(),
-        minimax_tts_model: mmTts.trim(),
-        minimax_stt_model: mmStt.trim(),
-        minimax_default_voice: mmVoice.trim(),
-        xiaomi_mimo_api_base: mimoBase.trim(),
-        xiaomi_mimo_tts_model: mimoTts.trim(),
-        xiaomi_mimo_stt_model: mimoStt.trim(),
-        xiaomi_mimo_default_voice: mimoVoice.trim(),
-      });
-      setDefaultsSaveState("success");
-      notify("success", "全局协议默认参数已保存并生效");
+      await api.updateSettings(buildApiBasePatch(proto, cleaned));
+      setBaseSaveState((prev) => ({ ...prev, [proto]: "success" }));
+      notify("success", `${PROVIDER_META[proto].label} API Base URL 已保存`);
       await onDataChanged();
     } catch (err) {
-      setDefaultsSaveState("error");
-      notify("error", "保存默认参数失败", err instanceof Error ? err.message : undefined);
+      setBaseSaveState((prev) => ({ ...prev, [proto]: "error" }));
+      notify("error", "保存失败", err instanceof Error ? err.message : undefined);
     } finally {
-      setTimeout(() => setDefaultsSaveState("idle"), 1400);
+      setTimeout(() => {
+        setBaseSaveState((prev) => ({ ...prev, [proto]: "idle" }));
+      }, 1400);
     }
   };
 
-  const handleResetMonthLedger = async () => {
+  const handleResetProviderLedger = async (proto: ProtocolKind) => {
+    setResettingProto(proto);
     try {
-      const res = await api.resetLedger();
-      setConfirmLedgerReset(false);
-      notify("success", `已清空 ${res.month} 月度账本`);
+      const res = await api.resetProviderLedger(proto);
+      setConfirmResetProto(null);
+      notify(
+        "success",
+        `已清空 ${PROVIDER_META[proto].label} ${res.month} 月度账本`,
+        "其他供应商账本不受影响",
+      );
       await onDataChanged();
     } catch (err) {
       notify("error", "账本重置失败", err instanceof Error ? err.message : undefined);
+    } finally {
+      setResettingProto(null);
+    }
+  };
+
+  const handleAuditionVoice = (proto: ProtocolKind, voiceId: string) => {
+    setSandboxVoiceByProto((prev) => ({ ...prev, [proto]: voiceId }));
+    notify("info", `已选入音色「${voiceId}」至下方试听台`);
+    if (typeof document !== "undefined") {
+      document
+        .getElementById(`provider-sandbox-${proto}`)
+        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
   };
 
@@ -465,11 +575,11 @@ export function ProvidersView({
     const title =
       filterProto === "all"
         ? "全部上游协议通道"
-        : `${PROVIDER_META[filterProto].label} 通道`;
+        : `${PROVIDER_META[filterProto].label} API Keys / 通道池`;
     const subtitle =
       filterProto === "all"
-        ? "同协议内按从上到下优先级顺次调度，跨协议按默认链路自动回退；拖动手柄调整顺序"
-        : PROVIDER_META[filterProto].desc;
+        ? "同协议内按从上到下优先级顺次调度；拖动左侧手柄调整顺序，点上方供应商卡片可进入专属配置与试听台"
+        : "按从上到下优先级顺次调度；拖动手柄调整优先级，单条通道可单独探测、启用或设置月度封顶";
 
     return (
       <section className="rounded-[10px] border border-border bg-card p-4 space-y-4">
@@ -508,7 +618,10 @@ export function ProvidersView({
           >
             {(listItems) => (
               <>
-                <SortableListGroup aria-label="上游通道优先级排序">
+                <SortableListGroup
+                  aria-label="上游通道优先级排序"
+                  className="max-w-none space-y-2"
+                >
                   {listItems.map((item, idx) => {
                     const raw = channels.find((c) => c.id === item.numId);
                     if (!raw) return null;
@@ -583,7 +696,7 @@ export function ProvidersView({
                                 checked={raw.enabled}
                                 onCheckedChange={(v) => void handleToggleEnabled(raw, v)}
                                 sound={false}
-                                aria-label={`切换 ${raw.name} 启用状态`}
+                                ariaLabel={`切换 ${raw.name} 启用状态`}
                               />
                             </div>
                           </div>
@@ -701,16 +814,376 @@ export function ProvidersView({
     );
   };
 
+  const renderProviderDetail = (proto: ProtocolKind) => {
+    const meta = PROVIDER_META[proto];
+    const summary = summaryByProto.get(proto);
+    const stats = resolveProviderStats(proto, summary, channels, settings);
+    const models = getProviderCatalogModels(proto, summary, settings);
+    const voices = getProviderCatalogVoices(proto, summary, settings);
+    const hasCap = stats.limitUsd > 0;
+    const pct = hasCap
+      ? Math.min(100, (stats.spentUsd / stats.limitUsd) * 100)
+      : stats.activeChannels > 0
+        ? 100
+        : 0;
+    const isOverLimit = hasCap && stats.spentUsd >= stats.limitUsd;
+    const isConfirmingReset = confirmResetProto === proto;
+    const currentSandboxVoice = sandboxVoiceByProto[proto] || stats.defaultVoice;
+
+    return (
+      <div className="space-y-4">
+        {/* A. Monthly Ledger & Connection Config Card */}
+        <section className="rounded-[10px] border border-border bg-card p-4 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="mono text-[11px] px-1.5 py-0.5 rounded bg-foreground/10 text-foreground font-medium">
+                  {meta.short}
+                </span>
+                <h2 className="text-sm font-semibold text-foreground">
+                  {meta.label} 月度账本与连接配置
+                </h2>
+                <span className="mono text-[11px] px-1.5 py-0.5 rounded border border-border bg-background text-muted-foreground">
+                  {month} (UTC)
+                </span>
+                {proto === "gemini" ? (
+                  <span className="mono text-[11px] px-1.5 py-0.5 rounded border border-border bg-background text-muted-foreground">
+                    {pricingYear} 年费率
+                  </span>
+                ) : null}
+              </div>
+              <p className="text-xs text-muted-foreground mt-0.5">{meta.desc}</p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {proto === "minimax" && settings.minimax_configured ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  sound={false}
+                  disabled={probingMinimaxGlobal}
+                  onClick={() => void handleProbeMinimaxGlobal()}
+                  className="h-8 px-2.5 rounded-[8px] text-xs"
+                >
+                  <Activity className="h-3.5 w-3.5" />
+                  {probingMinimaxGlobal ? "探测中…" : "探测全局 MiniMax"}
+                </Button>
+              ) : null}
+
+              {isConfirmingReset ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs text-destructive font-medium">
+                    确认清空 {meta.label} 本月 {month} 账本？
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    sound={false}
+                    disabled={resettingProto === proto}
+                    onClick={() => void handleResetProviderLedger(proto)}
+                    className="h-8 px-2.5 rounded-[8px] text-xs text-destructive border-destructive/40"
+                  >
+                    {resettingProto === proto ? "清零中…" : "确认清空"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    sound={false}
+                    onClick={() => setConfirmResetProto(null)}
+                    className="h-8 px-2.5 rounded-[8px] text-xs"
+                  >
+                    取消
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  sound={false}
+                  onClick={() => setConfirmResetProto(proto)}
+                  className="h-8 px-3 rounded-[8px] text-xs"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  重置 {meta.label} 本月账本
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="rounded-[8px] border border-border bg-background px-3 py-2.5">
+              <div className="text-[11px] text-muted-foreground">本月已用</div>
+              <div className="mono tabular text-sm font-semibold text-foreground mt-0.5">
+                {formatUsd(stats.spentUsd)}
+              </div>
+            </div>
+            <div className="rounded-[8px] border border-border bg-background px-3 py-2.5">
+              <div className="text-[11px] text-muted-foreground">月度封顶 / 剩余</div>
+              <div className="mono tabular text-sm font-semibold text-foreground mt-0.5">
+                {hasCap
+                  ? `${formatUsd(stats.remainingUsd)} / ${formatUsd(stats.limitUsd)}`
+                  : "不封顶"}
+              </div>
+            </div>
+            <div className="rounded-[8px] border border-border bg-background px-3 py-2.5">
+              <div className="text-[11px] text-muted-foreground">本月请求</div>
+              <div className="mono tabular text-sm font-semibold text-foreground mt-0.5">
+                {stats.requests} 次
+              </div>
+            </div>
+            <div className="rounded-[8px] border border-border bg-background px-3 py-2.5">
+              <div className="text-[11px] text-muted-foreground">可用通道</div>
+              <div className="mono tabular text-sm font-semibold text-foreground mt-0.5">
+                {stats.activeChannels} / {stats.totalChannels}
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
+              <div
+                className={
+                  isOverLimit
+                    ? "h-full rounded-full bg-[var(--status-err-fg)]"
+                    : "h-full rounded-full bg-foreground"
+                }
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span className="mono">
+                当前默认参数：TTS {stats.ttsModel} · STT {stats.sttModel} · 音色 {stats.defaultVoice}
+              </span>
+              <span>默认模型与全局回退可在「路由 Router → default 路由组」调整</span>
+            </div>
+          </div>
+
+          <form
+            onSubmit={(e) => void handleSaveProviderBase(proto, e)}
+            className="pt-3 border-t border-border space-y-2"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-end gap-2">
+              <div className="flex-1">
+                <Input
+                  label={`${meta.label} 全局 API Base URL（单条通道留空时继承此地址）`}
+                  placeholder={meta.defaultBase}
+                  value={baseDrafts[proto]}
+                  onChange={(v) =>
+                    setBaseDrafts((prev) => ({ ...prev, [proto]: v }))
+                  }
+                  classNames={{
+                    label: "text-xs font-medium text-muted-foreground mb-1",
+                    field: "h-8 rounded-[8px] px-3 border-border bg-background",
+                    input: "text-xs mono",
+                  }}
+                />
+              </div>
+              <StatefulButton
+                type="submit"
+                size="sm"
+                variant="outline"
+                state={baseSaveState[proto]}
+                sound={false}
+                loadingText="保存中…"
+                successText="已保存"
+                errorText="失败"
+                className="h-8 px-3.5 rounded-[8px] text-xs shrink-0"
+              >
+                保存连接地址
+              </StatefulButton>
+            </div>
+
+            {proto === "xiaomi_mimo" ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-muted-foreground">快速填入：</span>
+                {MIMO_BASE_PRESETS.map((preset) => (
+                  <button
+                    key={preset.url}
+                    type="button"
+                    onClick={() =>
+                      setBaseDrafts((prev) => ({ ...prev, xiaomi_mimo: preset.url }))
+                    }
+                    className="text-[11px] mono px-2 py-0.5 rounded border border-border bg-background hover:bg-muted text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </form>
+        </section>
+
+        {/* B. API Keys / Channels Pool */}
+        {renderChannelPool(proto)}
+
+        {/* C. Available Models & Voices Catalog (Collapsible) */}
+        <section className="rounded-[10px] border border-border bg-card overflow-hidden">
+          <Collapsible defaultOpen={false}>
+            <CollapsibleTrigger className="min-h-11 rounded-none px-4 py-3 hover:bg-muted/40">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="text-sm font-semibold text-foreground">
+                  可用模型与指定音色目录
+                </span>
+                <span className="mono text-[11px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground tabular">
+                  {models.length} 模型 · {voices.length} 音色
+                </span>
+                <span className="text-xs text-muted-foreground truncate">
+                  点击展开复制模型/音色 ID，或直接一键送入下方试听台
+                </span>
+              </div>
+              <CollapsibleIndicator />
+            </CollapsibleTrigger>
+
+            <CollapsibleContent contentClassName="px-4 pb-4 pt-1 space-y-4 border-t border-border">
+              {/* Models */}
+              <div className="space-y-2 pt-2">
+                <div className="text-xs font-medium text-muted-foreground">
+                  官方支持模型 ({models.length})
+                </div>
+                <div className="rounded-[8px] border border-border bg-background divide-y divide-border">
+                  {models.map((m) => (
+                    <div
+                      key={m.id}
+                      className="px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="mono text-xs font-medium text-foreground">
+                          {m.id}
+                        </span>
+                        {m.is_default ? (
+                          <AnimatedBadge size="sm" status="success">
+                            默认
+                          </AnimatedBadge>
+                        ) : null}
+                        {m.capabilities.map((cap) => (
+                          <span
+                            key={cap}
+                            className="mono uppercase text-[10px] px-1.5 py-0.5 rounded border border-border text-muted-foreground"
+                          >
+                            {cap}
+                          </span>
+                        ))}
+                        {m.note ? (
+                          <span className="text-xs text-muted-foreground">
+                            {m.note}
+                          </span>
+                        ) : null}
+                      </div>
+                      <CopyButton
+                        value={m.id}
+                        sound={false}
+                        showLabel
+                        labels={{ copy: "复制", copied: "已复制" }}
+                        className="h-7 px-2 rounded-[6px] text-xs shrink-0"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Voices */}
+              <div className="space-y-2">
+                <div className="text-xs font-medium text-muted-foreground">
+                  官方指定音色 ({voices.length})
+                </div>
+                <div className="rounded-[8px] border border-border bg-background divide-y divide-border">
+                  {voices.map((v) => {
+                    const genderLabel = VOICE_GENDER_LABELS[v.gender] ?? v.gender;
+                    const isSelectedForAudition = currentSandboxVoice === v.id;
+                    return (
+                      <div
+                        key={v.id}
+                        className="px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="mono text-xs font-medium text-foreground">
+                            {v.id}
+                          </span>
+                          {v.label && v.label !== v.id ? (
+                            <span className="text-xs text-foreground/80">
+                              {v.label}
+                            </span>
+                          ) : null}
+                          {genderLabel ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded border border-border text-muted-foreground">
+                              {genderLabel}
+                            </span>
+                          ) : null}
+                          {v.is_default ? (
+                            <AnimatedBadge size="sm" status="success">
+                              默认
+                            </AnimatedBadge>
+                          ) : null}
+                          {v.note ? (
+                            <span className="text-xs text-muted-foreground">
+                              {v.note}
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <CopyButton
+                            value={v.id}
+                            sound={false}
+                            labels={{ copy: "复制音色 ID", copied: "已复制" }}
+                            className="h-7 px-2 rounded-[6px] text-xs"
+                          />
+                          <Button
+                            type="button"
+                            variant={isSelectedForAudition ? "primary" : "outline"}
+                            size="sm"
+                            sound={false}
+                            onClick={() => handleAuditionVoice(proto, v.id)}
+                            className="h-7 px-2.5 rounded-[6px] text-xs"
+                          >
+                            <Volume2 className="h-3 w-3" />
+                            试听此音色
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </CollapsibleContent>
+          </Collapsible>
+        </section>
+
+        {/* D. Dedicated Live TTS & STT Roundtrip Sandbox */}
+        <ProviderSandbox
+          protocol={proto}
+          summary={summary}
+          channels={channels}
+          settings={settings}
+          isActive={activeTab === proto}
+          selectedVoice={currentSandboxVoice}
+          onSelectedVoiceChange={(v) =>
+            setSandboxVoiceByProto((prev) => ({ ...prev, [proto]: v }))
+          }
+          onDataChanged={onDataChanged}
+          notify={notify}
+        />
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-5">
       <Tabs
         value={activeTab}
-        onValueChange={(v) => setActiveTab(v as ProviderTab)}
+        onValueChange={(v) => {
+          setConfirmResetProto(null);
+          setActiveTab(v as ProviderTab);
+        }}
         sound={false}
       >
         <TabsList className="h-9 flex-wrap">
           <TabsTrigger value="all" className="text-xs px-3 py-1.5">
-            全部通道 ({channels.length})
+            全部供应商 ({channels.length})
           </TabsTrigger>
           <TabsTrigger value="gemini" className="text-xs px-3 py-1.5">
             Gemini ({channels.filter((c) => c.protocol === "gemini").length})
@@ -724,337 +1197,105 @@ export function ProvidersView({
           <TabsTrigger value="xiaomi_mimo" className="text-xs px-3 py-1.5">
             小米 MiMo ({channels.filter((c) => c.protocol === "xiaomi_mimo").length})
           </TabsTrigger>
-          <TabsTrigger value="defaults" className="text-xs px-3 py-1.5">
-            默认参数与账本
-          </TabsTrigger>
         </TabsList>
 
-        <TabsContent value="all" className="mt-4">
+        <TabsContent value="all" className="mt-4 space-y-4">
+          {/* 4-Provider Overview Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+            {PROTOCOLS.map((proto) => {
+              const meta = PROVIDER_META[proto];
+              const summary = summaryByProto.get(proto);
+              const stats = resolveProviderStats(proto, summary, channels, settings);
+              const hasCap = stats.limitUsd > 0;
+              const pct = hasCap
+                ? Math.min(100, (stats.spentUsd / stats.limitUsd) * 100)
+                : stats.activeChannels > 0
+                  ? 100
+                  : 0;
+              const isOverLimit = hasCap && stats.spentUsd >= stats.limitUsd;
+              const hostBadge = extractHostBadge(stats.apiBase);
+
+              return (
+                <div
+                  key={proto}
+                  className="rounded-[10px] border border-border bg-card p-3.5 space-y-2.5 flex flex-col justify-between"
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="mono text-[10px] px-1.5 py-0.5 rounded bg-foreground/10 text-foreground font-medium shrink-0">
+                          {meta.short}
+                        </span>
+                        <span className="text-sm font-semibold text-foreground truncate">
+                          {meta.label}
+                        </span>
+                      </div>
+                      <AnimatedBadge
+                        size="sm"
+                        status={stats.activeChannels > 0 ? "success" : "neutral"}
+                      >
+                        {stats.activeChannels}/{stats.totalChannels} 通道
+                      </AnimatedBadge>
+                    </div>
+
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="mono tabular text-base font-semibold text-foreground">
+                        {formatUsd(stats.spentUsd)}
+                      </span>
+                      <span className="mono tabular text-[11px] text-muted-foreground">
+                        {hasCap ? `/ ${formatUsd(stats.limitUsd)}` : "不封顶"}
+                      </span>
+                    </div>
+
+                    <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
+                      <div
+                        className={
+                          isOverLimit
+                            ? "h-full rounded-full bg-[var(--status-err-fg)]"
+                            : stats.activeChannels > 0
+                              ? "h-full rounded-full bg-foreground"
+                              : "h-full rounded-full bg-muted-foreground/30"
+                        }
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/70 text-[11px] text-muted-foreground">
+                    <span className="mono tabular truncate">
+                      {stats.requests} 次 · {hostBadge || meta.defaultTts}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab(proto)}
+                      className="inline-flex items-center gap-1 font-medium text-foreground hover:underline cursor-pointer shrink-0"
+                    >
+                      管理与试听
+                      <ArrowRight className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
           {renderChannelPool("all")}
-        </TabsContent>
-        <TabsContent value="gemini" className="mt-4">
-          {renderChannelPool("gemini")}
-        </TabsContent>
-        <TabsContent value="openai" className="mt-4">
-          {renderChannelPool("openai")}
-        </TabsContent>
-        <TabsContent value="minimax" className="mt-4">
-          {renderChannelPool("minimax")}
-        </TabsContent>
-        <TabsContent value="xiaomi_mimo" className="mt-4">
-          {renderChannelPool("xiaomi_mimo")}
-        </TabsContent>
 
-        <TabsContent value="defaults" className="mt-4">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            <form
-              onSubmit={handleSaveDefaults}
-              className="lg:col-span-2 rounded-[10px] border border-border bg-card p-4 space-y-4"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border">
-                <div>
-                  <h2 className="text-sm font-semibold text-foreground">
-                    全局协议默认参数与自动回退
-                  </h2>
-                  <p className="text-xs text-muted-foreground">
-                    当单条通道未覆写模型/音色/Base URL 时，使用此处全局默认值
-                  </p>
-                </div>
-                <Switch
-                  checked={fallbackEnabled}
-                  onCheckedChange={(v) => void handleToggleGlobalFallback(v)}
-                  label={fallbackEnabled ? "已开启自动跨协议回退" : "已关闭自动回退"}
-                  sound={false}
-                  className="text-xs text-foreground"
-                />
-              </div>
-
-              {/* Gemini Defaults */}
-              <div className="space-y-2.5">
-                <div className="text-xs font-medium text-foreground">Gemini 默认配置</div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <Input
-                    label="API Base URL"
-                    value={gemBase}
-                    onChange={setGemBase}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                  <div className="space-y-1">
-                    <label className="block text-xs text-muted-foreground">默认女声</label>
-                    <Select value={gemVoice} onValueChange={setGemVoice} sound={false}>
-                      <SelectTrigger className="h-9 rounded-[8px] text-xs mono">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {GEMINI_FEMALE_VOICES.map((v) => (
-                          <SelectItem key={v.value} value={v.value} className="text-xs">
-                            {v.value} · {v.note}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <Input
-                    label="默认 TTS 模型"
-                    value={gemTts}
-                    onChange={setGemTts}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                  <Input
-                    label="默认 STT 模型"
-                    value={gemStt}
-                    onChange={setGemStt}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                </div>
-              </div>
-
-              {/* OpenAI Defaults */}
-              <div className="space-y-2.5 pt-2 border-t border-border">
-                <div className="text-xs font-medium text-foreground">OpenAI / 兼容默认配置</div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <Input
-                    label="API Base URL"
-                    value={oaiBase}
-                    onChange={setOaiBase}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                  <div className="space-y-1">
-                    <label className="block text-xs text-muted-foreground">默认音色</label>
-                    <Select value={oaiVoice} onValueChange={setOaiVoice} sound={false}>
-                      <SelectTrigger className="h-9 rounded-[8px] text-xs mono">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {OPENAI_FEMALE_VOICES.map((v) => (
-                          <SelectItem key={v.value} value={v.value} className="text-xs">
-                            {v.value} · {v.note}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <Input
-                    label="默认 TTS 模型"
-                    value={oaiTts}
-                    onChange={setOaiTts}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                  <Input
-                    label="默认 STT 模型"
-                    value={oaiStt}
-                    onChange={setOaiStt}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                </div>
-              </div>
-
-              {/* MiniMax Defaults */}
-              <div className="space-y-2.5 pt-2 border-t border-border">
-                <div className="text-xs font-medium text-foreground">MiniMax 默认配置</div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <Input
-                    label="API Base URL"
-                    value={mmBase}
-                    onChange={setMmBase}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                  <Input
-                    label="默认音色 voice_id"
-                    value={mmVoice}
-                    onChange={setMmVoice}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                  <Input
-                    label="默认 T2A 模型"
-                    value={mmTts}
-                    onChange={setMmTts}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                  <Input
-                    label="默认 ASR 模型"
-                    value={mmStt}
-                    onChange={setMmStt}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                </div>
-              </div>
-
-              {/* Xiaomi MiMo Defaults */}
-              <div className="space-y-2.5 pt-2 border-t border-border">
-                <div className="text-xs font-medium text-foreground">小米 MiMo 默认配置</div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <Input
-                    label="API Base URL"
-                    value={mimoBase}
-                    onChange={setMimoBase}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                  <div className="space-y-1">
-                    <label className="block text-xs text-muted-foreground">默认女声</label>
-                    <Select value={mimoVoice} onValueChange={setMimoVoice} sound={false}>
-                      <SelectTrigger className="h-9 rounded-[8px] text-xs mono">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {XIAOMI_MIMO_VOICES.map((v) => (
-                          <SelectItem key={v.value} value={v.value} className="text-xs">
-                            {v.value} · {v.note}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <Input
-                    label="默认 TTS 模型"
-                    value={mimoTts}
-                    onChange={setMimoTts}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                  <Input
-                    label="默认 STT 模型"
-                    value={mimoStt}
-                    onChange={setMimoStt}
-                    classNames={{
-                      label: "text-xs text-muted-foreground mb-1",
-                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                      input: "text-xs mono",
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div className="flex justify-end pt-2 border-t border-border">
-                <StatefulButton
-                  type="submit"
-                  size="sm"
-                  state={defaultsSaveState}
-                  sound={false}
-                  loadingText="保存中…"
-                  successText="已生效"
-                  errorText="保存失败"
-                  className="h-8 px-4 rounded-[8px] text-xs"
-                >
-                  保存全部默认配置
-                </StatefulButton>
-              </div>
-            </form>
-
-            {/* Ledger Info & Month Reset */}
-            <div className="rounded-[10px] border border-border bg-card p-4 flex flex-col justify-between gap-4">
-              <div className="space-y-3">
-                <h2 className="text-sm font-semibold text-foreground">月度账本规则</h2>
-                <div className="rounded-[8px] border border-border bg-background p-3 space-y-2 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-muted-foreground">当前统计周期</span>
-                    <span className="mono font-medium text-foreground">{month} (UTC)</span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-muted-foreground">适用 Gemini 定价表</span>
-                    <span className="mono font-medium text-foreground">{pricingYear} 年费率</span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-muted-foreground">统一通道数</span>
-                    <span className="mono text-foreground">{channels.length} 条</span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-muted-foreground">数据落盘</span>
-                    <span className="mono text-foreground">SQLite WAL</span>
-                  </div>
-                </div>
-
-                <Alert variant="info" className="rounded-[8px] border border-border">
-                  <AlertTitle className="text-xs font-medium">跨月自动清零</AlertTitle>
-                  <AlertDescription className="text-xs">
-                    进入新的 UTC 自然月会自动开启新月度统计行；人工清零将同步重置全部通道本月已计费金额，请谨慎操作。
-                  </AlertDescription>
-                </Alert>
-              </div>
-
-              {confirmLedgerReset ? (
-                <div className="flex items-center gap-2">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    sound={false}
-                    onClick={() => void handleResetMonthLedger()}
-                    className="flex-1 h-8 rounded-[8px] text-xs text-destructive border-destructive/40"
-                  >
-                    确认清零 {month}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    sound={false}
-                    onClick={() => setConfirmLedgerReset(false)}
-                    className="h-8 px-3 rounded-[8px] text-xs"
-                  >
-                    取消
-                  </Button>
-                </div>
-              ) : (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  sound={false}
-                  onClick={() => setConfirmLedgerReset(true)}
-                  className="w-full h-8 rounded-[8px] text-xs"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  重置本月账本 ({month})
-                </Button>
-              )}
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground">
+            <span>
+              当前统计周期 <span className="mono text-foreground">{month} (UTC)</span> · Gemini 定价表 <span className="mono text-foreground">{pricingYear} 年费率</span>
+            </span>
+            <span>
+              各供应商独立账本重置与实时试听台请点击上方对应标签页；全局默认模型与回退链路在「路由 Router」管理
+            </span>
           </div>
         </TabsContent>
+
+        {PROTOCOLS.map((proto) => (
+          <TabsContent key={proto} value={proto} className="mt-4">
+            {renderProviderDetail(proto)}
+          </TabsContent>
+        ))}
       </Tabs>
 
       {/* Unified Add / Edit Channel Drawer */}
