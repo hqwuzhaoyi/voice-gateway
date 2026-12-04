@@ -9,18 +9,20 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::store::{LogQuery, SettingsPatch, StoreError};
-use crate::{
-    constant_time_eq, execute_stt, execute_tts, read_upload, wants_verbose, AppState, TtsRequest,
-    MAX_BODY_BYTES,
+use crate::canonical::{
+    normalize_audio_format, CanonicalSttRequest, CanonicalTtsRequest, ProtocolKind,
 };
+use crate::providers;
+use crate::router_engine::{execute_canonical_stt, execute_canonical_tts};
+use crate::store::{ChannelInput, ChannelPatch, LogQuery, SettingsPatch, StoreError};
+use crate::{constant_time_eq, read_upload, wants_verbose, AppState, MAX_BODY_BYTES};
 
 const SESSION_COOKIE_NAME: &str = "vg_admin_session";
 const SESSION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
@@ -81,6 +83,19 @@ pub fn admin_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         )
         .route("/api/admin/openai-keys/{id}/reset", post(reset_openai_key))
         .route("/api/admin/openai-keys/{id}/test", post(test_openai_key))
+        .route(
+            "/api/admin/channels",
+            get(list_channels).post(create_channel),
+        )
+        .route("/api/admin/channels/reorder", put(reorder_channels))
+        .route(
+            "/api/admin/channels/{id}",
+            put(update_channel).delete(delete_channel),
+        )
+        .route("/api/admin/channels/{id}/reset", post(reset_channel))
+        .route("/api/admin/channels/{id}/test", post(test_channel))
+        .route("/api/admin/aliases", get(list_aliases).put(upsert_alias))
+        .route("/api/admin/aliases/{alias}", delete(delete_alias))
         .route("/api/admin/ledger/reset", post(reset_ledger))
         .route("/api/admin/settings", get(get_settings).put(put_settings))
         .route("/api/admin/minimax/test", post(test_minimax))
@@ -705,7 +720,11 @@ struct AdminTestTtsReq {
     #[serde(default)]
     response_format: Option<String>,
     #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
     force_provider: Option<String>,
+    #[serde(default)]
+    force_channel_id: Option<i64>,
 }
 
 async fn test_tts(
@@ -716,14 +735,27 @@ async fn test_tts(
     if let Err(resp) = require_admin_session(&state, &headers) {
         return resp;
     }
-    let tts_req = TtsRequest {
-        model: req.model,
-        input: req.input,
+    if req.input.trim().is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "'input' is required");
+    }
+    let format = match normalize_audio_format(req.response_format.as_deref()) {
+        Ok(f) => f,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let force_proto = req
+        .force_provider
+        .as_deref()
+        .and_then(ProtocolKind::from_str_loose);
+    let canonical = CanonicalTtsRequest {
+        text: req.input,
+        instructions: req.instructions,
+        requested_model: req.model,
         voice: req.voice,
         speed: req.speed,
-        response_format: req.response_format,
+        format,
+        inbound_protocol: ProtocolKind::OpenAi,
     };
-    match execute_tts(&state, tts_req, req.force_provider.as_deref()).await {
+    match execute_canonical_tts(&state, canonical, force_proto, req.force_channel_id).await {
         Ok(outcome) => {
             let mut resp = (
                 StatusCode::OK,
@@ -759,8 +791,22 @@ async fn test_stt(
         Err(resp) => return resp,
     };
     let verbose = wants_verbose(&headers, upload.response_format.as_deref());
-    let force_provider = upload.force_provider.clone();
-    match execute_stt(&state, upload, verbose, force_provider.as_deref()).await {
+    let force_proto = upload
+        .force_provider
+        .as_deref()
+        .and_then(ProtocolKind::from_str_loose);
+    let req = CanonicalSttRequest {
+        audio: upload.data,
+        filename: upload.filename,
+        content_type: upload.content_type,
+        requested_model: upload.model,
+        language: upload.language,
+        prompt: upload.prompt,
+        verbose,
+        response_format: upload.response_format,
+        inbound_protocol: ProtocolKind::OpenAi,
+    };
+    match execute_canonical_stt(&state, req, force_proto, None).await {
         Ok(outcome) => (
             StatusCode::OK,
             Json(json!({
@@ -774,6 +820,257 @@ async fn test_stt(
         )
             .into_response(),
         Err((status, msg)) => api_error(status, msg),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Channels & Model Aliases Admin Handlers
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CreateChannelReq {
+    name: String,
+    protocol: String,
+    api_key: String,
+    #[serde(default)]
+    api_base: String,
+    #[serde(default)]
+    tts_model: String,
+    #[serde(default)]
+    stt_model: String,
+    #[serde(default)]
+    default_voice: String,
+    #[serde(default = "default_caps")]
+    capabilities: String,
+    #[serde(default)]
+    monthly_limit_usd: f64,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    extra_json: String,
+}
+
+fn default_caps() -> String {
+    "tts,stt".to_string()
+}
+
+#[derive(Deserialize)]
+struct UpdateChannelReq {
+    name: Option<String>,
+    protocol: Option<String>,
+    api_key: Option<String>,
+    api_base: Option<String>,
+    tts_model: Option<String>,
+    stt_model: Option<String>,
+    default_voice: Option<String>,
+    capabilities: Option<String>,
+    monthly_limit_usd: Option<f64>,
+    enabled: Option<bool>,
+    extra_json: Option<String>,
+}
+
+async fn list_channels(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "channels": state.store.list_channels_with_usage() })),
+    )
+        .into_response()
+}
+
+async fn create_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateChannelReq>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.create_channel(ChannelInput {
+        name: req.name,
+        protocol: req.protocol,
+        api_key: req.api_key,
+        api_base: req.api_base,
+        tts_model: req.tts_model,
+        stt_model: req.stt_model,
+        default_voice: req.default_voice,
+        capabilities: req.capabilities,
+        monthly_limit_usd: req.monthly_limit_usd,
+        enabled: req.enabled,
+        extra_json: req.extra_json,
+    }) {
+        Ok(channel) => (StatusCode::CREATED, Json(json!({ "channel": channel }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn update_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<UpdateChannelReq>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.update_channel(
+        id,
+        ChannelPatch {
+            name: req.name,
+            protocol: req.protocol,
+            api_key: req.api_key,
+            api_base: req.api_base,
+            tts_model: req.tts_model,
+            stt_model: req.stt_model,
+            default_voice: req.default_voice,
+            capabilities: req.capabilities,
+            monthly_limit_usd: req.monthly_limit_usd,
+            enabled: req.enabled,
+            extra_json: req.extra_json,
+        },
+    ) {
+        Ok(channel) => (StatusCode::OK, Json(json!({ "channel": channel }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn delete_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.delete_channel(id) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn reorder_channels(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ReorderReq>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.reorder_channels(&req.ids) {
+        Ok(channels) => (StatusCode::OK, Json(json!({ "channels": channels }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn reset_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    req: Option<Json<ResetKeyReq>>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    let clear_spend = req.map(|r| r.clear_spend).unwrap_or(false);
+    match state.store.reset_channel_usage(id, clear_spend) {
+        Ok(channel) => (StatusCode::OK, Json(json!({ "channel": channel }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn test_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    let ch = match state.store.get_channel_secret(id) {
+        Ok(c) => c,
+        Err(e) => return store_err_response(e),
+    };
+    let cfg = state.store.runtime_config();
+    match providers::probe_channel(&state.http, &ch, &cfg).await {
+        Ok((target, latency_ms)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "channel": ch.name,
+                "protocol": ch.protocol.as_str(),
+                "target": target,
+                "latency_ms": latency_ms,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": false,
+                "channel": ch.name,
+                "protocol": ch.protocol.as_str(),
+                "error": err,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpsertAliasReq {
+    alias: String,
+    target_protocol: String,
+    target_model: String,
+    #[serde(default)]
+    target_voice: Option<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+async fn list_aliases(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "aliases": state.store.list_model_aliases() })),
+    )
+        .into_response()
+}
+
+async fn upsert_alias(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertAliasReq>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.upsert_model_alias(
+        &req.alias,
+        &req.target_protocol,
+        &req.target_model,
+        req.target_voice.as_deref(),
+        req.enabled,
+    ) {
+        Ok(alias) => (StatusCode::OK, Json(json!({ "alias": alias }))).into_response(),
+        Err(e) => store_err_response(e),
+    }
+}
+
+async fn delete_alias(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(alias): Path<String>,
+) -> Response {
+    if let Err(resp) = require_admin_session(&state, &headers) {
+        return resp;
+    }
+    match state.store.delete_model_alias(&alias) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => store_err_response(e),
     }
 }
 

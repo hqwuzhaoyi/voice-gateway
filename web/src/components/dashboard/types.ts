@@ -1,5 +1,7 @@
 export type TabId = "overview" | "providers" | "routing" | "logs";
 
+export type ProtocolKind = "gemini" | "openai" | "minimax" | "xiaomi_mimo";
+
 export const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; hint: string }[] = [
   { id: "overview", label: "总览", shortLabel: "总览", hint: "G O" },
   { id: "providers", label: "通道与额度", shortLabel: "通道", hint: "G P" },
@@ -23,28 +25,70 @@ export const GEMINI_FEMALE_VOICES: { value: string; note: string }[] = [
 
 export const OPENAI_FEMALE_VOICES: { value: string; note: string }[] = [
   { value: "coral", note: "推荐 · 温暖自然" },
+  { value: "marin", note: "推荐 · 自然对话（新版首选）" },
   { value: "nova", note: "明快清晰" },
   { value: "shimmer", note: "柔和细腻" },
   { value: "sage", note: "沉稳知性" },
-  { value: "marin", note: "自然对话" },
   { value: "alloy", note: "中性均衡" },
 ];
 
+export const XIAOMI_MIMO_VOICES: { value: string; note: string }[] = [
+  { value: "冰糖", note: "推荐 · 清甜自然女声" },
+  { value: "茉莉", note: "柔和抒情女声" },
+  { value: "苏打", note: "活力轻快女声" },
+  { value: "白桦", note: "温和知性" },
+  { value: "Mia", note: "英文女声自然" },
+  { value: "Chloe", note: "英文女声明快" },
+  { value: "mimo_default", note: "官方默认" },
+];
+
 export const PROVIDER_META: Record<
-  "gemini" | "minimax" | "openai",
-  { label: string; desc: string }
+  ProtocolKind,
+  {
+    label: string;
+    short: string;
+    desc: string;
+    defaultBase: string;
+    defaultTts: string;
+    defaultStt: string;
+    defaultVoice: string;
+  }
 > = {
   gemini: {
     label: "Gemini 池",
-    desc: "多 Key 月度限额池（Vertex/AI Studio）",
+    short: "GEM",
+    desc: "多 Key 月度限额池（Vertex / AI Studio 原生与兼容）",
+    defaultBase: "https://generativelanguage.googleapis.com",
+    defaultTts: "gemini-3.8-flash-tts",
+    defaultStt: "gemini-3.8-flash",
+    defaultVoice: "Aoede",
   },
   minimax: {
     label: "MiniMax",
-    desc: "T2A v2 / ASR 兜底与中文直连",
+    short: "MM",
+    desc: "T2A v2 / ASR 兜底与中文高速直连",
+    defaultBase: "https://api.minimaxi.com",
+    defaultTts: "speech-2.8-turbo",
+    defaultStt: "asr-1.0",
+    defaultVoice: "female-shaonv",
   },
   openai: {
     label: "OpenAI 池",
-    desc: "官方或 NewAPI 兼容音频接口多 Key 池",
+    short: "OAI",
+    desc: "官方 / NewAPI 兼容音频接口与 gpt-transcribe STT",
+    defaultBase: "https://api.openai.com/v1",
+    defaultTts: "gpt-4o-mini-tts",
+    defaultStt: "gpt-transcribe",
+    defaultVoice: "coral",
+  },
+  xiaomi_mimo: {
+    label: "小米 MiMo",
+    short: "MiMo",
+    desc: "MiMo v2.5 语音合成（同步/SSE）/ v2.6 音频理解",
+    defaultBase: "https://api.xiaomimimo.com/v1",
+    defaultTts: "mimo-v2.5-tts",
+    defaultStt: "mimo-v2.6-pro",
+    defaultVoice: "冰糖",
   },
 };
 

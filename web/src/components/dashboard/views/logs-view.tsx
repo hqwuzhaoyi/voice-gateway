@@ -214,6 +214,7 @@ export function LogsView({ refreshSignal, onSelectLog }: LogsViewProps) {
               <SelectItem value="gemini">Gemini</SelectItem>
               <SelectItem value="openai">OpenAI</SelectItem>
               <SelectItem value="minimax">MiniMax</SelectItem>
+              <SelectItem value="xiaomi_mimo">小米 MiMo</SelectItem>
             </SelectContent>
           </Select>
         </div>

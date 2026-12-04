@@ -35,14 +35,19 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/ta
 import {
   api,
   type AdminSettings,
-  type GeminiKeyItem,
-  type OpenAiKeyItem,
+  type ChannelItem,
 } from "@/lib/api";
-import { OPENAI_FEMALE_VOICES, formatUsd } from "../types";
+import {
+  GEMINI_FEMALE_VOICES,
+  OPENAI_FEMALE_VOICES,
+  PROVIDER_META,
+  XIAOMI_MIMO_VOICES,
+  type ProtocolKind,
+  formatUsd,
+} from "../types";
 
 interface ProvidersViewProps {
-  keys: GeminiKeyItem[];
-  openaiKeys: OpenAiKeyItem[];
+  channels: ChannelItem[];
   settings: AdminSettings;
   month: string;
   pricingYear: number;
@@ -52,14 +57,60 @@ interface ProvidersViewProps {
   notify: (status: "success" | "error" | "info", title: string, description?: string) => void;
 }
 
-type ProviderTab = "gemini" | "openai" | "minimax";
-type KeyPoolKind = "gemini" | "openai";
-type SortableGeminiItem = Omit<GeminiKeyItem, "id"> & { id: string; numId: number };
-type SortableOpenAiItem = Omit<OpenAiKeyItem, "id"> & { id: string; numId: number };
+type ProviderTab = "all" | ProtocolKind | "defaults";
+type SortableChannelItem = Omit<ChannelItem, "id"> & { id: string; numId: number };
+
+const PROTOCOLS: ProtocolKind[] = ["gemini", "openai", "minimax", "xiaomi_mimo"];
+
+const MIMO_BASE_PRESETS = [
+  { label: "按量 api.xiaomimimo.com/v1", url: "https://api.xiaomimimo.com/v1" },
+  { label: "Token Plan token-plan-cn.xiaomimimo.com/v1", url: "https://token-plan-cn.xiaomimimo.com/v1" },
+];
+
+function extractHostBadge(urlStr: string): string {
+  const trimmed = urlStr.trim();
+  if (!trimmed) return "";
+  try {
+    return new URL(trimmed).host;
+  } catch {
+    return trimmed.replace(/^https?:\/\//i, "").split("/")[0] ?? trimmed;
+  }
+}
+
+function parseCapabilities(raw: string): { tts: boolean; stt: boolean } {
+  const parts = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length === 0) return { tts: true, stt: true };
+  return {
+    tts: parts.includes("tts"),
+    stt: parts.includes("stt"),
+  };
+}
+
+function serializeCapabilities(tts: boolean, stt: boolean): string {
+  const out: string[] = [];
+  if (tts) out.push("tts");
+  if (stt) out.push("stt");
+  return out.length > 0 ? out.join(",") : "tts,stt";
+}
+
+function defaultSecretPlaceholder(proto: ProtocolKind): string {
+  switch (proto) {
+    case "gemini":
+      return "AIza...";
+    case "openai":
+      return "sk-...";
+    case "minimax":
+      return "eyJ...";
+    case "xiaomi_mimo":
+      return "sk-... / MiMo Key";
+  }
+}
 
 export function ProvidersView({
-  keys,
-  openaiKeys,
+  channels,
   settings,
   month,
   pricingYear,
@@ -68,321 +119,323 @@ export function ProvidersView({
   onDataChanged,
   notify,
 }: ProvidersViewProps) {
-  const [providerTab, setProviderTab] = useState<ProviderTab>("gemini");
+  const [activeTab, setActiveTab] = useState<ProviderTab>("all");
 
-  // Priority-ordered pools
-  const [orderedGemini, setOrderedGemini] = useState<SortableGeminiItem[]>([]);
-  const [orderedOpenAi, setOrderedOpenAi] = useState<SortableOpenAiItem[]>([]);
-  const [probingTag, setProbingTag] = useState<string | null>(null);
-  const [confirmDeleteTag, setConfirmDeleteTag] = useState<string | null>(null);
-
-  // Add / Edit drawer state (shared between Gemini & OpenAI)
+  // Add / Edit Channel Drawer
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerKind, setDrawerKind] = useState<KeyPoolKind>("gemini");
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editingMasked, setEditingMasked] = useState("");
+  const [formProtocol, setFormProtocol] = useState<ProtocolKind>("gemini");
   const [formName, setFormName] = useState("");
   const [formSecret, setFormSecret] = useState("");
   const [formApiBase, setFormApiBase] = useState("");
-  const [formLimit, setFormLimit] = useState("38.0");
+  const [formTtsModel, setFormTtsModel] = useState("");
+  const [formSttModel, setFormSttModel] = useState("");
+  const [formDefaultVoice, setFormDefaultVoice] = useState("");
+  const [formCapTts, setFormCapTts] = useState(true);
+  const [formCapStt, setFormCapStt] = useState(true);
+  const [formLimit, setFormLimit] = useState("20");
   const [formEnabled, setFormEnabled] = useState(true);
-  const [saveKeyState, setSaveKeyState] = useState<ButtonState>("idle");
+  const [saveChannelState, setSaveChannelState] = useState<ButtonState>("idle");
 
-  // OpenAI defaults card state
-  const [oaiBase, setOaiBase] = useState(settings.openai_api_base);
-  const [oaiTtsModel, setOaiTtsModel] = useState(settings.openai_tts_model);
-  const [oaiSttModel, setOaiSttModel] = useState(settings.openai_stt_model);
-  const [oaiVoice, setOaiVoice] = useState(settings.openai_default_voice);
-  const [oaiSaveState, setOaiSaveState] = useState<ButtonState>("idle");
-
-  // MiniMax card state
-  const [mmBase, setMmBase] = useState(settings.minimax_api_base);
-  const [mmSttModel, setMmSttModel] = useState(settings.minimax_stt_model);
-  const [mmTtsModel, setMmTtsModel] = useState(settings.minimax_tts_model);
-  const [mmVoice, setMmVoice] = useState(settings.minimax_default_voice);
-  const [mmNewKey, setMmNewKey] = useState("");
-  const [fallbackEnabled, setFallbackEnabled] = useState(settings.fallback_enabled);
-  const [mmSaveState, setMmSaveState] = useState<ButtonState>("idle");
-  const [mmTestState, setMmTestState] = useState<ButtonState>("idle");
+  // Inline row actions
+  const [probingId, setProbingId] = useState<number | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [confirmLedgerReset, setConfirmLedgerReset] = useState(false);
 
-  useEffect(() => {
-    setOrderedGemini(keys.map((k) => ({ ...k, numId: k.id, id: String(k.id) })));
-  }, [keys]);
+  // Global defaults form (all 4 protocols)
+  const [gemBase, setGemBase] = useState(settings.gemini_api_base);
+  const [gemTts, setGemTts] = useState(settings.gemini_tts_model);
+  const [gemStt, setGemStt] = useState(settings.gemini_stt_model);
+  const [gemVoice, setGemVoice] = useState(settings.gemini_default_voice);
+
+  const [oaiBase, setOaiBase] = useState(settings.openai_api_base);
+  const [oaiTts, setOaiTts] = useState(settings.openai_tts_model);
+  const [oaiStt, setOaiStt] = useState(settings.openai_stt_model);
+  const [oaiVoice, setOaiVoice] = useState(settings.openai_default_voice);
+
+  const [mmBase, setMmBase] = useState(settings.minimax_api_base);
+  const [mmTts, setMmTts] = useState(settings.minimax_tts_model);
+  const [mmStt, setMmStt] = useState(settings.minimax_stt_model);
+  const [mmVoice, setMmVoice] = useState(settings.minimax_default_voice);
+
+  const [mimoBase, setMimoBase] = useState(settings.xiaomi_mimo_api_base);
+  const [mimoTts, setMimoTts] = useState(settings.xiaomi_mimo_tts_model);
+  const [mimoStt, setMimoStt] = useState(settings.xiaomi_mimo_stt_model);
+  const [mimoVoice, setMimoVoice] = useState(settings.xiaomi_mimo_default_voice);
+
+  const [fallbackEnabled, setFallbackEnabled] = useState(settings.fallback_enabled);
+  const [defaultsSaveState, setDefaultsSaveState] = useState<ButtonState>("idle");
 
   useEffect(() => {
-    setOrderedOpenAi(openaiKeys.map((k) => ({ ...k, numId: k.id, id: String(k.id) })));
-  }, [openaiKeys]);
-
-  useEffect(() => {
+    setGemBase(settings.gemini_api_base);
+    setGemTts(settings.gemini_tts_model);
+    setGemStt(settings.gemini_stt_model);
+    setGemVoice(settings.gemini_default_voice);
     setOaiBase(settings.openai_api_base);
-    setOaiTtsModel(settings.openai_tts_model);
-    setOaiSttModel(settings.openai_stt_model);
+    setOaiTts(settings.openai_tts_model);
+    setOaiStt(settings.openai_stt_model);
     setOaiVoice(settings.openai_default_voice);
     setMmBase(settings.minimax_api_base);
-    setMmSttModel(settings.minimax_stt_model);
-    setMmTtsModel(settings.minimax_tts_model);
+    setMmTts(settings.minimax_tts_model);
+    setMmStt(settings.minimax_stt_model);
     setMmVoice(settings.minimax_default_voice);
+    setMimoBase(settings.xiaomi_mimo_api_base);
+    setMimoTts(settings.xiaomi_mimo_tts_model);
+    setMimoStt(settings.xiaomi_mimo_stt_model);
+    setMimoVoice(settings.xiaomi_mimo_default_voice);
     setFallbackEnabled(settings.fallback_enabled);
   }, [settings]);
 
-  useEffect(() => {
-    if (addDrawerRequested) {
-      openCreateDrawer(providerTab === "openai" ? "openai" : "gemini");
-      onAddDrawerConsumed();
+  const applyProtocolDefaults = (proto: ProtocolKind, prevProto?: ProtocolKind) => {
+    const nextMeta = PROVIDER_META[proto];
+    const prevMeta = prevProto ? PROVIDER_META[prevProto] : null;
+    if (!formApiBase.trim() || (prevMeta && formApiBase === prevMeta.defaultBase)) {
+      setFormApiBase(nextMeta.defaultBase);
     }
-  }, [addDrawerRequested, onAddDrawerConsumed, providerTab]);
+    if (!formTtsModel.trim() || (prevMeta && formTtsModel === prevMeta.defaultTts)) {
+      setFormTtsModel(nextMeta.defaultTts);
+    }
+    if (!formSttModel.trim() || (prevMeta && formSttModel === prevMeta.defaultStt)) {
+      setFormSttModel(nextMeta.defaultStt);
+    }
+    if (!formDefaultVoice.trim() || (prevMeta && formDefaultVoice === prevMeta.defaultVoice)) {
+      setFormDefaultVoice(nextMeta.defaultVoice);
+    }
+  };
 
-  function openCreateDrawer(kind: KeyPoolKind) {
-    setDrawerKind(kind);
+  const openCreateDrawer = (initialProto?: ProtocolKind) => {
+    const proto: ProtocolKind =
+      initialProto ?? (PROTOCOLS.includes(activeTab as ProtocolKind) ? (activeTab as ProtocolKind) : "gemini");
+    const meta = PROVIDER_META[proto];
     setEditingId(null);
     setEditingMasked("");
+    setFormProtocol(proto);
     setFormName("");
     setFormSecret("");
-    setFormApiBase("");
-    setFormLimit(kind === "openai" ? "20.0" : "10.0");
+    setFormApiBase(meta.defaultBase);
+    setFormTtsModel(meta.defaultTts);
+    setFormSttModel(meta.defaultStt);
+    setFormDefaultVoice(meta.defaultVoice);
+    setFormCapTts(true);
+    setFormCapStt(true);
+    setFormLimit(proto === "gemini" || proto === "openai" ? "20" : "0");
     setFormEnabled(true);
-    setSaveKeyState("idle");
     setDrawerOpen(true);
-  }
+  };
 
-  function openEditDrawer(kind: KeyPoolKind, k: GeminiKeyItem | OpenAiKeyItem) {
-    setDrawerKind(kind);
-    setEditingId(k.id);
-    setEditingMasked(k.masked_key);
-    setFormName(k.name);
+  const openEditDrawer = (item: ChannelItem) => {
+    const caps = parseCapabilities(item.capabilities);
+    setEditingId(item.id);
+    setEditingMasked(item.masked_key);
+    setFormProtocol(item.protocol);
+    setFormName(item.name);
     setFormSecret("");
-    setFormApiBase("api_base" in k ? k.api_base : "");
-    setFormLimit(String(k.monthly_limit_usd));
-    setFormEnabled(k.enabled);
-    setSaveKeyState("idle");
+    setFormApiBase(item.api_base);
+    setFormTtsModel(item.tts_model);
+    setFormSttModel(item.stt_model);
+    setFormDefaultVoice(item.default_voice);
+    setFormCapTts(caps.tts);
+    setFormCapStt(caps.stt);
+    setFormLimit(String(item.monthly_limit_usd));
+    setFormEnabled(item.enabled);
     setDrawerOpen(true);
-  }
+  };
 
-  const handleReorder = async <T extends { numId: number }>(
-    kind: KeyPoolKind,
-    next: T[],
-  ) => {
-    if (kind === "gemini") {
-      setOrderedGemini(next as unknown as SortableGeminiItem[]);
-    } else {
-      setOrderedOpenAi(next as unknown as SortableOpenAiItem[]);
+  useEffect(() => {
+    if (addDrawerRequested) {
+      openCreateDrawer();
+      onAddDrawerConsumed();
     }
+  }, [addDrawerRequested]);
+
+  const handleProtocolChange = (nextProtoStr: string) => {
+    const nextProto = nextProtoStr as ProtocolKind;
+    const prevProto = formProtocol;
+    setFormProtocol(nextProto);
+    if (editingId === null) {
+      applyProtocolDefaults(nextProto, prevProto);
+    }
+  };
+
+  const handleReorder = async (
+    filterProto: ProtocolKind | "all",
+    nextSubset: SortableChannelItem[],
+  ) => {
     try {
-      const ids = next.map((k) => k.numId);
-      if (kind === "gemini") {
-        await api.reorderKeys(ids);
+      let fullIds: number[];
+      if (filterProto === "all") {
+        fullIds = nextSubset.map((k) => k.numId);
       } else {
-        await api.reorderOpenAiKeys(ids);
+        const subsetIdsQueue = nextSubset.map((k) => k.numId);
+        fullIds = channels.map((ch) =>
+          ch.protocol === filterProto ? (subsetIdsQueue.shift() ?? ch.id) : ch.id,
+        );
       }
-      notify("success", "优先级已更新", "新顺序将在下一通请求立即生效");
+      await api.reorderChannels(fullIds);
+      notify("success", "通道优先级顺序已更新");
       await onDataChanged();
     } catch (err) {
       notify("error", "排序保存失败", err instanceof Error ? err.message : undefined);
-      await onDataChanged();
     }
   };
 
-  const handleToggleEnabled = async (
-    kind: KeyPoolKind,
-    id: number,
-    name: string,
-    nextEnabled: boolean,
-  ) => {
+  const handleToggleEnabled = async (item: ChannelItem, nextEnabled: boolean) => {
     try {
-      if (kind === "gemini") {
-        await api.updateKey(id, { enabled: nextEnabled });
-      } else {
-        await api.updateOpenAiKey(id, { enabled: nextEnabled });
-      }
-      notify("info", `${name} 已${nextEnabled ? "启用" : "停用"}`);
+      await api.updateChannel(item.id, { enabled: nextEnabled });
+      notify(
+        "success",
+        nextEnabled ? `已启用「${item.name}」` : `已禁用「${item.name}」`,
+      );
       await onDataChanged();
     } catch (err) {
-      notify("error", "状态切换失败", err instanceof Error ? err.message : undefined);
+      notify("error", "状态更新失败", err instanceof Error ? err.message : undefined);
     }
   };
 
-  const handleProbeKey = async (kind: KeyPoolKind, id: number, name: string) => {
-    const tag = `${kind}-${id}`;
-    setProbingTag(tag);
+  const handleProbeChannel = async (item: ChannelItem) => {
+    setProbingId(item.id);
     try {
-      if (kind === "gemini") {
-        const res = await api.testKey(id);
-        if (res.ok) {
-          notify("success", `${name} 连通正常`, `${res.model} · ${res.latency_ms} ms`);
-        } else {
-          notify("error", `${name} 探测异常`, res.error);
-        }
+      const res = await api.testChannel(item.id);
+      if (res.ok) {
+        notify(
+          "success",
+          `${item.name} 连通正常`,
+          `${res.protocol} · ${res.target ?? ""} · ${res.latency_ms ?? 0} ms`,
+        );
       } else {
-        const res = await api.testOpenAiKey(id);
-        if (res.ok) {
-          notify("success", `${name} 连通正常`, `${res.base} · ${res.latency_ms} ms`);
-        } else {
-          notify("error", `${name} 探测异常`, res.error);
-        }
+        notify("error", `${item.name} 探测异常`, res.error);
       }
     } catch (err) {
-      notify("error", `${name} 探测失败`, err instanceof Error ? err.message : undefined);
+      notify("error", `${item.name} 探测失败`, err instanceof Error ? err.message : undefined);
     } finally {
-      setProbingTag(null);
+      setProbingId(null);
     }
   };
 
-  const handleResetKey = async (kind: KeyPoolKind, id: number, name: string) => {
+  const handleResetChannel = async (item: ChannelItem) => {
     try {
-      if (kind === "gemini") {
-        await api.resetKey(id, false);
-      } else {
-        await api.resetOpenAiKey(id, false);
-      }
-      notify("success", `${name} 已恢复可用状态`, "保留本月已计费用，仅清除耗尽标记");
+      await api.resetChannel(item.id, false);
+      notify("success", `${item.name} 已恢复可用状态`, "保留本月已计费用，仅清除耗尽标记");
       await onDataChanged();
     } catch (err) {
       notify("error", "复位失败", err instanceof Error ? err.message : undefined);
     }
   };
 
-  const handleDeleteKey = async (kind: KeyPoolKind, id: number, name: string) => {
+  const handleDeleteChannel = async (item: ChannelItem) => {
     try {
-      if (kind === "gemini") {
-        await api.deleteKey(id);
-      } else {
-        await api.deleteOpenAiKey(id);
-      }
-      setConfirmDeleteTag(null);
-      notify("success", `已删除 Key「${name}」`);
+      await api.deleteChannel(item.id);
+      setConfirmDeleteId(null);
+      notify("success", `已删除通道「${item.name}」`);
       await onDataChanged();
     } catch (err) {
       notify("error", "删除失败", err instanceof Error ? err.message : undefined);
     }
   };
 
-  const handleSaveKeySubmit = async (e: FormEvent) => {
+  const handleSaveChannelSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const limitNum = Number(formLimit);
     if (!formName.trim() || !Number.isFinite(limitNum) || limitNum < 0) {
-      notify("error", "请填写有效名称和月度额度上限（USD >= 0）");
+      notify("error", "请填写有效名称和月度封顶金额（USD >= 0，0 表示不封顶）");
+      return;
+    }
+    if (!formCapTts && !formCapStt) {
+      notify("error", "请至少启用 TTS 或 STT 中的一项能力");
       return;
     }
     if (editingId === null && !formSecret.trim()) {
-      notify(
-        "error",
-        drawerKind === "openai"
-          ? "新建 Key 必须填写 OpenAI API Key"
-          : "新建 Key 必须填写 Gemini API Key",
-      );
+      notify("error", `新建 ${PROVIDER_META[formProtocol].label} 通道必须填写 API Key`);
       return;
     }
-    setSaveKeyState("loading");
+    setSaveChannelState("loading");
+    const capsStr = serializeCapabilities(formCapTts, formCapStt);
     try {
-      if (drawerKind === "gemini") {
-        if (editingId !== null) {
-          await api.updateKey(editingId, {
-            name: formName.trim(),
-            api_key: formSecret.trim() ? formSecret.trim() : undefined,
-            monthly_limit_usd: limitNum,
-            enabled: formEnabled,
-          });
-          notify("success", `已更新 Gemini Key「${formName.trim()}」`);
-        } else {
-          await api.createKey({
-            name: formName.trim(),
-            api_key: formSecret.trim(),
-            monthly_limit_usd: limitNum,
-            enabled: formEnabled,
-          });
-          notify("success", `已添加 Gemini Key「${formName.trim()}」`);
-        }
-      } else if (editingId !== null) {
-        await api.updateOpenAiKey(editingId, {
+      if (editingId !== null) {
+        await api.updateChannel(editingId, {
           name: formName.trim(),
+          protocol: formProtocol,
           api_key: formSecret.trim() ? formSecret.trim() : undefined,
           api_base: formApiBase.trim(),
+          tts_model: formTtsModel.trim(),
+          stt_model: formSttModel.trim(),
+          default_voice: formDefaultVoice.trim(),
+          capabilities: capsStr,
           monthly_limit_usd: limitNum,
           enabled: formEnabled,
         });
-        notify("success", `已更新 OpenAI Key「${formName.trim()}」`);
+        notify("success", `已更新通道「${formName.trim()}」`);
       } else {
-        await api.createOpenAiKey({
+        await api.createChannel({
           name: formName.trim(),
+          protocol: formProtocol,
           api_key: formSecret.trim(),
           api_base: formApiBase.trim(),
+          tts_model: formTtsModel.trim(),
+          stt_model: formSttModel.trim(),
+          default_voice: formDefaultVoice.trim(),
+          capabilities: capsStr,
           monthly_limit_usd: limitNum,
           enabled: formEnabled,
         });
-        notify("success", `已添加 OpenAI Key「${formName.trim()}」`);
+        notify("success", `已添加通道「${formName.trim()}」`);
       }
-      setSaveKeyState("success");
-      setDrawerOpen(false);
+      setSaveChannelState("success");
       await onDataChanged();
+      setTimeout(() => {
+        setSaveChannelState("idle");
+        setDrawerOpen(false);
+      }, 320);
     } catch (err) {
-      setSaveKeyState("error");
+      setSaveChannelState("error");
       notify("error", "保存失败", err instanceof Error ? err.message : undefined);
-      setTimeout(() => setSaveKeyState("idle"), 1600);
+      setTimeout(() => setSaveChannelState("idle"), 1500);
     }
   };
 
-  const handleSaveOpenAiDefaults = async (e: FormEvent) => {
+  const handleToggleGlobalFallback = async (nextVal: boolean) => {
+    setFallbackEnabled(nextVal);
+    try {
+      await api.updateSettings({ fallback_enabled: nextVal });
+      notify("success", nextVal ? "已开启自动跨协议回退" : "已关闭自动回退");
+      await onDataChanged();
+    } catch (err) {
+      setFallbackEnabled(!nextVal);
+      notify("error", "更新回退开关失败", err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleSaveDefaults = async (e: FormEvent) => {
     e.preventDefault();
-    setOaiSaveState("loading");
+    setDefaultsSaveState("loading");
     try {
       await api.updateSettings({
-        openai_api_base: oaiBase,
-        openai_tts_model: oaiTtsModel,
-        openai_stt_model: oaiSttModel,
-        openai_default_voice: oaiVoice,
+        gemini_api_base: gemBase.trim(),
+        gemini_tts_model: gemTts.trim(),
+        gemini_stt_model: gemStt.trim(),
+        gemini_default_voice: gemVoice.trim(),
+        openai_api_base: oaiBase.trim(),
+        openai_tts_model: oaiTts.trim(),
+        openai_stt_model: oaiStt.trim(),
+        openai_default_voice: oaiVoice.trim(),
+        minimax_api_base: mmBase.trim(),
+        minimax_tts_model: mmTts.trim(),
+        minimax_stt_model: mmStt.trim(),
+        minimax_default_voice: mmVoice.trim(),
+        xiaomi_mimo_api_base: mimoBase.trim(),
+        xiaomi_mimo_tts_model: mimoTts.trim(),
+        xiaomi_mimo_stt_model: mimoStt.trim(),
+        xiaomi_mimo_default_voice: mimoVoice.trim(),
       });
-      setOaiSaveState("success");
-      notify("success", "OpenAI 全局默认配置已热更新");
+      setDefaultsSaveState("success");
+      notify("success", "全局协议默认参数已保存并生效");
       await onDataChanged();
-      setTimeout(() => setOaiSaveState("idle"), 1500);
     } catch (err) {
-      setOaiSaveState("error");
-      notify("error", "保存失败", err instanceof Error ? err.message : undefined);
-      setTimeout(() => setOaiSaveState("idle"), 1600);
-    }
-  };
-
-  const handleSaveMinimax = async (e: FormEvent) => {
-    e.preventDefault();
-    setMmSaveState("loading");
-    try {
-      await api.updateSettings({
-        minimax_api_base: mmBase,
-        minimax_stt_model: mmSttModel,
-        minimax_tts_model: mmTtsModel,
-        minimax_default_voice: mmVoice,
-        minimax_api_key: mmNewKey.trim() ? mmNewKey.trim() : undefined,
-        fallback_enabled: fallbackEnabled,
-      });
-      setMmNewKey("");
-      setMmSaveState("success");
-      notify("success", "MiniMax 配置已热更新");
-      await onDataChanged();
-      setTimeout(() => setMmSaveState("idle"), 1500);
-    } catch (err) {
-      setMmSaveState("error");
-      notify("error", "保存失败", err instanceof Error ? err.message : undefined);
-      setTimeout(() => setMmSaveState("idle"), 1600);
-    }
-  };
-
-  const handleTestMinimax = async () => {
-    setMmTestState("loading");
-    try {
-      const res = await api.testMinimax();
-      if (res.ok) {
-        setMmTestState("success");
-        notify("success", "MiniMax 连通正常", `${res.model} · ${res.latency_ms} ms`);
-      } else {
-        setMmTestState("error");
-        notify("error", "MiniMax 探测失败", res.error);
-      }
-    } catch (err) {
-      setMmTestState("error");
-      notify("error", "MiniMax 请求异常", err instanceof Error ? err.message : undefined);
+      setDefaultsSaveState("error");
+      notify("error", "保存默认参数失败", err instanceof Error ? err.message : undefined);
     } finally {
-      setTimeout(() => setMmTestState("idle"), 1600);
+      setTimeout(() => setDefaultsSaveState("idle"), 1400);
     }
   };
 
@@ -397,441 +450,540 @@ export function ProvidersView({
     }
   };
 
-  const renderKeyPoolCard = <T extends SortableGeminiItem & { api_base?: string }>(
-    kind: KeyPoolKind,
-    title: string,
-    subtitle: string,
-    items: T[],
-    emptyLabel: string,
-  ) => (
-    <section className="rounded-[10px] border border-border bg-card p-4 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="text-sm font-semibold text-foreground">{title}</h2>
-          <p className="text-xs text-muted-foreground">{subtitle}</p>
-        </div>
-        <Button
-          variant="primary"
-          size="sm"
-          sound={false}
-          onClick={() => openCreateDrawer(kind)}
-          className="h-8 px-3 rounded-[8px] text-xs"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          添加 Key
-        </Button>
-      </div>
+  const renderChannelPool = (filterProto: ProtocolKind | "all") => {
+    const filtered =
+      filterProto === "all"
+        ? channels
+        : channels.filter((c) => c.protocol === filterProto);
 
-      {items.length === 0 ? (
-        <div className="rounded-[8px] border border-dashed border-border py-8 text-center text-xs text-muted-foreground">
-          {emptyLabel}
+    const sortableItems: SortableChannelItem[] = filtered.map((c) => ({
+      ...c,
+      id: `ch-${c.id}`,
+      numId: c.id,
+    }));
+
+    const title =
+      filterProto === "all"
+        ? "全部上游协议通道"
+        : `${PROVIDER_META[filterProto].label} 通道`;
+    const subtitle =
+      filterProto === "all"
+        ? "同协议内按从上到下优先级顺次调度，跨协议按默认链路自动回退；拖动手柄调整顺序"
+        : PROVIDER_META[filterProto].desc;
+
+    return (
+      <section className="rounded-[10px] border border-border bg-card p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">{title}</h2>
+            <p className="text-xs text-muted-foreground">{subtitle}</p>
+          </div>
+          <Button
+            variant="primary"
+            size="sm"
+            sound={false}
+            onClick={() => openCreateDrawer(filterProto === "all" ? "gemini" : filterProto)}
+            className="h-8 px-3 rounded-[8px] text-xs"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            添加通道
+          </Button>
         </div>
-      ) : (
-        <SortableList
-          items={items}
-          onItemsChange={(next) => void handleReorder(kind, next)}
-          getItemLabel={(item) => item.name}
-          label={`${title} 优先级列表`}
-          labels={{
-            reorder: "拖动或用上下方向键调整 {item} 优先级",
-            undo: "撤销排序",
-          }}
-          className="max-w-none space-y-2"
-        >
-          {(listItems) => (
-            <>
-              <SortableListGroup aria-label={`${title} 优先级列表`}>
-                {listItems.map((item, idx) => {
-                  const pct =
-                    item.monthly_limit_usd > 0
-                      ? Math.min(100, (item.spent_usd / item.monthly_limit_usd) * 100)
-                      : 0;
-                  const tag = `${kind}-${item.numId}`;
-                  const isDeleting = confirmDeleteTag === tag;
-                  const rawKey =
-                    kind === "gemini"
-                      ? keys.find((k) => k.id === item.numId)
-                      : openaiKeys.find((k) => k.id === item.numId);
-                  return (
-                    <SortableListItem
-                      key={item.id}
-                      id={item.id}
-                      className="rounded-[10px] border border-border bg-background p-3 gap-2.5 flex-wrap sm:flex-nowrap"
-                    >
-                      <SortableListHandle className="h-8 w-8 rounded-[7px]" />
-                      <SortableListItemContent className="space-y-1.5 basis-[calc(100%-3rem)] sm:basis-auto">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2 min-w-0">
-                            <span className="mono text-[11px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
-                              #{idx + 1}
-                            </span>
-                            <span className="text-sm font-medium text-foreground">
-                              {item.name}
-                            </span>
-                            <span className="mono text-xs text-muted-foreground">
-                              {item.masked_key}
-                            </span>
-                            {kind === "openai" && item.api_base ? (
-                              <span
-                                className="mono text-[11px] px-1.5 py-0.5 rounded border border-border text-muted-foreground truncate max-w-[200px]"
-                                title={item.api_base}
-                              >
-                                {item.api_base}
+
+        {sortableItems.length === 0 ? (
+          <div className="rounded-[8px] border border-dashed border-border py-8 text-center text-xs text-muted-foreground">
+            当前分类暂无配置通道，点击右上角「添加通道」即可接入。
+          </div>
+        ) : (
+          <SortableList
+            items={sortableItems}
+            onItemsChange={(next) => void handleReorder(filterProto, next)}
+            getItemLabel={(item) => item.name}
+            label="上游通道优先级排序"
+            labels={{
+              reorder: "拖动或用上下方向键调整 {item} 优先级",
+              undo: "撤销排序",
+            }}
+            className="max-w-none space-y-2"
+          >
+            {(listItems) => (
+              <>
+                <SortableListGroup aria-label="上游通道优先级排序">
+                  {listItems.map((item, idx) => {
+                    const raw = channels.find((c) => c.id === item.numId);
+                    if (!raw) return null;
+                    const meta = PROVIDER_META[raw.protocol];
+                    const caps = parseCapabilities(raw.capabilities);
+                    const hasCap = raw.monthly_limit_usd > 0;
+                    const pct = hasCap
+                      ? Math.min(100, (raw.spent_usd / raw.monthly_limit_usd) * 100)
+                      : 100;
+                    const hostBadge = extractHostBadge(raw.api_base);
+                    const isDeleting = confirmDeleteId === raw.id;
+
+                    return (
+                      <SortableListItem
+                        key={item.id}
+                        id={item.id}
+                        className="rounded-[10px] border border-border bg-background p-3 gap-2.5 flex-wrap sm:flex-nowrap"
+                      >
+                        <SortableListHandle className="h-8 w-8 rounded-[7px]" />
+                        <SortableListItemContent className="space-y-2 basis-[calc(100%-3rem)] sm:basis-auto">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              <span className="mono text-[11px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                                #{idx + 1}
                               </span>
-                            ) : null}
-                            {!item.enabled ? (
-                              <AnimatedBadge size="sm" status="neutral">
-                                已停用
-                              </AnimatedBadge>
-                            ) : item.exhausted ? (
-                              <AnimatedBadge size="sm" status="danger">
-                                本月已耗尽
-                              </AnimatedBadge>
-                            ) : (
-                              <AnimatedBadge size="sm" status="success">
-                                活跃
-                              </AnimatedBadge>
-                            )}
+                              <span className="mono text-[11px] px-1.5 py-0.5 rounded bg-foreground/10 text-foreground font-medium">
+                                {meta?.short ?? raw.protocol}
+                              </span>
+                              <span className="text-sm font-medium text-foreground truncate">
+                                {raw.name}
+                              </span>
+                              <span className="mono text-xs text-muted-foreground">
+                                {raw.masked_key}
+                              </span>
+                              {hostBadge ? (
+                                <span className="mono text-[11px] px-1.5 py-0.5 rounded border border-border bg-card text-muted-foreground truncate max-w-[200px]">
+                                  {hostBadge}
+                                </span>
+                              ) : null}
+                              {caps.tts ? (
+                                <span className="mono text-[10px] px-1.5 py-0.5 rounded border border-border text-muted-foreground">
+                                  TTS
+                                </span>
+                              ) : null}
+                              {caps.stt ? (
+                                <span className="mono text-[10px] px-1.5 py-0.5 rounded border border-border text-muted-foreground">
+                                  STT
+                                </span>
+                              ) : null}
+                              {!raw.enabled ? (
+                                <AnimatedBadge size="sm" status="neutral">
+                                  已禁用
+                                </AnimatedBadge>
+                              ) : raw.exhausted ? (
+                                <AnimatedBadge size="sm" status="danger">
+                                  已耗尽
+                                </AnimatedBadge>
+                              ) : (
+                                <AnimatedBadge size="sm" status="success">
+                                  可用
+                                </AnimatedBadge>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="mono tabular text-xs text-foreground">
+                                {hasCap
+                                  ? `${formatUsd(raw.spent_usd)} / ${formatUsd(raw.monthly_limit_usd)}`
+                                  : `${formatUsd(raw.spent_usd)} · 不限额 (${raw.requests} 次)`}
+                              </span>
+                              <Switch
+                                checked={raw.enabled}
+                                onCheckedChange={(v) => void handleToggleEnabled(raw, v)}
+                                sound={false}
+                                aria-label={`切换 ${raw.name} 启用状态`}
+                              />
+                            </div>
                           </div>
 
-                          <div className="flex items-center gap-2 mono tabular text-xs text-foreground">
-                            <span>{formatUsd(item.spent_usd)}</span>
-                            <span className="text-muted-foreground">/</span>
-                            <span className="text-muted-foreground">
-                              {formatUsd(item.monthly_limit_usd)}
+                          <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
+                            <div
+                              className={
+                                !raw.enabled
+                                  ? "h-full rounded-full bg-muted-foreground/40"
+                                  : raw.exhausted
+                                    ? "h-full rounded-full bg-[var(--status-err-fg)]"
+                                    : hasCap
+                                      ? "h-full rounded-full bg-foreground"
+                                      : "h-full rounded-full bg-[var(--status-ok-fg)]"
+                              }
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                            <span className="mono tabular truncate">
+                              {raw.tts_model ? `TTS ${raw.tts_model}` : ""}
+                              {raw.tts_model && raw.stt_model ? " · " : ""}
+                              {raw.stt_model ? `STT ${raw.stt_model}` : ""}
+                              {raw.default_voice ? ` · ${raw.default_voice}` : ""}
                             </span>
-                            <span className="text-[11px] text-muted-foreground ml-1">
-                              ({item.requests} 次)
-                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                sound={false}
+                                disabled={probingId === raw.id}
+                                onClick={() => void handleProbeChannel(raw)}
+                                className="h-7 px-2 rounded-[6px] text-xs"
+                              >
+                                <Activity className="h-3 w-3" />
+                                {probingId === raw.id ? "探测中…" : "测试"}
+                              </Button>
+                              {raw.exhausted ? (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  sound={false}
+                                  onClick={() => void handleResetChannel(raw)}
+                                  className="h-7 px-2 rounded-[6px] text-xs"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  复位
+                                </Button>
+                              ) : null}
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                sound={false}
+                                onClick={() => openEditDrawer(raw)}
+                                className="h-7 px-2 rounded-[6px] text-xs"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                编辑
+                              </Button>
+                              {isDeleting ? (
+                                <div className="flex items-center gap-1">
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    sound={false}
+                                    onClick={() => void handleDeleteChannel(raw)}
+                                    className="h-7 px-2 rounded-[6px] text-xs text-destructive border-destructive/40"
+                                  >
+                                    确认删除
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    sound={false}
+                                    onClick={() => setConfirmDeleteId(null)}
+                                    className="h-7 px-2 rounded-[6px] text-xs"
+                                  >
+                                    取消
+                                  </Button>
+                                </div>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  sound={false}
+                                  onClick={() => setConfirmDeleteId(raw.id)}
+                                  className="h-7 px-2 rounded-[6px] text-xs text-muted-foreground hover:text-destructive"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  删除
+                                </Button>
+                              )}
+                            </div>
                           </div>
-                        </div>
-
-                        <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-foreground transition-all"
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                      </SortableListItemContent>
-
-                      <div className="flex w-full sm:w-auto items-center justify-end gap-1.5 shrink-0 pt-1 sm:pt-0">
-                        <Switch
-                          checked={item.enabled}
-                          onCheckedChange={(checked) =>
-                            handleToggleEnabled(kind, item.numId, item.name, checked)
-                          }
-                          ariaLabel={`启用 ${item.name}`}
-                          sound={false}
-                        />
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          sound={false}
-                          disabled={probingTag === tag}
-                          onClick={() => handleProbeKey(kind, item.numId, item.name)}
-                          className="h-8 px-2.5 rounded-[7px] text-xs whitespace-nowrap shrink-0"
-                        >
-                          <Activity className="h-3.5 w-3.5" />
-                          {probingTag === tag ? "测试中" : "测试"}
-                        </Button>
-                        {item.exhausted ? (
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            sound={false}
-                            onClick={() => handleResetKey(kind, item.numId, item.name)}
-                            className="h-8 px-2.5 rounded-[7px] text-xs whitespace-nowrap shrink-0"
-                          >
-                            <RotateCcw className="h-3.5 w-3.5" />
-                            复位
-                          </Button>
-                        ) : null}
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          sound={false}
-                          aria-label={`编辑 ${item.name}`}
-                          onClick={() => rawKey && openEditDrawer(kind, rawKey)}
-                          className="h-8 w-8 rounded-[7px]"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </Button>
-                        {isDeleting ? (
-                          <div className="flex items-center gap-1">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              sound={false}
-                              onClick={() => handleDeleteKey(kind, item.numId, item.name)}
-                              className="h-8 px-2 rounded-[7px] text-xs text-destructive border-destructive/40 whitespace-nowrap shrink-0"
-                            >
-                              确认删除
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              sound={false}
-                              onClick={() => setConfirmDeleteTag(null)}
-                              className="h-8 px-2 rounded-[7px] text-xs whitespace-nowrap shrink-0"
-                            >
-                              取消
-                            </Button>
-                          </div>
-                        ) : (
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            sound={false}
-                            aria-label={`删除 ${item.name}`}
-                            onClick={() => setConfirmDeleteTag(tag)}
-                            className="h-8 w-8 rounded-[7px] text-muted-foreground hover:text-destructive"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
-                        )}
-                      </div>
-                    </SortableListItem>
-                  );
-                })}
-              </SortableListGroup>
-              <SortableListUndo />
-            </>
-          )}
-        </SortableList>
-      )}
-    </section>
-  );
+                        </SortableListItemContent>
+                      </SortableListItem>
+                    );
+                  })}
+                </SortableListGroup>
+                <div className="flex justify-end pt-1">
+                  <SortableListUndo className="h-7 px-2.5 text-xs rounded-[7px]" />
+                </div>
+              </>
+            )}
+          </SortableList>
+        )}
+      </section>
+    );
+  };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <Tabs
-        value={providerTab}
-        onValueChange={(v) => setProviderTab(v as ProviderTab)}
-        variant="segment"
+        value={activeTab}
+        onValueChange={(v) => setActiveTab(v as ProviderTab)}
         sound={false}
       >
-        <TabsList className="h-9">
-          <TabsTrigger value="gemini" className="text-xs px-3">
-            Gemini 池 ({keys.length})
+        <TabsList className="h-9 flex-wrap">
+          <TabsTrigger value="all" className="text-xs px-3 py-1.5">
+            全部通道 ({channels.length})
           </TabsTrigger>
-          <TabsTrigger value="openai" className="text-xs px-3">
-            OpenAI 池 ({openaiKeys.length})
+          <TabsTrigger value="gemini" className="text-xs px-3 py-1.5">
+            Gemini ({channels.filter((c) => c.protocol === "gemini").length})
           </TabsTrigger>
-          <TabsTrigger value="minimax" className="text-xs px-3">
-            MiniMax &amp; 账本
+          <TabsTrigger value="openai" className="text-xs px-3 py-1.5">
+            OpenAI ({channels.filter((c) => c.protocol === "openai").length})
+          </TabsTrigger>
+          <TabsTrigger value="minimax" className="text-xs px-3 py-1.5">
+            MiniMax ({channels.filter((c) => c.protocol === "minimax").length})
+          </TabsTrigger>
+          <TabsTrigger value="xiaomi_mimo" className="text-xs px-3 py-1.5">
+            小米 MiMo ({channels.filter((c) => c.protocol === "xiaomi_mimo").length})
+          </TabsTrigger>
+          <TabsTrigger value="defaults" className="text-xs px-3 py-1.5">
+            默认参数与账本
           </TabsTrigger>
         </TabsList>
 
-        <TabsContent value="gemini" className="space-y-5">
-          {renderKeyPoolCard(
-            "gemini",
-            "Gemini Key 优先级池",
-            "按从上到下顺序优先扣费，单 Key 达到月度 USD 限额或余额耗尽时自动切换到下一个 Key（支持拖拽与方向键排序）",
-            orderedGemini,
-            "当前没有配置任何 Gemini Key，点击「添加 Key」开始配置。",
-          )}
+        <TabsContent value="all" className="mt-4">
+          {renderChannelPool("all")}
+        </TabsContent>
+        <TabsContent value="gemini" className="mt-4">
+          {renderChannelPool("gemini")}
+        </TabsContent>
+        <TabsContent value="openai" className="mt-4">
+          {renderChannelPool("openai")}
+        </TabsContent>
+        <TabsContent value="minimax" className="mt-4">
+          {renderChannelPool("minimax")}
+        </TabsContent>
+        <TabsContent value="xiaomi_mimo" className="mt-4">
+          {renderChannelPool("xiaomi_mimo")}
         </TabsContent>
 
-        <TabsContent value="openai" className="space-y-5">
-          <form
-            onSubmit={handleSaveOpenAiDefaults}
-            className="rounded-[10px] border border-border bg-card p-4 space-y-4"
-          >
-            <div>
-              <h2 className="text-sm font-semibold text-foreground">
-                OpenAI 兼容全局默认参数
-              </h2>
-              <p className="text-xs text-muted-foreground">
-                支持官方 <code className="mono">api.openai.com/v1</code> 或 NewAPI / OneAPI 中转地址；单 Key 可独立覆盖 Base URL
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-              <Input
-                label="全局 OpenAI Base URL"
-                value={oaiBase}
-                onChange={setOaiBase}
-                placeholder="https://api.openai.com/v1"
-                classNames={{
-                  label: "text-xs font-medium text-muted-foreground mb-1",
-                  field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                  input: "text-xs mono",
-                }}
-              />
-              <Input
-                label="TTS 默认模型"
-                value={oaiTtsModel}
-                onChange={setOaiTtsModel}
-                placeholder="gpt-4o-mini-tts"
-                classNames={{
-                  label: "text-xs font-medium text-muted-foreground mb-1",
-                  field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                  input: "text-xs mono",
-                }}
-              />
-              <Input
-                label="STT 默认模型"
-                value={oaiSttModel}
-                onChange={setOaiSttModel}
-                placeholder="gpt-4o-mini-transcribe"
-                classNames={{
-                  label: "text-xs font-medium text-muted-foreground mb-1",
-                  field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                  input: "text-xs mono",
-                }}
-              />
-              <div className="space-y-1">
-                <div className="text-xs font-medium text-muted-foreground">
-                  默认女声音色
-                </div>
-                <Select value={oaiVoice} onValueChange={setOaiVoice}>
-                  <SelectTrigger className="h-9 rounded-[8px] px-3 text-xs">
-                    <SelectValue placeholder="选择音色" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {OPENAI_FEMALE_VOICES.map((v) => (
-                      <SelectItem key={v.value} value={v.value}>
-                        <span className="font-medium">{v.value}</span>
-                        <span className="text-xs text-muted-foreground ml-1.5">
-                          {v.note}
-                        </span>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-
-            <div className="flex justify-end pt-1">
-              <StatefulButton
-                type="submit"
-                size="sm"
-                state={oaiSaveState}
-                sound={false}
-                loadingText="保存中…"
-                successText="已生效"
-                errorText="保存失败"
-                className="h-8 px-3.5 rounded-[8px] text-xs"
-              >
-                保存全局默认配置
-              </StatefulButton>
-            </div>
-          </form>
-
-          {renderKeyPoolCard(
-            "openai",
-            "OpenAI Key 优先级池",
-            "按优先级调度，支持单 Key 自定义 api_base（留空继承全局 Base URL）、月度预估消费上限与连通性探测",
-            orderedOpenAi,
-            "当前没有配置任何 OpenAI Key，点击「添加 Key」接入官方或兼容中转接口。",
-          )}
-        </TabsContent>
-
-        <TabsContent value="minimax" className="space-y-5">
+        <TabsContent value="defaults" className="mt-4">
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             <form
-              onSubmit={handleSaveMinimax}
+              onSubmit={handleSaveDefaults}
               className="lg:col-span-2 rounded-[10px] border border-border bg-card p-4 space-y-4"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border">
                 <div>
                   <h2 className="text-sm font-semibold text-foreground">
-                    MiniMax 通道配置
+                    全局协议默认参数与自动回退
                   </h2>
                   <p className="text-xs text-muted-foreground">
-                    按全局通道顺序自动切换或响应 <code className="mono">speech-* / asr-*</code> 显式点名直连
+                    当单条通道未覆写模型/音色/Base URL 时，使用此处全局默认值
                   </p>
                 </div>
                 <Switch
                   checked={fallbackEnabled}
-                  onCheckedChange={setFallbackEnabled}
-                  label={fallbackEnabled ? "允许跨通道自动回退" : "已关闭自动回退"}
+                  onCheckedChange={(v) => void handleToggleGlobalFallback(v)}
+                  label={fallbackEnabled ? "已开启自动跨协议回退" : "已关闭自动回退"}
                   sound={false}
-                  className="text-xs text-muted-foreground"
+                  className="text-xs text-foreground"
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <Input
-                  label="API Base URL"
-                  value={mmBase}
-                  onChange={setMmBase}
-                  classNames={{
-                    label: "text-xs font-medium text-muted-foreground mb-1",
-                    field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                    input: "text-xs mono",
-                  }}
-                />
-                <Input
-                  label={`API Key（当前：${settings.minimax_configured ? settings.minimax_masked_key : "未配置"}）`}
-                  type="password"
-                  placeholder="留空则保持现有 Key 不变"
-                  value={mmNewKey}
-                  onChange={setMmNewKey}
-                  classNames={{
-                    label: "text-xs font-medium text-muted-foreground mb-1",
-                    field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                    input: "text-xs mono",
-                  }}
-                />
-                <Input
-                  label="TTS 默认模型"
-                  value={mmTtsModel}
-                  onChange={setMmTtsModel}
-                  classNames={{
-                    label: "text-xs font-medium text-muted-foreground mb-1",
-                    field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                    input: "text-xs mono",
-                  }}
-                />
-                <Input
-                  label="STT 默认模型"
-                  value={mmSttModel}
-                  onChange={setMmSttModel}
-                  classNames={{
-                    label: "text-xs font-medium text-muted-foreground mb-1",
-                    field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                    input: "text-xs mono",
-                  }}
-                />
-                <Input
-                  label="默认兜底音色"
-                  value={mmVoice}
-                  onChange={setMmVoice}
-                  classNames={{
-                    label: "text-xs font-medium text-muted-foreground mb-1",
-                    field: "h-9 rounded-[8px] px-3 border-border bg-background",
-                    input: "text-xs mono",
-                  }}
-                />
+              {/* Gemini Defaults */}
+              <div className="space-y-2.5">
+                <div className="text-xs font-medium text-foreground">Gemini 默认配置</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Input
+                    label="API Base URL"
+                    value={gemBase}
+                    onChange={setGemBase}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                  <div className="space-y-1">
+                    <label className="block text-xs text-muted-foreground">默认女声</label>
+                    <Select value={gemVoice} onValueChange={setGemVoice} sound={false}>
+                      <SelectTrigger className="h-9 rounded-[8px] text-xs mono">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {GEMINI_FEMALE_VOICES.map((v) => (
+                          <SelectItem key={v.value} value={v.value} className="text-xs">
+                            {v.value} · {v.note}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <Input
+                    label="默认 TTS 模型"
+                    value={gemTts}
+                    onChange={setGemTts}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                  <Input
+                    label="默认 STT 模型"
+                    value={gemStt}
+                    onChange={setGemStt}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-                <StatefulButton
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  state={mmTestState}
-                  sound={false}
-                  loadingText="探测中…"
-                  successText="连通正常"
-                  errorText="探测失败"
-                  onClick={handleTestMinimax}
-                  className="h-8 px-3 rounded-[8px] text-xs"
-                >
-                  测试 MiniMax 连通
-                </StatefulButton>
+              {/* OpenAI Defaults */}
+              <div className="space-y-2.5 pt-2 border-t border-border">
+                <div className="text-xs font-medium text-foreground">OpenAI / 兼容默认配置</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Input
+                    label="API Base URL"
+                    value={oaiBase}
+                    onChange={setOaiBase}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                  <div className="space-y-1">
+                    <label className="block text-xs text-muted-foreground">默认音色</label>
+                    <Select value={oaiVoice} onValueChange={setOaiVoice} sound={false}>
+                      <SelectTrigger className="h-9 rounded-[8px] text-xs mono">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {OPENAI_FEMALE_VOICES.map((v) => (
+                          <SelectItem key={v.value} value={v.value} className="text-xs">
+                            {v.value} · {v.note}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <Input
+                    label="默认 TTS 模型"
+                    value={oaiTts}
+                    onChange={setOaiTts}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                  <Input
+                    label="默认 STT 模型"
+                    value={oaiStt}
+                    onChange={setOaiStt}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* MiniMax Defaults */}
+              <div className="space-y-2.5 pt-2 border-t border-border">
+                <div className="text-xs font-medium text-foreground">MiniMax 默认配置</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Input
+                    label="API Base URL"
+                    value={mmBase}
+                    onChange={setMmBase}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                  <Input
+                    label="默认音色 voice_id"
+                    value={mmVoice}
+                    onChange={setMmVoice}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                  <Input
+                    label="默认 T2A 模型"
+                    value={mmTts}
+                    onChange={setMmTts}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                  <Input
+                    label="默认 ASR 模型"
+                    value={mmStt}
+                    onChange={setMmStt}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Xiaomi MiMo Defaults */}
+              <div className="space-y-2.5 pt-2 border-t border-border">
+                <div className="text-xs font-medium text-foreground">小米 MiMo 默认配置</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Input
+                    label="API Base URL"
+                    value={mimoBase}
+                    onChange={setMimoBase}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                  <div className="space-y-1">
+                    <label className="block text-xs text-muted-foreground">默认女声</label>
+                    <Select value={mimoVoice} onValueChange={setMimoVoice} sound={false}>
+                      <SelectTrigger className="h-9 rounded-[8px] text-xs mono">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {XIAOMI_MIMO_VOICES.map((v) => (
+                          <SelectItem key={v.value} value={v.value} className="text-xs">
+                            {v.value} · {v.note}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <Input
+                    label="默认 TTS 模型"
+                    value={mimoTts}
+                    onChange={setMimoTts}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                  <Input
+                    label="默认 STT 模型"
+                    value={mimoStt}
+                    onChange={setMimoStt}
+                    classNames={{
+                      label: "text-xs text-muted-foreground mb-1",
+                      field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                      input: "text-xs mono",
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end pt-2 border-t border-border">
                 <StatefulButton
                   type="submit"
                   size="sm"
-                  state={mmSaveState}
+                  state={defaultsSaveState}
                   sound={false}
                   loadingText="保存中…"
                   successText="已生效"
                   errorText="保存失败"
-                  className="h-8 px-3.5 rounded-[8px] text-xs"
+                  className="h-8 px-4 rounded-[8px] text-xs"
                 >
-                  保存配置
+                  保存全部默认配置
                 </StatefulButton>
               </div>
             </form>
@@ -850,6 +1002,10 @@ export function ProvidersView({
                     <span className="mono font-medium text-foreground">{pricingYear} 年费率</span>
                   </div>
                   <div className="flex items-center justify-between">
+                    <span className="text-muted-foreground">统一通道数</span>
+                    <span className="mono text-foreground">{channels.length} 条</span>
+                  </div>
+                  <div className="flex items-center justify-between">
                     <span className="text-muted-foreground">数据落盘</span>
                     <span className="mono text-foreground">SQLite WAL</span>
                   </div>
@@ -858,7 +1014,7 @@ export function ProvidersView({
                 <Alert variant="info" className="rounded-[8px] border border-border">
                   <AlertTitle className="text-xs font-medium">跨月自动清零</AlertTitle>
                   <AlertDescription className="text-xs">
-                    进入新的 UTC 自然月会自动开启新月度统计行；人工清零将同步重置 Gemini 与 OpenAI 本月累计。
+                    进入新的 UTC 自然月会自动开启新月度统计行；人工清零将同步重置全部通道本月已计费金额，请谨慎操作。
                   </AlertDescription>
                 </Alert>
               </div>
@@ -869,7 +1025,7 @@ export function ProvidersView({
                     variant="outline"
                     size="sm"
                     sound={false}
-                    onClick={handleResetMonthLedger}
+                    onClick={() => void handleResetMonthLedger()}
                     className="flex-1 h-8 rounded-[8px] text-xs text-destructive border-destructive/40"
                   >
                     确认清零 {month}
@@ -893,7 +1049,7 @@ export function ProvidersView({
                   className="w-full h-8 rounded-[8px] text-xs"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
-                  重置本月账本
+                  重置本月账本 ({month})
                 </Button>
               )}
             </div>
@@ -901,33 +1057,21 @@ export function ProvidersView({
         </TabsContent>
       </Tabs>
 
-      {/* Add / Edit Key Drawer */}
+      {/* Unified Add / Edit Channel Drawer */}
       <Drawer
         open={drawerOpen}
         onOpenChange={setDrawerOpen}
         side="right"
-        ariaLabel={
-          drawerKind === "openai"
-            ? editingId !== null
-              ? "编辑 OpenAI Key"
-              : "添加 OpenAI Key"
-            : editingId !== null
-              ? "编辑 Gemini Key"
-              : "添加 Gemini Key"
-        }
-        className="w-[420px] max-w-[92vw] p-0"
+        ariaLabel={editingId !== null ? `编辑通道 ${formName}` : "添加上游协议通道"}
+        className="w-[460px] max-w-[92vw] p-0"
       >
-        <form onSubmit={handleSaveKeySubmit} className="flex h-full flex-col">
+        <form onSubmit={handleSaveChannelSubmit} className="flex h-full flex-col">
           <div className="flex items-center justify-between px-5 py-4 border-b border-border">
             <div>
               <h3 className="text-sm font-semibold text-foreground">
-                {drawerKind === "openai"
-                  ? editingId !== null
-                    ? `编辑 OpenAI Key · ${formName}`
-                    : "添加 OpenAI / 兼容 Key"
-                  : editingId !== null
-                    ? `编辑 Gemini Key · ${formName}`
-                    : "添加 Gemini API Key"}
+                {editingId !== null
+                  ? `编辑通道 · ${formName}`
+                  : "添加上游协议通道"}
               </h3>
               <p className="text-xs text-muted-foreground mt-0.5">
                 明文 Key 仅单向写入 SQLite，接口始终仅返回末尾 4 位掩码
@@ -947,9 +1091,31 @@ export function ProvidersView({
           </div>
 
           <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-muted-foreground">
+                上游协议类型
+              </label>
+              <Select
+                value={formProtocol}
+                onValueChange={handleProtocolChange}
+                sound={false}
+              >
+                <SelectTrigger className="h-9 rounded-[8px] text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {PROTOCOLS.map((p) => (
+                    <SelectItem key={p} value={p} className="text-xs">
+                      {PROVIDER_META[p].label} ({PROVIDER_META[p].short})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
             <Input
-              label="Key 别名"
-              placeholder={drawerKind === "openai" ? "例如 official / newapi" : "例如 ultra / pro"}
+              label="通道名称"
+              placeholder={`例如 ${formProtocol === "xiaomi_mimo" ? "mimo-main" : formProtocol === "openai" ? "oai-primary" : formProtocol === "minimax" ? "mm-cn" : "ultra"}`}
               value={formName}
               onChange={setFormName}
               classNames={{
@@ -963,12 +1129,10 @@ export function ProvidersView({
               label={
                 editingId !== null
                   ? `API Key（留空保留 ${editingMasked}）`
-                  : drawerKind === "openai"
-                    ? "OpenAI API Key"
-                    : "Gemini API Key"
+                  : `${PROVIDER_META[formProtocol].label} API Key`
               }
               type="password"
-              placeholder={drawerKind === "openai" ? "sk-..." : "AIza..."}
+              placeholder={defaultSecretPlaceholder(formProtocol)}
               value={formSecret}
               onChange={setFormSecret}
               classNames={{
@@ -978,10 +1142,10 @@ export function ProvidersView({
               }}
             />
 
-            {drawerKind === "openai" ? (
+            <div className="space-y-1.5">
               <Input
-                label="独立 API Base URL（可选）"
-                placeholder="留空使用全局 OpenAI Base URL"
+                label="API Base URL（可选，留空沿用全局）"
+                placeholder={PROVIDER_META[formProtocol].defaultBase}
                 value={formApiBase}
                 onChange={setFormApiBase}
                 classNames={{
@@ -990,10 +1154,85 @@ export function ProvidersView({
                   input: "text-xs mono",
                 }}
               />
-            ) : null}
+              {formProtocol === "xiaomi_mimo" ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {MIMO_BASE_PRESETS.map((preset) => (
+                    <button
+                      key={preset.url}
+                      type="button"
+                      onClick={() => setFormApiBase(preset.url)}
+                      className="text-[11px] mono px-2 py-0.5 rounded border border-border bg-background hover:bg-muted text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Input
+                label="通道默认 TTS 模型"
+                placeholder={PROVIDER_META[formProtocol].defaultTts}
+                value={formTtsModel}
+                onChange={setFormTtsModel}
+                classNames={{
+                  label: "text-xs font-medium text-muted-foreground mb-1",
+                  field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                  input: "text-xs mono",
+                }}
+              />
+              <Input
+                label="通道默认 STT 模型"
+                placeholder={PROVIDER_META[formProtocol].defaultStt}
+                value={formSttModel}
+                onChange={setFormSttModel}
+                classNames={{
+                  label: "text-xs font-medium text-muted-foreground mb-1",
+                  field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                  input: "text-xs mono",
+                }}
+              />
+            </div>
 
             <Input
-              label="月度封顶额度 (USD)"
+              label="通道默认音色（可选）"
+              placeholder={PROVIDER_META[formProtocol].defaultVoice}
+              value={formDefaultVoice}
+              onChange={setFormDefaultVoice}
+              classNames={{
+                label: "text-xs font-medium text-muted-foreground mb-1",
+                field: "h-9 rounded-[8px] px-3 border-border bg-background",
+                input: "text-xs mono",
+              }}
+            />
+
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-muted-foreground">支持能力</div>
+              <div className="flex items-center gap-4">
+                <label className="inline-flex items-center gap-1.5 text-xs text-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formCapTts}
+                    onChange={(e) => setFormCapTts(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-border accent-foreground"
+                  />
+                  TTS 语音合成
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-xs text-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formCapStt}
+                    onChange={(e) => setFormCapStt(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-border accent-foreground"
+                  />
+                  STT 语音识别
+                </label>
+              </div>
+            </div>
+
+            <Input
+              label="月度封顶额度 (USD，0 = 不设月度封顶)"
               type="number"
               step="0.5"
               min="0"
@@ -1031,7 +1270,7 @@ export function ProvidersView({
             <StatefulButton
               type="submit"
               size="sm"
-              state={saveKeyState}
+              state={saveChannelState}
               sound={false}
               loadingText="保存中…"
               successText="已保存"

@@ -11,21 +11,21 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::canonical::{ProtocolKind, ALL_PROTOCOLS};
 use crate::quota::{recent_utc_days, utc_year_month, utc_ymd, GeminiKeyConfig, QuotaState};
 
 pub const DEFAULT_MAX_REQUEST_LOGS: usize = 2000;
-pub const DEFAULT_ROUTING_ORDER: [&str; 3] = ["gemini", "minimax", "openai"];
 
-/// Parse comma-separated provider list into a normalized permutation of `["gemini", "minimax", "openai"]`.
+/// Parse comma-separated provider list into a normalized permutation of `ALL_PROTOCOLS`.
 pub fn parse_routing_order(raw: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(3);
+    let mut out = Vec::with_capacity(ALL_PROTOCOLS.len());
     for seg in raw.split(',') {
         let p = seg.trim().to_ascii_lowercase();
-        if DEFAULT_ROUTING_ORDER.contains(&p.as_str()) && !out.contains(&p) {
+        if ALL_PROTOCOLS.contains(&p.as_str()) && !out.contains(&p) {
             out.push(p);
         }
     }
-    for def in DEFAULT_ROUTING_ORDER {
+    for def in ALL_PROTOCOLS {
         let s = def.to_string();
         if !out.contains(&s) {
             out.push(s);
@@ -35,22 +35,28 @@ pub fn parse_routing_order(raw: &str) -> Vec<String> {
 }
 
 pub fn validate_routing_order(order: &[String]) -> Result<Vec<String>, StoreError> {
-    let mut out = Vec::with_capacity(3);
+    let mut out = Vec::with_capacity(ALL_PROTOCOLS.len());
     for item in order {
         let p = item.trim().to_ascii_lowercase();
-        if !DEFAULT_ROUTING_ORDER.contains(&p.as_str()) {
+        if !ALL_PROTOCOLS.contains(&p.as_str()) {
             return Err(StoreError::Validation(format!(
-                "invalid provider '{item}' in routing_order (expected gemini, minimax, or openai)"
+                "invalid provider '{item}' in routing_order (expected gemini, minimax, openai, or xiaomi_mimo)"
             )));
         }
         if !out.contains(&p) {
             out.push(p);
         }
     }
-    if out.len() != DEFAULT_ROUTING_ORDER.len() {
+    if out.is_empty() {
         return Err(StoreError::Validation(
-            "routing_order must contain all three providers: gemini, minimax, openai".into(),
+            "routing_order must contain at least one valid provider".into(),
         ));
+    }
+    for def in ALL_PROTOCOLS {
+        let s = def.to_string();
+        if !out.contains(&s) {
+            out.push(s);
+        }
     }
     Ok(out)
 }
@@ -68,6 +74,11 @@ pub struct EnvSeed {
     pub openai_tts_model: String,
     pub openai_stt_model: String,
     pub openai_default_voice: String,
+    pub xiaomi_mimo_keys: Vec<GeminiKeyConfig>,
+    pub xiaomi_mimo_api_base: String,
+    pub xiaomi_mimo_tts_model: String,
+    pub xiaomi_mimo_stt_model: String,
+    pub xiaomi_mimo_default_voice: String,
     pub routing_order: String,
     pub minimax_api_key: Option<String>,
     pub minimax_api_base: String,
@@ -88,6 +99,10 @@ pub struct RuntimeConfig {
     pub openai_tts_model: String,
     pub openai_stt_model: String,
     pub openai_default_voice: String,
+    pub xiaomi_mimo_api_base: String,
+    pub xiaomi_mimo_tts_model: String,
+    pub xiaomi_mimo_stt_model: String,
+    pub xiaomi_mimo_default_voice: String,
     pub routing_order: Vec<String>,
     pub minimax_api_key: Option<String>,
     pub minimax_api_base: String,
@@ -98,41 +113,119 @@ pub struct RuntimeConfig {
     pub max_request_logs: usize,
 }
 
-/// Stored Gemini key entry (priority ordered).
+/// Unified stored channel entry (any supported protocol, priority ordered).
 #[derive(Clone)]
-pub struct GeminiKeyRecord {
+pub struct ChannelRecord {
     pub id: i64,
     pub name: String,
-    pub api_key: String,
-    pub monthly_limit_usd: f64,
-    pub priority: i64,
-    pub enabled: bool,
-}
-
-/// Stored OpenAI-compatible key entry (priority ordered, with optional per-key base URL).
-#[derive(Clone)]
-pub struct OpenAiKeyRecord {
-    pub id: i64,
-    pub name: String,
+    pub protocol: ProtocolKind,
     pub api_key: String,
     pub api_base: String,
+    pub tts_model: String,
+    pub stt_model: String,
+    pub default_voice: String,
+    pub capabilities: String,
     pub monthly_limit_usd: f64,
     pub priority: i64,
     pub enabled: bool,
+    pub extra_json: String,
 }
 
-impl std::fmt::Debug for OpenAiKeyRecord {
+impl std::fmt::Debug for ChannelRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OpenAiKeyRecord")
+        f.debug_struct("ChannelRecord")
             .field("id", &self.id)
             .field("name", &self.name)
+            .field("protocol", &self.protocol)
             .field("api_key", &"[REDACTED]")
             .field("api_base", &self.api_base)
+            .field("tts_model", &self.tts_model)
+            .field("stt_model", &self.stt_model)
+            .field("capabilities", &self.capabilities)
             .field("monthly_limit_usd", &self.monthly_limit_usd)
             .field("priority", &self.priority)
             .field("enabled", &self.enabled)
             .finish()
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminChannelView {
+    pub id: i64,
+    pub name: String,
+    pub protocol: String,
+    pub masked_key: String,
+    pub api_base: String,
+    pub tts_model: String,
+    pub stt_model: String,
+    pub default_voice: String,
+    pub capabilities: String,
+    pub monthly_limit_usd: f64,
+    pub priority: i64,
+    pub enabled: bool,
+    pub spent_usd: f64,
+    pub remaining_usd: f64,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub exhausted: bool,
+    pub extra_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChannelInput {
+    pub name: String,
+    pub protocol: String,
+    pub api_key: String,
+    pub api_base: String,
+    pub tts_model: String,
+    pub stt_model: String,
+    pub default_voice: String,
+    pub capabilities: String,
+    pub monthly_limit_usd: f64,
+    pub enabled: bool,
+    pub extra_json: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChannelPatch {
+    pub name: Option<String>,
+    pub protocol: Option<String>,
+    pub api_key: Option<String>,
+    pub api_base: Option<String>,
+    pub tts_model: Option<String>,
+    pub stt_model: Option<String>,
+    pub default_voice: Option<String>,
+    pub capabilities: Option<String>,
+    pub monthly_limit_usd: Option<f64>,
+    pub enabled: Option<bool>,
+    pub extra_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelAliasRecord {
+    pub alias: String,
+    pub target_protocol: String,
+    pub target_model: String,
+    pub target_voice: String,
+    pub enabled: bool,
+    pub updated_at: i64,
+}
+
+/// Stored Gemini key entry (priority ordered, retained for unit test compatibility).
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub struct GeminiKeyRecord {
+    pub name: String,
+}
+
+/// Stored OpenAI-compatible key entry (retained for unit test compatibility).
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub struct OpenAiKeyRecord {
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,19 +245,6 @@ pub struct AdminOpenAiKeyView {
     pub exhausted: bool,
     pub created_at: i64,
     pub updated_at: i64,
-}
-
-impl std::fmt::Debug for GeminiKeyRecord {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GeminiKeyRecord")
-            .field("id", &self.id)
-            .field("name", &self.name)
-            .field("api_key", &"[REDACTED]")
-            .field("monthly_limit_usd", &self.monthly_limit_usd)
-            .field("priority", &self.priority)
-            .field("enabled", &self.enabled)
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -237,6 +317,10 @@ pub struct SettingsPatch {
     pub openai_tts_model: Option<String>,
     pub openai_stt_model: Option<String>,
     pub openai_default_voice: Option<String>,
+    pub xiaomi_mimo_api_base: Option<String>,
+    pub xiaomi_mimo_tts_model: Option<String>,
+    pub xiaomi_mimo_stt_model: Option<String>,
+    pub xiaomi_mimo_default_voice: Option<String>,
     pub routing_order: Option<Vec<String>>,
     pub minimax_api_base: Option<String>,
     pub minimax_stt_model: Option<String>,
@@ -268,6 +352,10 @@ pub struct AdminSettingsView {
     pub openai_tts_model: String,
     pub openai_stt_model: String,
     pub openai_default_voice: String,
+    pub xiaomi_mimo_api_base: String,
+    pub xiaomi_mimo_tts_model: String,
+    pub xiaomi_mimo_stt_model: String,
+    pub xiaomi_mimo_default_voice: String,
     pub routing_order: Vec<String>,
     pub minimax_api_base: String,
     pub minimax_stt_model: String,
@@ -372,6 +460,7 @@ impl Store {
         conn.execute_batch(SCHEMA_SQL)?;
         bootstrap_once(&mut conn, &seed)?;
         ensure_openai_defaults_and_seed(&mut conn, &seed)?;
+        migrate_legacy_pools_to_channels(&mut conn, &seed)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -386,33 +475,59 @@ impl Store {
         let conn = self.lock();
         let map = load_settings_map(&conn).unwrap_or_default();
         RuntimeConfig {
-            gemini_api_base: get_setting(&map, "gemini_api_base", "https://generativelanguage.googleapis.com")
+            gemini_api_base: get_setting(&map, "gemini_api_base", ProtocolKind::Gemini.default_base_url())
                 .trim_end_matches('/')
                 .to_string(),
-            gemini_tts_model: get_setting(&map, "gemini_tts_model", "gemini-3.8-flash-tts"),
-            gemini_stt_model: get_setting(&map, "gemini_stt_model", "gemini-3.8-flash"),
-            gemini_default_voice: get_setting(&map, "gemini_default_voice", "Aoede"),
-            openai_api_base: get_setting(&map, "openai_api_base", "https://api.openai.com/v1")
+            gemini_tts_model: get_setting(&map, "gemini_tts_model", ProtocolKind::Gemini.default_tts_model()),
+            gemini_stt_model: get_setting(&map, "gemini_stt_model", ProtocolKind::Gemini.default_stt_model()),
+            gemini_default_voice: get_setting(&map, "gemini_default_voice", ProtocolKind::Gemini.default_voice()),
+            openai_api_base: get_setting(&map, "openai_api_base", ProtocolKind::OpenAi.default_base_url())
                 .trim_end_matches('/')
                 .to_string(),
-            openai_tts_model: get_setting(&map, "openai_tts_model", "gpt-4o-mini-tts"),
-            openai_stt_model: get_setting(&map, "openai_stt_model", "gpt-4o-mini-transcribe"),
-            openai_default_voice: get_setting(&map, "openai_default_voice", "coral"),
+            openai_tts_model: get_setting(&map, "openai_tts_model", ProtocolKind::OpenAi.default_tts_model()),
+            openai_stt_model: get_setting(&map, "openai_stt_model", ProtocolKind::OpenAi.default_stt_model()),
+            openai_default_voice: get_setting(&map, "openai_default_voice", ProtocolKind::OpenAi.default_voice()),
+            xiaomi_mimo_api_base: get_setting(
+                &map,
+                "xiaomi_mimo_api_base",
+                ProtocolKind::XiaomiMimo.default_base_url(),
+            )
+            .trim_end_matches('/')
+            .to_string(),
+            xiaomi_mimo_tts_model: get_setting(
+                &map,
+                "xiaomi_mimo_tts_model",
+                ProtocolKind::XiaomiMimo.default_tts_model(),
+            ),
+            xiaomi_mimo_stt_model: get_setting(
+                &map,
+                "xiaomi_mimo_stt_model",
+                ProtocolKind::XiaomiMimo.default_stt_model(),
+            ),
+            xiaomi_mimo_default_voice: get_setting(
+                &map,
+                "xiaomi_mimo_default_voice",
+                ProtocolKind::XiaomiMimo.default_voice(),
+            ),
             routing_order: parse_routing_order(&get_setting(
                 &map,
                 "routing_order",
-                "gemini,minimax,openai",
+                "gemini,minimax,openai,xiaomi_mimo",
             )),
             minimax_api_key: map
                 .get("minimax_api_key")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
-            minimax_api_base: get_setting(&map, "minimax_api_base", "https://api.minimaxi.com")
+            minimax_api_base: get_setting(&map, "minimax_api_base", ProtocolKind::MiniMax.default_base_url())
                 .trim_end_matches('/')
                 .to_string(),
-            minimax_stt_model: get_setting(&map, "minimax_stt_model", "asr-1.0"),
-            minimax_tts_model: get_setting(&map, "minimax_tts_model", "speech-2.8-turbo"),
-            minimax_default_voice: get_setting(&map, "minimax_default_voice", "female-shaonv"),
+            minimax_stt_model: get_setting(&map, "minimax_stt_model", ProtocolKind::MiniMax.default_stt_model()),
+            minimax_tts_model: get_setting(&map, "minimax_tts_model", ProtocolKind::MiniMax.default_tts_model()),
+            minimax_default_voice: get_setting(
+                &map,
+                "minimax_default_voice",
+                ProtocolKind::MiniMax.default_voice(),
+            ),
             fallback_enabled: map
                 .get("fallback_enabled")
                 .map(|v| v != "false" && v != "0")
@@ -425,107 +540,117 @@ impl Store {
         }
     }
 
-    pub fn has_enabled_keys(&self) -> bool {
+    pub fn has_enabled_protocol(&self, protocol: ProtocolKind) -> bool {
         let conn = self.lock();
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM gemini_keys WHERE enabled = 1)",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE protocol = ?1 AND enabled = 1 AND trim(api_key) != '')",
+            [protocol.as_str()],
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0)
             != 0
     }
 
-    pub fn has_enabled_openai_keys(&self) -> bool {
+    pub fn protocol_key_summaries(&self, protocol: ProtocolKind) -> Vec<(String, f64)> {
+        let conn = self.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT name, monthly_limit_usd FROM channels WHERE protocol = ?1 ORDER BY priority ASC, id ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([protocol.as_str()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        }) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn get_channel_by_id(&self, id: i64) -> Option<ChannelRecord> {
         let conn = self.lock();
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM openai_keys WHERE enabled = 1)",
-            [],
-            |r| r.get::<_, i64>(0),
+            "SELECT id, name, protocol, api_key, api_base, tts_model, stt_model, default_voice,
+                    capabilities, monthly_limit_usd, priority, enabled, extra_json
+             FROM channels WHERE id = ?1",
+            [id],
+            map_channel_record_row,
         )
-        .unwrap_or(0)
-            != 0
+        .optional()
+        .unwrap_or(None)
     }
 
-    pub fn openai_key_summaries(&self) -> Vec<(String, f64)> {
-        let conn = self.lock();
-        let mut stmt = match conn.prepare(
-            "SELECT name, monthly_limit_usd FROM openai_keys ORDER BY priority ASC, id ASC",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = match stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))) {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        };
-        rows.flatten().collect()
-    }
-
-    pub fn key_summaries(&self) -> Vec<(String, f64)> {
-        let conn = self.lock();
-        let mut stmt = match conn.prepare(
-            "SELECT name, monthly_limit_usd FROM gemini_keys ORDER BY priority ASC, id ASC",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = match stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))) {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        };
-        rows.flatten().collect()
-    }
-
-    /// Return enabled Gemini keys in priority order that still have budget for `estimated_usd` in `current_month`.
-    pub fn eligible_gemini_keys(
+    pub fn eligible_channels(
         &self,
+        protocol: ProtocolKind,
+        capability: &str,
         estimated_usd: f64,
         current_month: &str,
-    ) -> Vec<GeminiKeyRecord> {
+    ) -> Vec<ChannelRecord> {
         let conn = self.lock();
         let mut stmt = match conn.prepare(
-            "SELECT k.id, k.name, k.api_key, k.monthly_limit_usd, k.priority, k.enabled,
-                    COALESCE(u.spent_usd, 0.0), COALESCE(u.exhausted, 0)
-             FROM gemini_keys k
-             LEFT JOIN monthly_usage u
-               ON u.key_name = k.name AND u.month = ?1
-             WHERE k.enabled = 1
-             ORDER BY k.priority ASC, k.id ASC",
+            "SELECT c.id, c.name, c.protocol, c.api_key, c.api_base, c.tts_model, c.stt_model,
+                    c.default_voice, c.capabilities, c.monthly_limit_usd, c.priority, c.enabled,
+                    c.extra_json, COALESCE(u.spent_usd, 0.0), COALESCE(u.exhausted, 0)
+             FROM channels c
+             LEFT JOIN channel_monthly_usage u
+               ON u.channel_id = c.id AND u.month = ?1
+             WHERE c.protocol = ?2 AND c.enabled = 1 AND trim(c.api_key) != ''
+             ORDER BY c.priority ASC, c.id ASC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let rows = match stmt.query_map([current_month], |r| {
-            let rec = GeminiKeyRecord {
+        let cap_needle = capability.trim().to_ascii_lowercase();
+        let rows = match stmt.query_map(params![current_month, protocol.as_str()], |r| {
+            let proto_str: String = r.get(2)?;
+            let proto = ProtocolKind::from_str_loose(&proto_str).unwrap_or(protocol);
+            let rec = ChannelRecord {
                 id: r.get(0)?,
                 name: r.get(1)?,
-                api_key: r.get(2)?,
-                monthly_limit_usd: r.get(3)?,
-                priority: r.get(4)?,
-                enabled: r.get::<_, i64>(5)? != 0,
+                protocol: proto,
+                api_key: r.get(3)?,
+                api_base: r.get(4)?,
+                tts_model: r.get(5)?,
+                stt_model: r.get(6)?,
+                default_voice: r.get(7)?,
+                capabilities: r.get(8)?,
+                monthly_limit_usd: r.get(9)?,
+                priority: r.get(10)?,
+                enabled: r.get::<_, i64>(11)? != 0,
+                extra_json: r.get(12)?,
             };
-            let spent: f64 = r.get(6)?;
-            let exhausted: bool = r.get::<_, i64>(7)? != 0;
+            let spent: f64 = r.get(13)?;
+            let exhausted: bool = r.get::<_, i64>(14)? != 0;
             Ok((rec, spent, exhausted))
         }) {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
         rows.flatten()
-            .filter(|(k, spent, exhausted)| {
-                !*exhausted
-                    && *spent < k.monthly_limit_usd
-                    && (*spent + estimated_usd) <= k.monthly_limit_usd
+            .filter(|(c, spent, exhausted)| {
+                let caps_ok = c.capabilities.trim().is_empty()
+                    || c.capabilities
+                        .split(',')
+                        .any(|part| part.trim().eq_ignore_ascii_case(&cap_needle));
+                if !caps_ok || *exhausted {
+                    return false;
+                }
+                if c.monthly_limit_usd <= 0.0 {
+                    true
+                } else {
+                    *spent < c.monthly_limit_usd && (*spent + estimated_usd) <= c.monthly_limit_usd
+                }
             })
-            .map(|(k, _, _)| k)
+            .map(|(c, _, _)| c)
             .collect()
     }
 
-    pub fn record_gemini_spend(
+    pub fn record_channel_spend(
         &self,
         month: &str,
-        key_name: &str,
+        channel_id: i64,
         cost_usd: f64,
         input_tokens: u64,
         output_tokens: u64,
@@ -533,28 +658,28 @@ impl Store {
         let conn = self.lock();
         let limit: f64 = conn
             .query_row(
-                "SELECT monthly_limit_usd FROM gemini_keys WHERE name = ?1",
-                [key_name],
+                "SELECT monthly_limit_usd FROM channels WHERE id = ?1",
+                [channel_id],
                 |r| r.get(0),
             )
             .unwrap_or(0.0);
 
         let delta = cost_usd.max(0.0);
         let res = conn.execute(
-            "INSERT INTO monthly_usage (month, key_name, spent_usd, requests, input_tokens, output_tokens, exhausted)
-             VALUES (?1, ?2, ?3, 1, ?4, ?5, CASE WHEN ?3 >= ?6 THEN 1 ELSE 0 END)
-             ON CONFLICT(month, key_name) DO UPDATE SET
-               spent_usd = monthly_usage.spent_usd + excluded.spent_usd,
-               requests = monthly_usage.requests + 1,
-               input_tokens = monthly_usage.input_tokens + excluded.input_tokens,
-               output_tokens = monthly_usage.output_tokens + excluded.output_tokens,
+            "INSERT INTO channel_monthly_usage (month, channel_id, spent_usd, requests, input_tokens, output_tokens, exhausted)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, CASE WHEN ?6 > 0.0 AND ?3 >= ?6 THEN 1 ELSE 0 END)
+             ON CONFLICT(month, channel_id) DO UPDATE SET
+               spent_usd = channel_monthly_usage.spent_usd + excluded.spent_usd,
+               requests = channel_monthly_usage.requests + 1,
+               input_tokens = channel_monthly_usage.input_tokens + excluded.input_tokens,
+               output_tokens = channel_monthly_usage.output_tokens + excluded.output_tokens,
                exhausted = CASE
-                 WHEN (monthly_usage.spent_usd + excluded.spent_usd) >= ?6 THEN 1
-                 ELSE monthly_usage.exhausted
+                 WHEN ?6 > 0.0 AND (channel_monthly_usage.spent_usd + excluded.spent_usd) >= ?6 THEN 1
+                 ELSE channel_monthly_usage.exhausted
                END",
             params![
                 month,
-                key_name,
+                channel_id,
                 delta,
                 input_tokens as i64,
                 output_tokens as i64,
@@ -562,21 +687,455 @@ impl Store {
             ],
         );
         if let Err(e) = res {
-            tracing::error!(error = %e, key = %key_name, "failed to record gemini spend");
+            tracing::error!(error = %e, channel_id, "failed to record channel spend");
         }
     }
 
-    pub fn mark_key_exhausted(&self, month: &str, key_name: &str) {
+    pub fn mark_channel_exhausted(&self, month: &str, channel_id: i64) {
         let conn = self.lock();
         let res = conn.execute(
-            "INSERT INTO monthly_usage (month, key_name, spent_usd, requests, input_tokens, output_tokens, exhausted)
+            "INSERT INTO channel_monthly_usage (month, channel_id, spent_usd, requests, input_tokens, output_tokens, exhausted)
              VALUES (?1, ?2, 0.0, 0, 0, 0, 1)
-             ON CONFLICT(month, key_name) DO UPDATE SET exhausted = 1",
-            params![month, key_name],
+             ON CONFLICT(month, channel_id) DO UPDATE SET exhausted = 1",
+            params![month, channel_id],
         );
         if let Err(e) = res {
-            tracing::error!(error = %e, key = %key_name, "failed to mark key exhausted");
+            tracing::error!(error = %e, channel_id, "failed to mark channel exhausted");
         }
+    }
+
+    #[cfg(test)]
+    pub fn mark_key_exhausted(&self, month: &str, key_name: &str) {
+        if let Some(id) = self.find_channel_id(ProtocolKind::Gemini, key_name) {
+            self.mark_channel_exhausted(month, id);
+        }
+    }
+
+    #[cfg(test)]
+    fn find_channel_id(&self, protocol: ProtocolKind, name: &str) -> Option<i64> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id FROM channels WHERE protocol = ?1 AND name = ?2",
+            params![protocol.as_str(), name],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+    }
+
+    pub fn list_channels_with_usage(&self) -> Vec<AdminChannelView> {
+        let (_, current_month) = utc_year_month(SystemTime::now());
+        let conn = self.lock();
+        list_channels_conn(&conn, None, &current_month).unwrap_or_default()
+    }
+
+    pub fn get_channel_secret(&self, id: i64) -> Result<ChannelRecord, StoreError> {
+        self.get_channel_by_id(id)
+            .ok_or_else(|| StoreError::NotFound(format!("channel id {id} not found")))
+    }
+
+    pub fn create_channel(&self, input: ChannelInput) -> Result<AdminChannelView, StoreError> {
+        let clean_name = input.name.trim().to_string();
+        let clean_key = input.api_key.trim().to_string();
+        let proto = ProtocolKind::from_str_loose(&input.protocol).ok_or_else(|| {
+            StoreError::Validation(format!(
+                "unsupported protocol '{}' (expected gemini, openai, minimax, or xiaomi_mimo)",
+                input.protocol
+            ))
+        })?;
+        if clean_name.is_empty() {
+            return Err(StoreError::Validation("channel name is required".into()));
+        }
+        if clean_key.is_empty() {
+            return Err(StoreError::Validation("api_key is required".into()));
+        }
+        if !input.monthly_limit_usd.is_finite() || input.monthly_limit_usd < 0.0 {
+            return Err(StoreError::Validation(
+                "monthly_limit_usd must be finite and >= 0".into(),
+            ));
+        }
+        let clean_base = input.api_base.trim().trim_end_matches('/').to_string();
+        let clean_caps = normalize_capabilities(&input.capabilities);
+        let extra = if input.extra_json.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            input.extra_json.trim().to_string()
+        };
+
+        let now = now_unix();
+        let (_, current_month) = utc_year_month(SystemTime::now());
+        let conn = self.lock();
+
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE name = ?1)",
+            [&clean_name],
+            |r| r.get(0),
+        )?;
+        if exists != 0 {
+            return Err(StoreError::Conflict(format!(
+                "channel name '{clean_name}' already exists"
+            )));
+        }
+
+        let next_prio: i64 = conn
+            .query_row("SELECT COALESCE(MAX(priority) + 1, 0) FROM channels", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+
+        conn.execute(
+            "INSERT INTO channels (
+                name, protocol, api_key, api_base, tts_model, stt_model, default_voice,
+                capabilities, monthly_limit_usd, priority, enabled, extra_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+            params![
+                clean_name,
+                proto.as_str(),
+                clean_key,
+                clean_base,
+                input.tts_model.trim(),
+                input.stt_model.trim(),
+                input.default_voice.trim(),
+                clean_caps,
+                input.monthly_limit_usd,
+                next_prio,
+                i64::from(input.enabled),
+                extra,
+                now
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        list_channels_conn(&conn, None, &current_month)?
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| StoreError::Internal(anyhow::anyhow!("inserted channel disappeared")))
+    }
+
+    pub fn update_channel(&self, id: i64, patch: ChannelPatch) -> Result<AdminChannelView, StoreError> {
+        let (_, current_month) = utc_year_month(SystemTime::now());
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+
+        let existing = tx
+            .query_row(
+                "SELECT id, name, protocol, api_key, api_base, tts_model, stt_model, default_voice,
+                        capabilities, monthly_limit_usd, priority, enabled, extra_json
+                 FROM channels WHERE id = ?1",
+                [id],
+                map_channel_record_row,
+            )
+            .optional()?;
+        let Some(old) = existing else {
+            return Err(StoreError::NotFound(format!("channel id {id} not found")));
+        };
+
+        let new_name = match patch.name {
+            Some(n) => {
+                let t = n.trim().to_string();
+                if t.is_empty() {
+                    return Err(StoreError::Validation("channel name cannot be empty".into()));
+                }
+                t
+            }
+            None => old.name.clone(),
+        };
+        if new_name != old.name {
+            let clash: i64 = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM channels WHERE name = ?1 AND id != ?2)",
+                params![new_name, id],
+                |r| r.get(0),
+            )?;
+            if clash != 0 {
+                return Err(StoreError::Conflict(format!(
+                    "channel name '{new_name}' already exists"
+                )));
+            }
+        }
+
+        let new_proto = match patch.protocol {
+            Some(ref p) => ProtocolKind::from_str_loose(p).ok_or_else(|| {
+                StoreError::Validation(format!("unsupported protocol '{p}'"))
+            })?,
+            None => old.protocol,
+        };
+        let new_key = match patch.api_key {
+            Some(k) if !k.trim().is_empty() => k.trim().to_string(),
+            _ => old.api_key,
+        };
+        let new_base = match patch.api_base {
+            Some(b) => b.trim().trim_end_matches('/').to_string(),
+            None => old.api_base,
+        };
+        let new_tts = patch
+            .tts_model
+            .map(|s| s.trim().to_string())
+            .unwrap_or(old.tts_model);
+        let new_stt = patch
+            .stt_model
+            .map(|s| s.trim().to_string())
+            .unwrap_or(old.stt_model);
+        let new_voice = patch
+            .default_voice
+            .map(|s| s.trim().to_string())
+            .unwrap_or(old.default_voice);
+        let new_caps = patch
+            .capabilities
+            .map(|s| normalize_capabilities(&s))
+            .unwrap_or(old.capabilities);
+        let new_limit = match patch.monthly_limit_usd {
+            Some(v) => {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(StoreError::Validation(
+                        "monthly_limit_usd must be finite and >= 0".into(),
+                    ));
+                }
+                v
+            }
+            None => old.monthly_limit_usd,
+        };
+        let new_enabled = patch.enabled.unwrap_or(old.enabled);
+        let new_extra = patch
+            .extra_json
+            .map(|s| {
+                if s.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    s.trim().to_string()
+                }
+            })
+            .unwrap_or(old.extra_json);
+        let now = now_unix();
+
+        tx.execute(
+            "UPDATE channels SET
+                name = ?1, protocol = ?2, api_key = ?3, api_base = ?4,
+                tts_model = ?5, stt_model = ?6, default_voice = ?7,
+                capabilities = ?8, monthly_limit_usd = ?9, enabled = ?10,
+                extra_json = ?11, updated_at = ?12
+             WHERE id = ?13",
+            params![
+                new_name,
+                new_proto.as_str(),
+                new_key,
+                new_base,
+                new_tts,
+                new_stt,
+                new_voice,
+                new_caps,
+                new_limit,
+                i64::from(new_enabled),
+                new_extra,
+                now,
+                id
+            ],
+        )?;
+        tx.commit()?;
+
+        list_channels_conn(&conn, None, &current_month)?
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("channel id {id} not found")))
+    }
+
+    pub fn delete_channel(&self, id: i64) -> Result<(), StoreError> {
+        let conn = self.lock();
+        let affected = conn.execute("DELETE FROM channels WHERE id = ?1", [id])?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!("channel id {id} not found")));
+        }
+        Ok(())
+    }
+
+    pub fn reorder_channels(&self, ids: &[i64]) -> Result<Vec<AdminChannelView>, StoreError> {
+        let (_, current_month) = utc_year_month(SystemTime::now());
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let now = now_unix();
+        for (idx, id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE channels SET priority = ?1, updated_at = ?2 WHERE id = ?3",
+                params![idx as i64, now, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(list_channels_conn(&conn, None, &current_month)?)
+    }
+
+    pub fn reset_channel_usage(
+        &self,
+        id: i64,
+        clear_spend: bool,
+    ) -> Result<AdminChannelView, StoreError> {
+        let (_, current_month) = utc_year_month(SystemTime::now());
+        let conn = self.lock();
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Err(StoreError::NotFound(format!("channel id {id} not found")));
+        }
+        if clear_spend {
+            conn.execute(
+                "DELETE FROM channel_monthly_usage WHERE month = ?1 AND channel_id = ?2",
+                params![current_month, id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE channel_monthly_usage SET exhausted = 0 WHERE month = ?1 AND channel_id = ?2",
+                params![current_month, id],
+            )?;
+        }
+        list_channels_conn(&conn, None, &current_month)?
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("channel id {id} not found")))
+    }
+
+    pub fn list_model_aliases(&self) -> Vec<ModelAliasRecord> {
+        let conn = self.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT alias, target_protocol, target_model, target_voice, enabled, updated_at
+             FROM model_aliases ORDER BY alias ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], |r| {
+            Ok(ModelAliasRecord {
+                alias: r.get(0)?,
+                target_protocol: r.get(1)?,
+                target_model: r.get(2)?,
+                target_voice: r.get(3)?,
+                enabled: r.get::<_, i64>(4)? != 0,
+                updated_at: r.get(5)?,
+            })
+        }) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn resolve_model_alias(&self, requested_model: Option<&str>) -> Option<ModelAliasRecord> {
+        let raw = requested_model.map(str::trim).filter(|s| !s.is_empty())?;
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT alias, target_protocol, target_model, target_voice, enabled, updated_at
+             FROM model_aliases WHERE alias = ?1 COLLATE NOCASE AND enabled = 1",
+            [raw],
+            |r| {
+                Ok(ModelAliasRecord {
+                    alias: r.get(0)?,
+                    target_protocol: r.get(1)?,
+                    target_model: r.get(2)?,
+                    target_voice: r.get(3)?,
+                    enabled: r.get::<_, i64>(4)? != 0,
+                    updated_at: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .unwrap_or(None)
+    }
+
+    pub fn upsert_model_alias(
+        &self,
+        alias: &str,
+        target_protocol: &str,
+        target_model: &str,
+        target_voice: Option<&str>,
+        enabled: bool,
+    ) -> Result<ModelAliasRecord, StoreError> {
+        let clean_alias = alias.trim().to_string();
+        if clean_alias.is_empty() {
+            return Err(StoreError::Validation("alias is required".into()));
+        }
+        let proto = ProtocolKind::from_str_loose(target_protocol).ok_or_else(|| {
+            StoreError::Validation(format!("unsupported target_protocol '{target_protocol}'"))
+        })?;
+        let clean_model = target_model.trim().to_string();
+        if clean_model.is_empty() {
+            return Err(StoreError::Validation("target_model is required".into()));
+        }
+        let clean_voice = target_voice.unwrap_or("").trim().to_string();
+        let now = now_unix();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO model_aliases (alias, target_protocol, target_model, target_voice, enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(alias) DO UPDATE SET
+               target_protocol = excluded.target_protocol,
+               target_model = excluded.target_model,
+               target_voice = excluded.target_voice,
+               enabled = excluded.enabled,
+               updated_at = excluded.updated_at",
+            params![
+                clean_alias,
+                proto.as_str(),
+                clean_model,
+                clean_voice,
+                i64::from(enabled),
+                now
+            ],
+        )?;
+        Ok(ModelAliasRecord {
+            alias: clean_alias,
+            target_protocol: proto.as_str().to_string(),
+            target_model: clean_model,
+            target_voice: clean_voice,
+            enabled,
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_model_alias(&self, alias: &str) -> Result<(), StoreError> {
+        let clean = alias.trim();
+        let conn = self.lock();
+        let affected = conn.execute("DELETE FROM model_aliases WHERE alias = ?1", [clean])?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!("alias '{clean}' not found")));
+        }
+        Ok(())
+    }
+
+    // ---- Backward-compatible wrappers over unified `channels` table ----
+
+    pub fn has_enabled_keys(&self) -> bool {
+        self.has_enabled_protocol(ProtocolKind::Gemini)
+    }
+
+    pub fn has_enabled_openai_keys(&self) -> bool {
+        self.has_enabled_protocol(ProtocolKind::OpenAi)
+    }
+
+    pub fn key_summaries(&self) -> Vec<(String, f64)> {
+        self.protocol_key_summaries(ProtocolKind::Gemini)
+    }
+
+    #[cfg(test)]
+    pub fn eligible_gemini_keys(
+        &self,
+        estimated_usd: f64,
+        current_month: &str,
+    ) -> Vec<GeminiKeyRecord> {
+        self.eligible_channels(ProtocolKind::Gemini, "tts", estimated_usd, current_month)
+            .into_iter()
+            .map(|c| GeminiKeyRecord { name: c.name })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn eligible_openai_keys(
+        &self,
+        estimated_usd: f64,
+        current_month: &str,
+    ) -> Vec<OpenAiKeyRecord> {
+        self.eligible_channels(ProtocolKind::OpenAi, "tts", estimated_usd, current_month)
+            .into_iter()
+            .map(|c| OpenAiKeyRecord { name: c.name })
+            .collect()
     }
 
     pub fn record_request(&self, log: NewRequestLog) {
@@ -597,8 +1156,10 @@ impl Store {
             "gemini"
         } else if log.provider.starts_with("openai") {
             "openai"
-        } else if log.provider == "minimax" {
+        } else if log.provider.starts_with("minimax") {
             "minimax"
+        } else if log.provider.starts_with("xiaomi_mimo") {
+            "xiaomi_mimo"
         } else {
             "none"
         };
@@ -664,149 +1225,37 @@ impl Store {
     /// Sanitized monthly snapshot compatible with `GET /v1/quota`.
     pub fn quota_snapshot(&self) -> Value {
         let (pricing_year, current_month) = utc_year_month(SystemTime::now());
+        let cfg = self.runtime_config();
         let conn = self.lock();
-        let keys = list_keys_with_usage_conn(&conn, &current_month).unwrap_or_default();
-        let keys_json: Vec<Value> = keys
-            .into_iter()
-            .map(|k| {
-                json!({
-                    "name": k.name,
-                    "spent_usd": k.spent_usd,
-                    "limit_usd": k.monthly_limit_usd,
-                    "remaining_usd": k.remaining_usd,
-                    "requests": k.requests,
-                    "input_tokens": k.input_tokens,
-                    "output_tokens": k.output_tokens,
-                    "exhausted": k.exhausted,
+        let channels = list_channels_conn(&conn, None, &current_month).unwrap_or_default();
+        let to_quota_rows = |proto: &str| -> Vec<Value> {
+            channels
+                .iter()
+                .filter(|c| c.protocol == proto)
+                .map(|k| {
+                    json!({
+                        "name": k.name,
+                        "spent_usd": k.spent_usd,
+                        "limit_usd": k.monthly_limit_usd,
+                        "remaining_usd": k.remaining_usd,
+                        "requests": k.requests,
+                        "input_tokens": k.input_tokens,
+                        "output_tokens": k.output_tokens,
+                        "exhausted": k.exhausted,
+                    })
                 })
-            })
-            .collect();
-
-        let openai_keys = list_openai_keys_with_usage_conn(&conn, &current_month).unwrap_or_default();
-        let openai_keys_json: Vec<Value> = openai_keys
-            .into_iter()
-            .map(|k| {
-                json!({
-                    "name": k.name,
-                    "spent_usd": k.spent_usd,
-                    "limit_usd": k.monthly_limit_usd,
-                    "remaining_usd": k.remaining_usd,
-                    "requests": k.requests,
-                    "input_tokens": k.input_tokens,
-                    "output_tokens": k.output_tokens,
-                    "exhausted": k.exhausted,
-                })
-            })
-            .collect();
+                .collect()
+        };
 
         json!({
             "month": current_month,
             "pricing_year": pricing_year,
-            "keys": keys_json,
-            "openai_keys": openai_keys_json,
+            "routing_order": cfg.routing_order,
+            "keys": to_quota_rows("gemini"),
+            "openai_keys": to_quota_rows("openai"),
+            "xiaomi_mimo_keys": to_quota_rows("xiaomi_mimo"),
+            "channels": channels,
         })
-    }
-
-    pub fn eligible_openai_keys(
-        &self,
-        estimated_usd: f64,
-        current_month: &str,
-    ) -> Vec<OpenAiKeyRecord> {
-        let conn = self.lock();
-        let mut stmt = match conn.prepare(
-            "SELECT k.id, k.name, k.api_key, k.api_base, k.monthly_limit_usd, k.priority, k.enabled,
-                    COALESCE(u.spent_usd, 0.0), COALESCE(u.exhausted, 0)
-             FROM openai_keys k
-             LEFT JOIN openai_monthly_usage u
-               ON u.key_name = k.name AND u.month = ?1
-             WHERE k.enabled = 1
-             ORDER BY k.priority ASC, k.id ASC",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = match stmt.query_map([current_month], |r| {
-            let rec = OpenAiKeyRecord {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                api_key: r.get(2)?,
-                api_base: r.get(3)?,
-                monthly_limit_usd: r.get(4)?,
-                priority: r.get(5)?,
-                enabled: r.get::<_, i64>(6)? != 0,
-            };
-            let spent: f64 = r.get(7)?;
-            let exhausted: bool = r.get::<_, i64>(8)? != 0;
-            Ok((rec, spent, exhausted))
-        }) {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        };
-        rows.flatten()
-            .filter(|(k, spent, exhausted)| {
-                !*exhausted
-                    && *spent < k.monthly_limit_usd
-                    && (*spent + estimated_usd) <= k.monthly_limit_usd
-            })
-            .map(|(k, _, _)| k)
-            .collect()
-    }
-
-    pub fn record_openai_spend(
-        &self,
-        month: &str,
-        key_name: &str,
-        cost_usd: f64,
-        input_tokens: u64,
-        output_tokens: u64,
-    ) {
-        let conn = self.lock();
-        let limit: f64 = conn
-            .query_row(
-                "SELECT monthly_limit_usd FROM openai_keys WHERE name = ?1",
-                [key_name],
-                |r| r.get(0),
-            )
-            .unwrap_or(0.0);
-
-        let delta = cost_usd.max(0.0);
-        let res = conn.execute(
-            "INSERT INTO openai_monthly_usage (month, key_name, spent_usd, requests, input_tokens, output_tokens, exhausted)
-             VALUES (?1, ?2, ?3, 1, ?4, ?5, CASE WHEN ?3 >= ?6 THEN 1 ELSE 0 END)
-             ON CONFLICT(month, key_name) DO UPDATE SET
-               spent_usd = openai_monthly_usage.spent_usd + excluded.spent_usd,
-               requests = openai_monthly_usage.requests + 1,
-               input_tokens = openai_monthly_usage.input_tokens + excluded.input_tokens,
-               output_tokens = openai_monthly_usage.output_tokens + excluded.output_tokens,
-               exhausted = CASE
-                 WHEN (openai_monthly_usage.spent_usd + excluded.spent_usd) >= ?6 THEN 1
-                 ELSE openai_monthly_usage.exhausted
-               END",
-            params![
-                month,
-                key_name,
-                delta,
-                input_tokens as i64,
-                output_tokens as i64,
-                limit
-            ],
-        );
-        if let Err(e) = res {
-            tracing::error!(error = %e, key = %key_name, "failed to record openai spend");
-        }
-    }
-
-    pub fn mark_openai_key_exhausted(&self, month: &str, key_name: &str) {
-        let conn = self.lock();
-        let res = conn.execute(
-            "INSERT INTO openai_monthly_usage (month, key_name, spent_usd, requests, input_tokens, output_tokens, exhausted)
-             VALUES (?1, ?2, 0.0, 0, 0, 0, 1)
-             ON CONFLICT(month, key_name) DO UPDATE SET exhausted = 1",
-            params![month, key_name],
-        );
-        if let Err(e) = res {
-            tracing::error!(error = %e, key = %key_name, "failed to mark openai key exhausted");
-        }
     }
 
     pub fn list_openai_keys_with_usage(&self) -> Vec<AdminOpenAiKeyView> {
@@ -816,14 +1265,11 @@ impl Store {
     }
 
     pub fn get_openai_key_secret(&self, id: i64) -> Result<(String, String, String), StoreError> {
-        let conn = self.lock();
-        conn.query_row(
-            "SELECT name, api_key, api_base FROM openai_keys WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?
-        .ok_or_else(|| StoreError::NotFound(format!("openai key id {id} not found")))
+        let c = self
+            .get_channel_by_id(id)
+            .filter(|c| c.protocol == ProtocolKind::OpenAi)
+            .ok_or_else(|| StoreError::NotFound(format!("openai key id {id} not found")))?;
+        Ok((c.name, c.api_key, c.api_base))
     }
 
     pub fn create_openai_key(
@@ -834,61 +1280,17 @@ impl Store {
         monthly_limit_usd: f64,
         enabled: bool,
     ) -> Result<AdminOpenAiKeyView, StoreError> {
-        let clean_name = name.trim();
-        let clean_key = api_key.trim();
-        let clean_base = api_base.trim().trim_end_matches('/').to_string();
-        if clean_name.is_empty() {
-            return Err(StoreError::Validation("key name is required".into()));
-        }
-        if clean_key.is_empty() {
-            return Err(StoreError::Validation("api_key is required".into()));
-        }
-        if !monthly_limit_usd.is_finite() || monthly_limit_usd < 0.0 {
-            return Err(StoreError::Validation(
-                "monthly_limit_usd must be finite and >= 0".into(),
-            ));
-        }
-        let now = now_unix();
-        let (_, current_month) = utc_year_month(SystemTime::now());
-        let conn = self.lock();
-
-        let exists: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM openai_keys WHERE name = ?1)",
-            [clean_name],
-            |r| r.get(0),
-        )?;
-        if exists != 0 {
-            return Err(StoreError::Conflict(format!(
-                "openai key name '{clean_name}' already exists"
-            )));
-        }
-
-        let next_prio: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(priority) + 1, 0) FROM openai_keys",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-
-        conn.execute(
-            "INSERT INTO openai_keys (name, api_key, api_base, monthly_limit_usd, priority, enabled, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-            params![
-                clean_name,
-                clean_key,
-                clean_base,
-                monthly_limit_usd,
-                next_prio,
-                i64::from(enabled),
-                now
-            ],
-        )?;
-        let id = conn.last_insert_rowid();
-        list_openai_keys_with_usage_conn(&conn, &current_month)?
-            .into_iter()
-            .find(|k| k.id == id)
-            .ok_or_else(|| StoreError::Internal(anyhow::anyhow!("inserted openai key disappeared")))
+        let c = self.create_channel(ChannelInput {
+            name: name.into(),
+            protocol: "openai".into(),
+            api_key: api_key.into(),
+            api_base: api_base.into(),
+            capabilities: "tts,stt".into(),
+            monthly_limit_usd,
+            enabled,
+            ..Default::default()
+        })?;
+        Ok(channel_view_to_openai(c))
     }
 
     pub fn update_openai_key(
@@ -900,114 +1302,28 @@ impl Store {
         monthly_limit_usd: Option<f64>,
         enabled: Option<bool>,
     ) -> Result<AdminOpenAiKeyView, StoreError> {
-        let (_, current_month) = utc_year_month(SystemTime::now());
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-
-        let existing: Option<(String, String, String, f64, bool)> = tx
-            .query_row(
-                "SELECT name, api_key, api_base, monthly_limit_usd, enabled FROM openai_keys WHERE id = ?1",
-                [id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get::<_, i64>(4)? != 0,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((old_name, old_key, old_base, old_limit, old_enabled)) = existing else {
-            return Err(StoreError::NotFound(format!("openai key id {id} not found")));
-        };
-
-        let new_name = match name {
-            Some(n) => {
-                let t = n.trim().to_string();
-                if t.is_empty() {
-                    return Err(StoreError::Validation("key name cannot be empty".into()));
-                }
-                t
-            }
-            None => old_name.clone(),
-        };
-
-        if new_name != old_name {
-            let clash: i64 = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM openai_keys WHERE name = ?1 AND id != ?2)",
-                params![new_name, id],
-                |r| r.get(0),
-            )?;
-            if clash != 0 {
-                return Err(StoreError::Conflict(format!(
-                    "openai key name '{new_name}' already exists"
-                )));
-            }
-        }
-
-        let new_key = match api_key {
-            Some(k) if !k.trim().is_empty() => k.trim().to_string(),
-            _ => old_key,
-        };
-        let new_base = match api_base {
-            Some(b) => b.trim().trim_end_matches('/').to_string(),
-            None => old_base,
-        };
-        let new_limit = match monthly_limit_usd {
-            Some(v) => {
-                if !v.is_finite() || v < 0.0 {
-                    return Err(StoreError::Validation(
-                        "monthly_limit_usd must be finite and >= 0".into(),
-                    ));
-                }
-                v
-            }
-            None => old_limit,
-        };
-        let new_enabled = enabled.unwrap_or(old_enabled);
-        let now = now_unix();
-
-        tx.execute(
-            "UPDATE openai_keys SET name = ?1, api_key = ?2, api_base = ?3, monthly_limit_usd = ?4, enabled = ?5, updated_at = ?6 WHERE id = ?7",
-            params![new_name, new_key, new_base, new_limit, i64::from(new_enabled), now, id],
+        let c = self.update_channel(
+            id,
+            ChannelPatch {
+                name,
+                api_key,
+                api_base,
+                monthly_limit_usd,
+                enabled,
+                ..Default::default()
+            },
         )?;
-        if new_name != old_name {
-            tx.execute(
-                "UPDATE openai_monthly_usage SET key_name = ?1 WHERE key_name = ?2",
-                params![new_name, old_name],
-            )?;
-        }
-        tx.commit()?;
-
-        list_openai_keys_with_usage_conn(&conn, &current_month)?
-            .into_iter()
-            .find(|k| k.id == id)
-            .ok_or_else(|| StoreError::NotFound(format!("openai key id {id} not found")))
+        Ok(channel_view_to_openai(c))
     }
 
     pub fn delete_openai_key(&self, id: i64) -> Result<(), StoreError> {
-        let conn = self.lock();
-        let affected = conn.execute("DELETE FROM openai_keys WHERE id = ?1", [id])?;
-        if affected == 0 {
-            return Err(StoreError::NotFound(format!("openai key id {id} not found")));
-        }
-        Ok(())
+        self.delete_channel(id)
     }
 
     pub fn reorder_openai_keys(&self, ids: &[i64]) -> Result<Vec<AdminOpenAiKeyView>, StoreError> {
         let (_, current_month) = utc_year_month(SystemTime::now());
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        let now = now_unix();
-        for (idx, id) in ids.iter().enumerate() {
-            tx.execute(
-                "UPDATE openai_keys SET priority = ?1, updated_at = ?2 WHERE id = ?3",
-                params![idx as i64, now, id],
-            )?;
-        }
-        tx.commit()?;
+        self.reorder_channels(ids)?;
+        let conn = self.lock();
         Ok(list_openai_keys_with_usage_conn(&conn, &current_month)?)
     }
 
@@ -1016,31 +1332,7 @@ impl Store {
         id: i64,
         clear_spend: bool,
     ) -> Result<AdminOpenAiKeyView, StoreError> {
-        let (_, current_month) = utc_year_month(SystemTime::now());
-        let conn = self.lock();
-        let name: String = conn
-            .query_row("SELECT name FROM openai_keys WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()?
-            .ok_or_else(|| StoreError::NotFound(format!("openai key id {id} not found")))?;
-
-        if clear_spend {
-            conn.execute(
-                "DELETE FROM openai_monthly_usage WHERE month = ?1 AND key_name = ?2",
-                params![current_month, name],
-            )?;
-        } else {
-            conn.execute(
-                "UPDATE openai_monthly_usage SET exhausted = 0 WHERE month = ?1 AND key_name = ?2",
-                params![current_month, name],
-            )?;
-        }
-
-        list_openai_keys_with_usage_conn(&conn, &current_month)?
-            .into_iter()
-            .find(|k| k.id == id)
-            .ok_or_else(|| StoreError::NotFound(format!("openai key id {id} not found")))
+        Ok(channel_view_to_openai(self.reset_channel_usage(id, clear_spend)?))
     }
 
     pub fn list_keys_with_usage(&self) -> Vec<AdminKeyView> {
@@ -1050,14 +1342,11 @@ impl Store {
     }
 
     pub fn get_key_secret_and_name(&self, id: i64) -> Result<(String, String), StoreError> {
-        let conn = self.lock();
-        conn.query_row(
-            "SELECT name, api_key FROM gemini_keys WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .ok_or_else(|| StoreError::NotFound(format!("key id {id} not found")))
+        let c = self
+            .get_channel_by_id(id)
+            .filter(|c| c.protocol == ProtocolKind::Gemini)
+            .ok_or_else(|| StoreError::NotFound(format!("key id {id} not found")))?;
+        Ok((c.name, c.api_key))
     }
 
     pub fn create_key(
@@ -1067,59 +1356,16 @@ impl Store {
         monthly_limit_usd: f64,
         enabled: bool,
     ) -> Result<AdminKeyView, StoreError> {
-        let clean_name = name.trim();
-        let clean_key = api_key.trim();
-        if clean_name.is_empty() {
-            return Err(StoreError::Validation("key name is required".into()));
-        }
-        if clean_key.is_empty() {
-            return Err(StoreError::Validation("api_key is required".into()));
-        }
-        if !monthly_limit_usd.is_finite() || monthly_limit_usd < 0.0 {
-            return Err(StoreError::Validation(
-                "monthly_limit_usd must be finite and >= 0".into(),
-            ));
-        }
-        let now = now_unix();
-        let (_, current_month) = utc_year_month(SystemTime::now());
-        let conn = self.lock();
-
-        let exists: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM gemini_keys WHERE name = ?1)",
-            [clean_name],
-            |r| r.get(0),
-        )?;
-        if exists != 0 {
-            return Err(StoreError::Conflict(format!(
-                "key name '{clean_name}' already exists"
-            )));
-        }
-
-        let next_prio: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(priority) + 1, 0) FROM gemini_keys",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-
-        conn.execute(
-            "INSERT INTO gemini_keys (name, api_key, monthly_limit_usd, priority, enabled, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![
-                clean_name,
-                clean_key,
-                monthly_limit_usd,
-                next_prio,
-                i64::from(enabled),
-                now
-            ],
-        )?;
-        let id = conn.last_insert_rowid();
-        list_keys_with_usage_conn(&conn, &current_month)?
-            .into_iter()
-            .find(|k| k.id == id)
-            .ok_or_else(|| StoreError::Internal(anyhow::anyhow!("inserted key disappeared")))
+        let c = self.create_channel(ChannelInput {
+            name: name.into(),
+            protocol: "gemini".into(),
+            api_key: api_key.into(),
+            capabilities: "tts,stt".into(),
+            monthly_limit_usd,
+            enabled,
+            ..Default::default()
+        })?;
+        Ok(channel_view_to_gemini(c))
     }
 
     pub fn update_key(
@@ -1130,143 +1376,41 @@ impl Store {
         monthly_limit_usd: Option<f64>,
         enabled: Option<bool>,
     ) -> Result<AdminKeyView, StoreError> {
-        let (_, current_month) = utc_year_month(SystemTime::now());
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-
-        let existing: Option<(String, String, f64, bool)> = tx
-            .query_row(
-                "SELECT name, api_key, monthly_limit_usd, enabled FROM gemini_keys WHERE id = ?1",
-                [id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get::<_, i64>(3)? != 0,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((old_name, old_key, old_limit, old_enabled)) = existing else {
-            return Err(StoreError::NotFound(format!("key id {id} not found")));
-        };
-
-        let new_name = match name {
-            Some(n) => {
-                let t = n.trim().to_string();
-                if t.is_empty() {
-                    return Err(StoreError::Validation("key name cannot be empty".into()));
-                }
-                t
-            }
-            None => old_name.clone(),
-        };
-
-        if new_name != old_name {
-            let clash: i64 = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM gemini_keys WHERE name = ?1 AND id != ?2)",
-                params![new_name, id],
-                |r| r.get(0),
-            )?;
-            if clash != 0 {
-                return Err(StoreError::Conflict(format!(
-                    "key name '{new_name}' already exists"
-                )));
-            }
-        }
-
-        let new_key = match api_key {
-            Some(k) if !k.trim().is_empty() => k.trim().to_string(),
-            _ => old_key,
-        };
-        let new_limit = match monthly_limit_usd {
-            Some(v) => {
-                if !v.is_finite() || v < 0.0 {
-                    return Err(StoreError::Validation(
-                        "monthly_limit_usd must be finite and >= 0".into(),
-                    ));
-                }
-                v
-            }
-            None => old_limit,
-        };
-        let new_enabled = enabled.unwrap_or(old_enabled);
-        let now = now_unix();
-
-        tx.execute(
-            "UPDATE gemini_keys SET name = ?1, api_key = ?2, monthly_limit_usd = ?3, enabled = ?4, updated_at = ?5 WHERE id = ?6",
-            params![new_name, new_key, new_limit, i64::from(new_enabled), now, id],
+        let c = self.update_channel(
+            id,
+            ChannelPatch {
+                name,
+                api_key,
+                monthly_limit_usd,
+                enabled,
+                ..Default::default()
+            },
         )?;
-        if new_name != old_name {
-            tx.execute(
-                "UPDATE monthly_usage SET key_name = ?1 WHERE key_name = ?2",
-                params![new_name, old_name],
-            )?;
-        }
-        tx.commit()?;
-
-        list_keys_with_usage_conn(&conn, &current_month)?
-            .into_iter()
-            .find(|k| k.id == id)
-            .ok_or_else(|| StoreError::NotFound(format!("key id {id} not found")))
+        Ok(channel_view_to_gemini(c))
     }
 
     pub fn delete_key(&self, id: i64) -> Result<(), StoreError> {
-        let conn = self.lock();
-        let affected = conn.execute("DELETE FROM gemini_keys WHERE id = ?1", [id])?;
-        if affected == 0 {
-            return Err(StoreError::NotFound(format!("key id {id} not found")));
-        }
-        Ok(())
+        self.delete_channel(id)
     }
 
     pub fn reorder_keys(&self, ids: &[i64]) -> Result<Vec<AdminKeyView>, StoreError> {
         let (_, current_month) = utc_year_month(SystemTime::now());
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        let now = now_unix();
-        for (idx, id) in ids.iter().enumerate() {
-            tx.execute(
-                "UPDATE gemini_keys SET priority = ?1, updated_at = ?2 WHERE id = ?3",
-                params![idx as i64, now, id],
-            )?;
-        }
-        tx.commit()?;
+        self.reorder_channels(ids)?;
+        let conn = self.lock();
         Ok(list_keys_with_usage_conn(&conn, &current_month)?)
     }
 
     pub fn reset_key_usage(&self, id: i64, clear_spend: bool) -> Result<AdminKeyView, StoreError> {
-        let (_, current_month) = utc_year_month(SystemTime::now());
-        let conn = self.lock();
-        let name: String = conn
-            .query_row("SELECT name FROM gemini_keys WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()?
-            .ok_or_else(|| StoreError::NotFound(format!("key id {id} not found")))?;
-
-        if clear_spend {
-            conn.execute(
-                "DELETE FROM monthly_usage WHERE month = ?1 AND key_name = ?2",
-                params![current_month, name],
-            )?;
-        } else {
-            conn.execute(
-                "UPDATE monthly_usage SET exhausted = 0 WHERE month = ?1 AND key_name = ?2",
-                params![current_month, name],
-            )?;
-        }
-
-        list_keys_with_usage_conn(&conn, &current_month)?
-            .into_iter()
-            .find(|k| k.id == id)
-            .ok_or_else(|| StoreError::NotFound(format!("key id {id} not found")))
+        Ok(channel_view_to_gemini(self.reset_channel_usage(id, clear_spend)?))
     }
 
     pub fn reset_month_ledger(&self) -> Result<String, StoreError> {
         let (_, current_month) = utc_year_month(SystemTime::now());
         let conn = self.lock();
+        conn.execute(
+            "DELETE FROM channel_monthly_usage WHERE month = ?1",
+            [&current_month],
+        )?;
         conn.execute("DELETE FROM monthly_usage WHERE month = ?1", [&current_month])?;
         conn.execute(
             "DELETE FROM openai_monthly_usage WHERE month = ?1",
@@ -1287,6 +1431,10 @@ impl Store {
             openai_tts_model: cfg.openai_tts_model,
             openai_stt_model: cfg.openai_stt_model,
             openai_default_voice: cfg.openai_default_voice,
+            xiaomi_mimo_api_base: cfg.xiaomi_mimo_api_base,
+            xiaomi_mimo_tts_model: cfg.xiaomi_mimo_tts_model,
+            xiaomi_mimo_stt_model: cfg.xiaomi_mimo_stt_model,
+            xiaomi_mimo_default_voice: cfg.xiaomi_mimo_default_voice,
             routing_order: cfg.routing_order,
             minimax_api_base: cfg.minimax_api_base,
             minimax_stt_model: cfg.minimax_stt_model,
@@ -1360,6 +1508,34 @@ impl Store {
             }
             pairs.push(("openai_default_voice", clean));
         }
+        if let Some(v) = patch.xiaomi_mimo_api_base {
+            let clean = v.trim().trim_end_matches('/').to_string();
+            if clean.is_empty() {
+                return Err(StoreError::Validation("xiaomi_mimo_api_base cannot be empty".into()));
+            }
+            pairs.push(("xiaomi_mimo_api_base", clean));
+        }
+        if let Some(v) = patch.xiaomi_mimo_tts_model {
+            let clean = v.trim().to_string();
+            if clean.is_empty() {
+                return Err(StoreError::Validation("xiaomi_mimo_tts_model cannot be empty".into()));
+            }
+            pairs.push(("xiaomi_mimo_tts_model", clean));
+        }
+        if let Some(v) = patch.xiaomi_mimo_stt_model {
+            let clean = v.trim().to_string();
+            if clean.is_empty() {
+                return Err(StoreError::Validation("xiaomi_mimo_stt_model cannot be empty".into()));
+            }
+            pairs.push(("xiaomi_mimo_stt_model", clean));
+        }
+        if let Some(v) = patch.xiaomi_mimo_default_voice {
+            let clean = v.trim().to_string();
+            if clean.is_empty() {
+                return Err(StoreError::Validation("xiaomi_mimo_default_voice cannot be empty".into()));
+            }
+            pairs.push(("xiaomi_mimo_default_voice", clean));
+        }
         if let Some(order) = patch.routing_order {
             let validated = validate_routing_order(&order)?;
             pairs.push(("routing_order", validated.join(",")));
@@ -1392,8 +1568,9 @@ impl Store {
             }
             pairs.push(("minimax_default_voice", clean));
         }
-        if let Some(v) = patch.minimax_api_key {
-            pairs.push(("minimax_api_key", v.trim().to_string()));
+        let mm_key_patch = patch.minimax_api_key.map(|v| v.trim().to_string());
+        if let Some(ref v) = mm_key_patch {
+            pairs.push(("minimax_api_key", v.clone()));
         }
         if let Some(v) = patch.fallback_enabled {
             pairs.push(("fallback_enabled", if v { "true" } else { "false" }.to_string()));
@@ -1409,6 +1586,43 @@ impl Store {
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![k, v],
             )?;
+        }
+
+        // Sync primary MiniMax channel row so legacy settings updates reflect in unified `channels`.
+        if let Some(ref mm_key) = mm_key_patch {
+            let now = now_unix();
+            let existing_mm: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM channels WHERE protocol = 'minimax' ORDER BY priority ASC, id ASC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if mm_key.is_empty() {
+                if let Some(id) = existing_mm {
+                    tx.execute(
+                        "UPDATE channels SET api_key = '', enabled = 0, updated_at = ?1 WHERE id = ?2",
+                        params![now, id],
+                    )?;
+                }
+            } else if let Some(id) = existing_mm {
+                tx.execute(
+                    "UPDATE channels SET api_key = ?1, enabled = 1, updated_at = ?2 WHERE id = ?3",
+                    params![mm_key, now, id],
+                )?;
+            } else {
+                let next_prio: i64 = tx
+                    .query_row("SELECT COALESCE(MAX(priority) + 1, 0) FROM channels", [], |r| r.get(0))
+                    .unwrap_or(0);
+                let mm_name = unique_channel_name(&tx, "minimax-default");
+                tx.execute(
+                    "INSERT INTO channels (
+                        name, protocol, api_key, api_base, tts_model, stt_model, default_voice,
+                        capabilities, monthly_limit_usd, priority, enabled, extra_json, created_at, updated_at
+                     ) VALUES (?1, 'minimax', ?2, '', '', '', '', 'tts,stt', 0.0, ?3, 1, '{}', ?4, ?4)",
+                    params![mm_name, mm_key, next_prio, now],
+                )?;
+            }
         }
         tx.commit()?;
         drop(conn);
@@ -1437,6 +1651,26 @@ impl Store {
         let openai_active_key_count = openai_keys
             .iter()
             .filter(|k| k.enabled && !k.exhausted)
+            .count();
+
+        let all_channels = list_channels_conn(&conn, None, &current_month).unwrap_or_default();
+        let mimo_channels: Vec<&AdminChannelView> = all_channels
+            .iter()
+            .filter(|c| c.protocol == "xiaomi_mimo")
+            .collect();
+        let mimo_spent_usd: f64 = mimo_channels.iter().map(|c| c.spent_usd).sum();
+        let mimo_limit_usd: f64 = mimo_channels
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| c.monthly_limit_usd)
+            .sum();
+        let mimo_active_count = mimo_channels
+            .iter()
+            .filter(|c| c.enabled && !c.exhausted)
+            .count();
+        let total_active_channels = all_channels
+            .iter()
+            .filter(|c| c.enabled && !c.exhausted)
             .count();
 
         let mut tts_24h: u64 = 0;
@@ -1502,10 +1736,12 @@ impl Store {
             spent_usd: f64,
             gemini_spent_usd: f64,
             openai_spent_usd: f64,
+            xiaomi_mimo_spent_usd: f64,
             requests: i64,
             gemini_requests: i64,
             openai_requests: i64,
             minimax_requests: i64,
+            xiaomi_mimo_requests: i64,
             fallbacks: i64,
             rate_limits: i64,
             errors: i64,
@@ -1541,6 +1777,9 @@ impl Store {
                         entry.openai_requests += reqs;
                     } else if prov == "minimax" {
                         entry.minimax_requests += reqs;
+                    } else if prov == "xiaomi_mimo" {
+                        entry.xiaomi_mimo_spent_usd += spent;
+                        entry.xiaomi_mimo_requests += reqs;
                     }
                 }
             }
@@ -1555,10 +1794,12 @@ impl Store {
                     "spent_usd": round_usd(agg.spent_usd),
                     "gemini_spent_usd": round_usd(agg.gemini_spent_usd),
                     "openai_spent_usd": round_usd(agg.openai_spent_usd),
+                    "xiaomi_mimo_spent_usd": round_usd(agg.xiaomi_mimo_spent_usd),
                     "requests": agg.requests,
                     "gemini_requests": agg.gemini_requests,
                     "openai_requests": agg.openai_requests,
                     "minimax_requests": agg.minimax_requests,
+                    "xiaomi_mimo_requests": agg.xiaomi_mimo_requests,
                     "fallbacks": agg.fallbacks,
                     "rate_limits": agg.rate_limits,
                     "errors": agg.errors,
@@ -1577,7 +1818,12 @@ impl Store {
         .map(|(_, items)| items)
         .unwrap_or_default();
 
-        json!({
+        let minimax_active = cfg.minimax_api_key.is_some()
+            || all_channels
+                .iter()
+                .any(|c| c.protocol == "minimax" && c.enabled && !c.exhausted);
+
+        let mut out = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_secs": uptime_secs,
             "month": current_month,
@@ -1590,9 +1836,17 @@ impl Store {
             "openai_month_limit_usd": round_usd(openai_limit_usd),
             "openai_active_keys": openai_active_key_count,
             "openai_total_keys": openai_keys.len(),
+            "xiaomi_mimo_month_spent_usd": round_usd(mimo_spent_usd),
+            "xiaomi_mimo_month_limit_usd": round_usd(mimo_limit_usd),
+            "xiaomi_mimo_active_keys": mimo_active_count,
+            "xiaomi_mimo_total_keys": mimo_channels.len(),
+            "total_active_channels": total_active_channels,
+            "total_channels": all_channels.len(),
             "calls_24h": calls_24h,
             "tts_24h": tts_24h,
             "stt_24h": stt_24h,
+        });
+        let extra = json!({
             "p95_latency_ms": p95_latency_ms,
             "fallback_24h": fallback_24h,
             "fallback_rate": fallback_rate,
@@ -1600,18 +1854,28 @@ impl Store {
             "errors_24h": errors_24h,
             "fallback_enabled": cfg.fallback_enabled,
             "routing_order": cfg.routing_order,
-            "minimax_configured": cfg.minimax_api_key.is_some(),
+            "minimax_configured": minimax_active,
             "gemini_tts_model": cfg.gemini_tts_model,
             "gemini_stt_model": cfg.gemini_stt_model,
             "gemini_default_voice": cfg.gemini_default_voice,
             "openai_tts_model": cfg.openai_tts_model,
             "openai_stt_model": cfg.openai_stt_model,
             "openai_default_voice": cfg.openai_default_voice,
+            "xiaomi_mimo_tts_model": cfg.xiaomi_mimo_tts_model,
+            "xiaomi_mimo_stt_model": cfg.xiaomi_mimo_stt_model,
+            "xiaomi_mimo_default_voice": cfg.xiaomi_mimo_default_voice,
+            "channels": all_channels,
             "keys": keys,
             "openai_keys": openai_keys,
             "daily_series": daily_series,
             "recent_logs": recent_logs,
-        })
+        });
+        if let (Some(dst), Some(src)) = (out.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        out
     }
 
     pub fn query_logs(&self, q: &LogQuery) -> Result<(i64, Vec<RequestLogItem>), StoreError> {
@@ -1672,89 +1936,202 @@ fn load_settings_map(conn: &Connection) -> anyhow::Result<BTreeMap<String, Strin
     Ok(map)
 }
 
+fn normalize_capabilities(raw: &str) -> String {
+    let mut caps = Vec::new();
+    for seg in raw.split(',') {
+        let c = seg.trim().to_ascii_lowercase();
+        if matches!(c.as_str(), "tts" | "stt") && !caps.contains(&c) {
+            caps.push(c);
+        }
+    }
+    if caps.is_empty() {
+        "tts,stt".to_string()
+    } else {
+        caps.join(",")
+    }
+}
+
+fn unique_channel_name(conn: &Connection, base: &str) -> String {
+    let clean = base.trim();
+    let candidate = if clean.is_empty() { "channel" } else { clean };
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE name = ?1)",
+            [candidate],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if exists == 0 {
+        return candidate.to_string();
+    }
+    for n in 2..=999 {
+        let next = format!("{candidate}-{n}");
+        let clash: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM channels WHERE name = ?1)",
+                [&next],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if clash == 0 {
+            return next;
+        }
+    }
+    format!("{candidate}-{}", now_unix())
+}
+
+fn map_channel_record_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRecord> {
+    let proto_str: String = r.get(2)?;
+    let protocol = ProtocolKind::from_str_loose(&proto_str).unwrap_or(ProtocolKind::OpenAi);
+    Ok(ChannelRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        protocol,
+        api_key: r.get(3)?,
+        api_base: r.get(4)?,
+        tts_model: r.get(5)?,
+        stt_model: r.get(6)?,
+        default_voice: r.get(7)?,
+        capabilities: r.get(8)?,
+        monthly_limit_usd: r.get(9)?,
+        priority: r.get(10)?,
+        enabled: r.get::<_, i64>(11)? != 0,
+        extra_json: r.get(12)?,
+    })
+}
+
+fn channel_view_to_gemini(c: AdminChannelView) -> AdminKeyView {
+    AdminKeyView {
+        id: c.id,
+        name: c.name,
+        masked_key: c.masked_key,
+        monthly_limit_usd: c.monthly_limit_usd,
+        priority: c.priority,
+        enabled: c.enabled,
+        spent_usd: c.spent_usd,
+        remaining_usd: c.remaining_usd,
+        requests: c.requests,
+        input_tokens: c.input_tokens,
+        output_tokens: c.output_tokens,
+        exhausted: c.exhausted,
+        created_at: c.created_at,
+        updated_at: c.updated_at,
+    }
+}
+
+fn channel_view_to_openai(c: AdminChannelView) -> AdminOpenAiKeyView {
+    AdminOpenAiKeyView {
+        id: c.id,
+        name: c.name,
+        masked_key: c.masked_key,
+        api_base: c.api_base,
+        monthly_limit_usd: c.monthly_limit_usd,
+        priority: c.priority,
+        enabled: c.enabled,
+        spent_usd: c.spent_usd,
+        remaining_usd: c.remaining_usd,
+        requests: c.requests,
+        input_tokens: c.input_tokens,
+        output_tokens: c.output_tokens,
+        exhausted: c.exhausted,
+        created_at: c.created_at,
+        updated_at: c.updated_at,
+    }
+}
+
+fn list_channels_conn(
+    conn: &Connection,
+    protocol: Option<ProtocolKind>,
+    current_month: &str,
+) -> anyhow::Result<Vec<AdminChannelView>> {
+    let sql = match protocol {
+        Some(_) => {
+            "SELECT c.id, c.name, c.protocol, c.api_key, c.api_base, c.tts_model, c.stt_model,
+                    c.default_voice, c.capabilities, c.monthly_limit_usd, c.priority, c.enabled,
+                    c.extra_json, c.created_at, c.updated_at,
+                    COALESCE(u.spent_usd, 0.0), COALESCE(u.requests, 0),
+                    COALESCE(u.input_tokens, 0), COALESCE(u.output_tokens, 0),
+                    COALESCE(u.exhausted, 0)
+             FROM channels c
+             LEFT JOIN channel_monthly_usage u
+               ON u.channel_id = c.id AND u.month = ?1
+             WHERE c.protocol = ?2
+             ORDER BY c.priority ASC, c.id ASC"
+        }
+        None => {
+            "SELECT c.id, c.name, c.protocol, c.api_key, c.api_base, c.tts_model, c.stt_model,
+                    c.default_voice, c.capabilities, c.monthly_limit_usd, c.priority, c.enabled,
+                    c.extra_json, c.created_at, c.updated_at,
+                    COALESCE(u.spent_usd, 0.0), COALESCE(u.requests, 0),
+                    COALESCE(u.input_tokens, 0), COALESCE(u.output_tokens, 0),
+                    COALESCE(u.exhausted, 0)
+             FROM channels c
+             LEFT JOIN channel_monthly_usage u
+               ON u.channel_id = c.id AND u.month = ?1
+             ORDER BY c.priority ASC, c.id ASC"
+        }
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<AdminChannelView> {
+        let api_key: String = r.get(3)?;
+        let limit: f64 = r.get(9)?;
+        let spent: f64 = r.get(15)?;
+        let exhausted_flag: bool = r.get::<_, i64>(19)? != 0;
+        let exhausted = exhausted_flag || (limit > 0.0 && spent >= limit);
+        let remaining = if limit > 0.0 {
+            (limit - spent).max(0.0)
+        } else {
+            0.0
+        };
+        Ok(AdminChannelView {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            protocol: r.get(2)?,
+            masked_key: mask_secret(&api_key),
+            api_base: r.get(4)?,
+            tts_model: r.get(5)?,
+            stt_model: r.get(6)?,
+            default_voice: r.get(7)?,
+            capabilities: r.get(8)?,
+            monthly_limit_usd: round_usd(limit),
+            priority: r.get(10)?,
+            enabled: r.get::<_, i64>(11)? != 0,
+            extra_json: r.get(12)?,
+            created_at: r.get(13)?,
+            updated_at: r.get(14)?,
+            spent_usd: round_usd(spent),
+            remaining_usd: round_usd(remaining),
+            requests: r.get::<_, i64>(16)?.max(0) as u64,
+            input_tokens: r.get::<_, i64>(17)?.max(0) as u64,
+            output_tokens: r.get::<_, i64>(18)?.max(0) as u64,
+            exhausted,
+        })
+    };
+    let rows = match protocol {
+        Some(p) => stmt.query_map(params![current_month, p.as_str()], map_row)?,
+        None => stmt.query_map([current_month], map_row)?,
+    };
+    Ok(rows.flatten().collect())
+}
+
 fn list_keys_with_usage_conn(
     conn: &Connection,
     current_month: &str,
 ) -> anyhow::Result<Vec<AdminKeyView>> {
-    let mut stmt = conn.prepare(
-        "SELECT k.id, k.name, k.api_key, k.monthly_limit_usd, k.priority, k.enabled,
-                k.created_at, k.updated_at,
-                COALESCE(u.spent_usd, 0.0), COALESCE(u.requests, 0),
-                COALESCE(u.input_tokens, 0), COALESCE(u.output_tokens, 0),
-                COALESCE(u.exhausted, 0)
-         FROM gemini_keys k
-         LEFT JOIN monthly_usage u
-           ON u.key_name = k.name AND u.month = ?1
-         ORDER BY k.priority ASC, k.id ASC",
-    )?;
-    let rows = stmt.query_map([current_month], |r| {
-        let api_key: String = r.get(2)?;
-        let limit: f64 = r.get(3)?;
-        let spent: f64 = r.get(8)?;
-        let exhausted_flag: bool = r.get::<_, i64>(12)? != 0;
-        let exhausted = exhausted_flag || spent >= limit;
-        let remaining = (limit - spent).max(0.0);
-        Ok(AdminKeyView {
-            id: r.get(0)?,
-            name: r.get(1)?,
-            masked_key: mask_secret(&api_key),
-            monthly_limit_usd: round_usd(limit),
-            priority: r.get(4)?,
-            enabled: r.get::<_, i64>(5)? != 0,
-            spent_usd: round_usd(spent),
-            remaining_usd: round_usd(remaining),
-            requests: r.get::<_, i64>(9)?.max(0) as u64,
-            input_tokens: r.get::<_, i64>(10)?.max(0) as u64,
-            output_tokens: r.get::<_, i64>(11)?.max(0) as u64,
-            exhausted,
-            created_at: r.get(6)?,
-            updated_at: r.get(7)?,
-        })
-    })?;
-    Ok(rows.flatten().collect())
+    Ok(list_channels_conn(conn, Some(ProtocolKind::Gemini), current_month)?
+        .into_iter()
+        .map(channel_view_to_gemini)
+        .collect())
 }
 
 fn list_openai_keys_with_usage_conn(
     conn: &Connection,
     current_month: &str,
 ) -> anyhow::Result<Vec<AdminOpenAiKeyView>> {
-    let mut stmt = conn.prepare(
-        "SELECT k.id, k.name, k.api_key, k.api_base, k.monthly_limit_usd, k.priority, k.enabled,
-                k.created_at, k.updated_at,
-                COALESCE(u.spent_usd, 0.0), COALESCE(u.requests, 0),
-                COALESCE(u.input_tokens, 0), COALESCE(u.output_tokens, 0),
-                COALESCE(u.exhausted, 0)
-         FROM openai_keys k
-         LEFT JOIN openai_monthly_usage u
-           ON u.key_name = k.name AND u.month = ?1
-         ORDER BY k.priority ASC, k.id ASC",
-    )?;
-    let rows = stmt.query_map([current_month], |r| {
-        let api_key: String = r.get(2)?;
-        let limit: f64 = r.get(4)?;
-        let spent: f64 = r.get(9)?;
-        let exhausted_flag: bool = r.get::<_, i64>(13)? != 0;
-        let exhausted = exhausted_flag || spent >= limit;
-        let remaining = (limit - spent).max(0.0);
-        Ok(AdminOpenAiKeyView {
-            id: r.get(0)?,
-            name: r.get(1)?,
-            masked_key: mask_secret(&api_key),
-            api_base: r.get(3)?,
-            monthly_limit_usd: round_usd(limit),
-            priority: r.get(5)?,
-            enabled: r.get::<_, i64>(6)? != 0,
-            spent_usd: round_usd(spent),
-            remaining_usd: round_usd(remaining),
-            requests: r.get::<_, i64>(10)?.max(0) as u64,
-            input_tokens: r.get::<_, i64>(11)?.max(0) as u64,
-            output_tokens: r.get::<_, i64>(12)?.max(0) as u64,
-            exhausted,
-            created_at: r.get(7)?,
-            updated_at: r.get(8)?,
-        })
-    })?;
-    Ok(rows.flatten().collect())
+    Ok(list_channels_conn(conn, Some(ProtocolKind::OpenAi), current_month)?
+        .into_iter()
+        .map(channel_view_to_openai)
+        .collect())
 }
 
 fn query_logs_conn(
@@ -1779,7 +2156,9 @@ fn query_logs_conn(
         } else if prov == "openai" {
             clauses.push("provider LIKE 'openai%'".to_string());
         } else if prov == "minimax" {
-            clauses.push("provider = 'minimax'".to_string());
+            clauses.push("provider LIKE 'minimax%'".to_string());
+        } else if prov == "xiaomi_mimo" || prov == "mimo" {
+            clauses.push("provider LIKE 'xiaomi_mimo%'".to_string());
         } else {
             clauses.push("provider = ?".to_string());
             bind_vals.push(prov.to_string().into());
@@ -2029,6 +2408,216 @@ fn ensure_openai_defaults_and_seed(conn: &mut Connection, seed: &EnvSeed) -> any
     Ok(())
 }
 
+/// Lossless v0.6.0 -> v1.0.0 migration: copy existing Gemini/OpenAI/MiniMax config & monthly ledgers
+/// into unified `channels` + `channel_monthly_usage` once, plus seed Xiaomi MiMo env defaults/keys.
+fn migrate_legacy_pools_to_channels(conn: &mut Connection, seed: &EnvSeed) -> anyhow::Result<()> {
+    let tx = conn.transaction()?;
+    let now = now_unix();
+
+    let mimo_defaults = [
+        ("xiaomi_mimo_api_base", seed.xiaomi_mimo_api_base.as_str()),
+        ("xiaomi_mimo_tts_model", seed.xiaomi_mimo_tts_model.as_str()),
+        ("xiaomi_mimo_stt_model", seed.xiaomi_mimo_stt_model.as_str()),
+        (
+            "xiaomi_mimo_default_voice",
+            seed.xiaomi_mimo_default_voice.as_str(),
+        ),
+    ];
+    for (k, v) in mimo_defaults {
+        tx.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+            params![k, v],
+        )?;
+    }
+
+    let migrated: Option<String> = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'channels_migrated_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    if migrated.is_none() {
+        // Also ensure existing 3-provider routing_order appends xiaomi_mimo automatically.
+        let existing_order: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'routing_order'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw_order) = existing_order {
+            let upgraded = parse_routing_order(&raw_order).join(",");
+            tx.execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'routing_order'",
+                params![upgraded],
+            )?;
+        }
+
+        let mut next_prio: i64 = tx
+            .query_row("SELECT COALESCE(MAX(priority) + 1, 0) FROM channels", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        // 1. Copy Gemini keys & monthly usage rows losslessly
+        let gem_rows: Vec<(String, String, f64, i64, i64, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT name, api_key, monthly_limit_usd, enabled, created_at, updated_at
+                 FROM gemini_keys ORDER BY priority ASC, id ASC",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
+            mapped.flatten().collect()
+        };
+        for (name, api_key, limit, enabled, created_at, updated_at) in gem_rows {
+            let cname = unique_channel_name(&tx, &name);
+            tx.execute(
+                "INSERT INTO channels (
+                    name, protocol, api_key, api_base, tts_model, stt_model, default_voice,
+                    capabilities, monthly_limit_usd, priority, enabled, extra_json, created_at, updated_at
+                 ) VALUES (?1, 'gemini', ?2, '', '', '', '', 'tts,stt', ?3, ?4, ?5, '{}', ?6, ?7)",
+                params![cname, api_key, limit, next_prio, enabled, created_at, updated_at],
+            )?;
+            let ch_id = tx.last_insert_rowid();
+            next_prio += 1;
+
+            let usage_rows: Vec<(String, f64, i64, i64, i64, i64)> = {
+                let mut ustmt = tx.prepare(
+                    "SELECT month, spent_usd, requests, input_tokens, output_tokens, exhausted
+                     FROM monthly_usage WHERE key_name = ?1",
+                )?;
+                let mapped = ustmt.query_map([&name], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })?;
+                mapped.flatten().collect()
+            };
+            for (month, spent, reqs, in_tok, out_tok, exhausted) in usage_rows {
+                tx.execute(
+                    "INSERT OR IGNORE INTO channel_monthly_usage (
+                        month, channel_id, spent_usd, requests, input_tokens, output_tokens, exhausted
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![month, ch_id, spent, reqs, in_tok, out_tok, exhausted],
+                )?;
+            }
+        }
+
+        // 2. Copy OpenAI keys & monthly usage rows losslessly
+        let oai_rows: Vec<(String, String, String, f64, i64, i64, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT name, api_key, api_base, monthly_limit_usd, enabled, created_at, updated_at
+                 FROM openai_keys ORDER BY priority ASC, id ASC",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?;
+            mapped.flatten().collect()
+        };
+        for (name, api_key, api_base, limit, enabled, created_at, updated_at) in oai_rows {
+            let cname = unique_channel_name(&tx, &name);
+            tx.execute(
+                "INSERT INTO channels (
+                    name, protocol, api_key, api_base, tts_model, stt_model, default_voice,
+                    capabilities, monthly_limit_usd, priority, enabled, extra_json, created_at, updated_at
+                 ) VALUES (?1, 'openai', ?2, ?3, '', '', '', 'tts,stt', ?4, ?5, ?6, '{}', ?7, ?8)",
+                params![cname, api_key, api_base, limit, next_prio, enabled, created_at, updated_at],
+            )?;
+            let ch_id = tx.last_insert_rowid();
+            next_prio += 1;
+
+            let usage_rows: Vec<(String, f64, i64, i64, i64, i64)> = {
+                let mut ustmt = tx.prepare(
+                    "SELECT month, spent_usd, requests, input_tokens, output_tokens, exhausted
+                     FROM openai_monthly_usage WHERE key_name = ?1",
+                )?;
+                let mapped = ustmt.query_map([&name], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })?;
+                mapped.flatten().collect()
+            };
+            for (month, spent, reqs, in_tok, out_tok, exhausted) in usage_rows {
+                tx.execute(
+                    "INSERT OR IGNORE INTO channel_monthly_usage (
+                        month, channel_id, spent_usd, requests, input_tokens, output_tokens, exhausted
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![month, ch_id, spent, reqs, in_tok, out_tok, exhausted],
+                )?;
+            }
+        }
+
+        // 3. Copy MiniMax settings key into unified channels if configured
+        let mm_key: String = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'minimax_api_key'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        if !mm_key.trim().is_empty() {
+            let mm_name = unique_channel_name(&tx, "minimax-default");
+            tx.execute(
+                "INSERT INTO channels (
+                    name, protocol, api_key, api_base, tts_model, stt_model, default_voice,
+                    capabilities, monthly_limit_usd, priority, enabled, extra_json, created_at, updated_at
+                 ) VALUES (?1, 'minimax', ?2, '', '', '', '', 'tts,stt', 0.0, ?3, 1, '{}', ?4, ?4)",
+                params![mm_name, mm_key.trim(), next_prio, now],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('channels_migrated_v1', ?1)",
+            params![now.to_string()],
+        )?;
+    }
+
+    // 4. One-time seed for Xiaomi MiMo env keys
+    let mimo_bootstrapped: Option<String> = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'xiaomi_mimo_bootstrapped_at'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if mimo_bootstrapped.is_none() {
+        let base_prio: i64 = tx
+            .query_row("SELECT COALESCE(MAX(priority) + 1, 0) FROM channels", [], |r| r.get(0))
+            .unwrap_or(0);
+        for (offset, key_cfg) in seed.xiaomi_mimo_keys.iter().enumerate() {
+            let cname = unique_channel_name(&tx, &key_cfg.name);
+            let prio = base_prio + offset as i64;
+            tx.execute(
+                "INSERT INTO channels (
+                    name, protocol, api_key, api_base, tts_model, stt_model, default_voice,
+                    capabilities, monthly_limit_usd, priority, enabled, extra_json, created_at, updated_at
+                 ) VALUES (?1, 'xiaomi_mimo', ?2, '', '', '', '', 'tts,stt', ?3, ?4, 1, '{}', ?5, ?5)",
+                params![cname, key_cfg.api_key, key_cfg.monthly_limit_usd, prio, now],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('xiaomi_mimo_bootstrapped_at', ?1)",
+            params![now.to_string()],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -2124,6 +2713,47 @@ CREATE TABLE IF NOT EXISTS openai_monthly_usage (
     exhausted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (month, key_name)
 );
+
+CREATE TABLE IF NOT EXISTS channels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    protocol TEXT NOT NULL,
+    api_key TEXT NOT NULL,
+    api_base TEXT NOT NULL DEFAULT '',
+    tts_model TEXT NOT NULL DEFAULT '',
+    stt_model TEXT NOT NULL DEFAULT '',
+    default_voice TEXT NOT NULL DEFAULT '',
+    capabilities TEXT NOT NULL DEFAULT 'tts,stt',
+    monthly_limit_usd REAL NOT NULL DEFAULT 0.0,
+    priority INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    extra_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_channels_proto_prio ON channels(protocol, priority ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS channel_monthly_usage (
+    month TEXT NOT NULL,
+    channel_id INTEGER NOT NULL,
+    spent_usd REAL NOT NULL DEFAULT 0.0,
+    requests INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    exhausted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (month, channel_id),
+    FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS model_aliases (
+    alias TEXT PRIMARY KEY,
+    target_protocol TEXT NOT NULL,
+    target_model TEXT NOT NULL,
+    target_voice TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+);
 "#;
 
 #[cfg(test)]
@@ -2154,7 +2784,12 @@ mod tests {
             openai_tts_model: "gpt-4o-mini-tts".into(),
             openai_stt_model: "gpt-4o-mini-transcribe".into(),
             openai_default_voice: "coral".into(),
-            routing_order: "gemini,minimax,openai".into(),
+            xiaomi_mimo_keys: Vec::new(),
+            xiaomi_mimo_api_base: "https://api.xiaomimimo.com/v1".into(),
+            xiaomi_mimo_tts_model: "mimo-v2.5-tts".into(),
+            xiaomi_mimo_stt_model: "mimo-v2.6-pro".into(),
+            xiaomi_mimo_default_voice: "冰糖".into(),
+            routing_order: "gemini,minimax,openai,xiaomi_mimo".into(),
             minimax_api_key: Some("mm-secret-9999".into()),
             minimax_api_base: "https://api.minimaxi.com".into(),
             minimax_stt_model: "asr-1.0".into(),
@@ -2346,7 +2981,10 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(updated.routing_order, vec!["openai", "gemini", "minimax"]);
+        assert_eq!(
+            updated.routing_order,
+            vec!["openai", "gemini", "minimax", "xiaomi_mimo"]
+        );
         assert!(store
             .update_settings(SettingsPatch {
                 routing_order: Some(vec!["invalid".into()]),
@@ -2357,6 +2995,99 @@ mod tests {
         let dumped = serde_json::to_string(&store.list_openai_keys_with_usage()).unwrap();
         assert!(!dumped.contains("sk-proj-OpenAiSecret9999"));
         assert!(!dumped.contains("sk-relay-Secret1111"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v060_to_v100_lossless_channel_migration_and_aliases() {
+        let dir = std::env::temp_dir().join(format!("vg-v100-mig-{}", now_unix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("gateway.db");
+
+        // Construct an existing v0.6.0 database with Gemini + OpenAI + MiniMax + 3-provider order
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        let (_, ym) = utc_year_month(SystemTime::now());
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES
+             ('routing_order', 'gemini,minimax,openai'),
+             ('minimax_api_key', 'mm-prod-secret')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gemini_keys (name, api_key, monthly_limit_usd, priority, enabled, created_at, updated_at)
+             VALUES ('ultra', 'AIzaUltra', 38.0, 0, 1, 100, 100),
+                    ('pro', 'AIzaPro', 9.5, 1, 1, 100, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO monthly_usage (month, key_name, spent_usd, requests, input_tokens, output_tokens, exhausted)
+             VALUES (?1, 'ultra', 0.301829, 158, 12532, 33162, 0),
+                    (?1, 'pro', 0.042564, 21, 1028, 4665, 0)",
+            [&ym],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO openai_keys (name, api_key, api_base, monthly_limit_usd, priority, enabled, created_at, updated_at)
+             VALUES ('newapi', 'sk-oai-1', 'https://relay.example.com/v1', 15.0, 0, 1, 100, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO openai_monthly_usage (month, key_name, spent_usd, requests, input_tokens, output_tokens, exhausted)
+             VALUES (?1, 'newapi', 1.25, 9, 500, 100, 0)",
+            [&ym],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('bootstrapped_at', '100'), ('openai_bootstrapped_at', '100')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut seed = sample_seed(None);
+        seed.xiaomi_mimo_keys = vec![GeminiKeyConfig {
+            name: "mimo-1".into(),
+            api_key: "mimo-secret-7777".into(),
+            monthly_limit_usd: 12.0,
+        }];
+
+        let store = Store::open_and_bootstrap(&db_path, seed).unwrap();
+        let cfg = store.runtime_config();
+        assert_eq!(
+            cfg.routing_order,
+            vec!["gemini", "minimax", "openai", "xiaomi_mimo"]
+        );
+
+        let channels = store.list_channels_with_usage();
+        assert_eq!(channels.len(), 5);
+        let ultra = channels.iter().find(|c| c.name == "ultra").unwrap();
+        assert_eq!(ultra.protocol, "gemini");
+        assert!((ultra.spent_usd - 0.301829).abs() < 1e-6);
+        assert_eq!(ultra.requests, 158);
+        let newapi = channels.iter().find(|c| c.name == "newapi").unwrap();
+        assert_eq!(newapi.protocol, "openai");
+        assert_eq!(newapi.api_base, "https://relay.example.com/v1");
+        assert!((newapi.spent_usd - 1.25).abs() < 1e-6);
+        assert!(channels.iter().any(|c| c.protocol == "minimax"));
+        let mimo = channels.iter().find(|c| c.name == "mimo-1").unwrap();
+        assert_eq!(mimo.protocol, "xiaomi_mimo");
+        assert_eq!(mimo.masked_key, "••••7777");
+
+        // Model alias upsert + resolve + delete
+        store
+            .upsert_model_alias("custom-voice", "xiaomi_mimo", "mimo-v2.5-tts", Some("茉莉"), true)
+            .unwrap();
+        let resolved = store.resolve_model_alias(Some("CUSTOM-VOICE")).unwrap();
+        assert_eq!(resolved.target_protocol, "xiaomi_mimo");
+        assert_eq!(resolved.target_model, "mimo-v2.5-tts");
+        assert_eq!(resolved.target_voice, "茉莉");
+        store.delete_model_alias("custom-voice").unwrap();
+        assert!(store.resolve_model_alias(Some("custom-voice")).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

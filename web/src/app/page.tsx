@@ -19,8 +19,8 @@ import {
   setUnauthorizedHandler,
   type AdminSettings,
   type AuthState,
-  type GeminiKeyItem,
-  type OpenAiKeyItem,
+  type ChannelItem,
+  type ModelAliasItem,
   type OverviewData,
   type RequestLogItem,
 } from "@/lib/api";
@@ -38,8 +38,8 @@ export default function HomePage() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("overview");
   const [overview, setOverview] = useState<OverviewData | null>(null);
-  const [keys, setKeys] = useState<GeminiKeyItem[]>([]);
-  const [openaiKeys, setOpenaiKeys] = useState<OpenAiKeyItem[]>([]);
+  const [channels, setChannels] = useState<ChannelItem[]>([]);
+  const [aliases, setAliases] = useState<ModelAliasItem[]>([]);
   const [settings, setSettings] = useState<AdminSettings | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [selectedLog, setSelectedLog] = useState<RequestLogItem | null>(null);
@@ -70,15 +70,15 @@ export default function HomePage() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [ov, ks, oks, st] = await Promise.all([
+    const [ov, chs, als, st] = await Promise.all([
       api.overview(),
-      api.listKeys(),
-      api.listOpenAiKeys(),
+      api.listChannels(),
+      api.listAliases(),
       api.getSettings(),
     ]);
     setOverview(ov);
-    setKeys(ks.keys);
-    setOpenaiKeys(oks.keys);
+    setChannels(chs.channels);
+    setAliases(als.aliases);
     setSettings(st);
     setRefreshTick((n) => n + 1);
   }, []);
@@ -148,8 +148,8 @@ export default function HomePage() {
           onTabChange={handleTabChange}
           version={overview.version}
           uptimeSecs={overview.uptime_secs}
-          activeKeys={overview.active_keys + overview.openai_active_keys}
-          totalKeys={overview.total_keys + overview.openai_total_keys}
+          activeKeys={overview.total_active_channels ?? overview.active_keys + overview.openai_active_keys}
+          totalKeys={overview.total_channels ?? overview.total_keys + overview.openai_total_keys}
           onRefresh={loadAll}
           onLock={handleLock}
           onOpenAddKey={() => {
@@ -171,8 +171,7 @@ export default function HomePage() {
 
           {activeTab === "providers" ? (
             <ProvidersView
-              keys={keys}
-              openaiKeys={openaiKeys}
+              channels={channels}
               settings={settings}
               month={overview.month}
               pricingYear={overview.pricing_year}
@@ -186,6 +185,7 @@ export default function HomePage() {
           {activeTab === "routing" ? (
             <RoutingView
               settings={settings}
+              aliases={aliases}
               onDataChanged={loadAll}
               notify={notify}
             />

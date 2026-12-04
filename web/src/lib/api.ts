@@ -1,3 +1,38 @@
+import type { ProtocolKind } from "@/components/dashboard/types";
+
+export interface ChannelItem {
+  id: number;
+  name: string;
+  protocol: ProtocolKind;
+  masked_key: string;
+  api_base: string;
+  tts_model: string;
+  stt_model: string;
+  default_voice: string;
+  capabilities: string;
+  monthly_limit_usd: number;
+  priority: number;
+  enabled: boolean;
+  spent_usd: number;
+  remaining_usd: number;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  exhausted: boolean;
+  extra_json: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ModelAliasItem {
+  alias: string;
+  target_protocol: ProtocolKind;
+  target_model: string;
+  target_voice: string;
+  enabled: boolean;
+  updated_at: number;
+}
+
 export interface GeminiKeyItem {
   id: number;
   name: string;
@@ -54,10 +89,12 @@ export interface DailyPoint {
   spent_usd: number;
   gemini_spent_usd: number;
   openai_spent_usd: number;
+  xiaomi_mimo_spent_usd: number;
   requests: number;
   gemini_requests: number;
   openai_requests: number;
   minimax_requests: number;
+  xiaomi_mimo_requests: number;
   fallbacks: number;
   rate_limits: number;
   errors: number;
@@ -76,6 +113,12 @@ export interface OverviewData {
   openai_month_limit_usd: number;
   openai_active_keys: number;
   openai_total_keys: number;
+  xiaomi_mimo_month_spent_usd: number;
+  xiaomi_mimo_month_limit_usd: number;
+  xiaomi_mimo_active_keys: number;
+  xiaomi_mimo_total_keys: number;
+  total_active_channels: number;
+  total_channels: number;
   calls_24h: number;
   tts_24h: number;
   stt_24h: number;
@@ -93,6 +136,10 @@ export interface OverviewData {
   openai_tts_model: string;
   openai_stt_model: string;
   openai_default_voice: string;
+  xiaomi_mimo_tts_model: string;
+  xiaomi_mimo_stt_model: string;
+  xiaomi_mimo_default_voice: string;
+  channels: ChannelItem[];
   keys: GeminiKeyItem[];
   openai_keys: OpenAiKeyItem[];
   daily_series: DailyPoint[];
@@ -108,6 +155,10 @@ export interface AdminSettings {
   openai_tts_model: string;
   openai_stt_model: string;
   openai_default_voice: string;
+  xiaomi_mimo_api_base: string;
+  xiaomi_mimo_tts_model: string;
+  xiaomi_mimo_stt_model: string;
+  xiaomi_mimo_default_voice: string;
   routing_order: string[];
   minimax_api_base: string;
   minimax_stt_model: string;
@@ -128,6 +179,10 @@ export interface SettingsPatch {
   openai_tts_model?: string;
   openai_stt_model?: string;
   openai_default_voice?: string;
+  xiaomi_mimo_api_base?: string;
+  xiaomi_mimo_tts_model?: string;
+  xiaomi_mimo_stt_model?: string;
+  xiaomi_mimo_default_voice?: string;
   routing_order?: string[];
   minimax_api_base?: string;
   minimax_stt_model?: string;
@@ -329,6 +384,85 @@ export const api = {
       error?: string;
     }>(`/api/admin/openai-keys/${id}/test`, { method: "POST" }),
 
+  listChannels: () => requestJson<{ channels: ChannelItem[] }>("/api/admin/channels"),
+  createChannel: (payload: {
+    name: string;
+    protocol: ProtocolKind;
+    api_key: string;
+    api_base?: string;
+    tts_model?: string;
+    stt_model?: string;
+    default_voice?: string;
+    capabilities?: string;
+    monthly_limit_usd: number;
+    enabled: boolean;
+    extra_json?: string;
+  }) =>
+    requestJson<{ channel: ChannelItem }>("/api/admin/channels", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateChannel: (
+    id: number,
+    payload: {
+      name?: string;
+      protocol?: ProtocolKind;
+      api_key?: string;
+      api_base?: string;
+      tts_model?: string;
+      stt_model?: string;
+      default_voice?: string;
+      capabilities?: string;
+      monthly_limit_usd?: number;
+      enabled?: boolean;
+      extra_json?: string;
+    },
+  ) =>
+    requestJson<{ channel: ChannelItem }>(`/api/admin/channels/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteChannel: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/admin/channels/${id}`, {
+      method: "DELETE",
+    }),
+  reorderChannels: (ids: number[]) =>
+    requestJson<{ channels: ChannelItem[] }>("/api/admin/channels/reorder", {
+      method: "PUT",
+      body: JSON.stringify({ ids }),
+    }),
+  resetChannel: (id: number, clearSpend = false) =>
+    requestJson<{ channel: ChannelItem }>(`/api/admin/channels/${id}/reset`, {
+      method: "POST",
+      body: JSON.stringify({ clear_spend: clearSpend }),
+    }),
+  testChannel: (id: number) =>
+    requestJson<{
+      ok: boolean;
+      channel: string;
+      protocol: string;
+      target?: string;
+      latency_ms?: number;
+      error?: string;
+    }>(`/api/admin/channels/${id}/test`, { method: "POST" }),
+
+  listAliases: () => requestJson<{ aliases: ModelAliasItem[] }>("/api/admin/aliases"),
+  upsertAlias: (payload: {
+    alias: string;
+    target_protocol: ProtocolKind;
+    target_model: string;
+    target_voice?: string;
+    enabled: boolean;
+  }) =>
+    requestJson<{ alias: ModelAliasItem }>("/api/admin/aliases", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteAlias: (alias: string) =>
+    requestJson<{ ok: boolean }>(`/api/admin/aliases/${encodeURIComponent(alias)}`, {
+      method: "DELETE",
+    }),
+
   getSettings: () => requestJson<AdminSettings>("/api/admin/settings"),
   updateSettings: (patch: SettingsPatch) =>
     requestJson<AdminSettings>("/api/admin/settings", {
@@ -348,7 +482,9 @@ export const api = {
     model?: string;
     voice?: string;
     response_format?: string;
-    force_provider?: "gemini" | "minimax" | "openai";
+    instructions?: string;
+    force_provider?: ProtocolKind;
+    force_channel_id?: number;
   }): Promise<TestTtsResult> {
     const res = await fetch("/api/admin/test/tts", {
       method: "POST",
@@ -380,7 +516,7 @@ export const api = {
   async testStt(
     file: Blob,
     filename: string,
-    forceProvider?: "gemini" | "minimax" | "openai",
+    forceProvider?: ProtocolKind,
   ): Promise<TestSttResult> {
     const form = new FormData();
     form.append("file", file, filename);

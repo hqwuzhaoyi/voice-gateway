@@ -34,9 +34,24 @@ export function OverviewView({
 }: OverviewViewProps) {
   const [chartMetric, setChartMetric] = useState<"cost" | "requests">("cost");
 
-  const combinedSpentUsd = data.month_spent_usd + (data.openai_month_spent_usd ?? 0);
-  const combinedLimitUsd = data.month_limit_usd + (data.openai_month_limit_usd ?? 0);
-  const hasOpenAiPool = (data.openai_total_keys ?? 0) > 0;
+  const geminiSpent = data.month_spent_usd ?? 0;
+  const openaiSpent = data.openai_month_spent_usd ?? 0;
+  const mimoSpent = data.xiaomi_mimo_month_spent_usd ?? 0;
+  const combinedSpentUsd = geminiSpent + openaiSpent + mimoSpent;
+  const combinedLimitUsd =
+    (data.month_limit_usd ?? 0) +
+    (data.openai_month_limit_usd ?? 0) +
+    (data.xiaomi_mimo_month_limit_usd ?? 0);
+  const poolParts: string[] = [];
+  if ((data.total_keys ?? 0) > 0 || geminiSpent > 0) {
+    poolParts.push(`Gemini ${formatUsd(geminiSpent)}`);
+  }
+  if ((data.openai_total_keys ?? 0) > 0 || openaiSpent > 0) {
+    poolParts.push(`OpenAI ${formatUsd(openaiSpent)}`);
+  }
+  if ((data.xiaomi_mimo_total_keys ?? 0) > 0 || mimoSpent > 0) {
+    poolParts.push(`MiMo ${formatUsd(mimoSpent)}`);
+  }
   const budgetPct =
     combinedLimitUsd > 0
       ? Math.min(100, (combinedSpentUsd / combinedLimitUsd) * 100)
@@ -48,7 +63,7 @@ export function OverviewView({
       ? [
           {
             id: "spent",
-            name: hasOpenAiPool ? "总计费消耗 (USD)" : "Gemini 消耗 (USD)",
+            name: "总计费消耗 (USD)",
             color: "var(--chart-bar)",
             values: data.daily_series.map((d) => d.spent_usd),
           },
@@ -71,6 +86,12 @@ export function OverviewView({
             name: "OpenAI 请求",
             color: "var(--status-ok-fg)",
             values: data.daily_series.map((d) => d.openai_requests ?? 0),
+          },
+          {
+            id: "xiaomi_mimo",
+            name: "小米 MiMo",
+            color: "var(--status-warn-fg)",
+            values: data.daily_series.map((d) => d.xiaomi_mimo_requests ?? 0),
           },
         ];
 
@@ -121,8 +142,8 @@ export function OverviewView({
             />
           </div>
           <div className="mt-1.5 text-[11px] text-muted-foreground tabular truncate">
-            {hasOpenAiPool
-              ? `Gemini ${formatUsd(data.month_spent_usd)} · OpenAI ${formatUsd(data.openai_month_spent_usd ?? 0)}`
+            {poolParts.length > 0
+              ? poolParts.join(" · ")
               : `已用 ${budgetPct.toFixed(1)}% · ${data.pricing_year} 费率生效`}
           </div>
         </div>
@@ -226,7 +247,7 @@ export function OverviewView({
                 className="h-7 px-2.5 rounded-[7px] text-xs"
               >
                 <Plus className="h-3.5 w-3.5" />
-                添加 Key
+                添加通道
               </Button>
             </div>
 
@@ -241,56 +262,62 @@ export function OverviewView({
               <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
                 <span className="text-muted-foreground">默认链路</span>
                 <div className="flex flex-wrap items-center gap-1 mono text-[11px]">
-                  {(data.routing_order?.length ? data.routing_order : ["gemini", "minimax", "openai"]).map(
-                    (p, idx) => (
-                      <span key={p} className="inline-flex items-center gap-1">
-                        {idx > 0 ? <span className="text-muted-foreground">→</span> : null}
-                        <span className="px-1.5 py-0.5 rounded bg-muted text-foreground">
-                          {PROVIDER_META[p as keyof typeof PROVIDER_META]?.label ?? p}
-                        </span>
+                  {(data.routing_order?.length
+                    ? data.routing_order
+                    : ["gemini", "minimax", "openai", "xiaomi_mimo"]
+                  ).map((p, idx) => (
+                    <span key={p} className="inline-flex items-center gap-1">
+                      {idx > 0 ? <span className="text-muted-foreground">→</span> : null}
+                      <span className="px-1.5 py-0.5 rounded bg-muted text-foreground">
+                        {PROVIDER_META[p as keyof typeof PROVIDER_META]?.short ?? p}
                       </span>
-                    ),
-                  )}
+                    </span>
+                  ))}
                 </div>
               </div>
 
-              {data.keys.length === 0 ? (
+              {(data.channels ?? []).length === 0 ? (
                 <p className="text-xs text-muted-foreground py-1">
-                  尚未配置 Gemini Key。
+                  尚未配置任何上游协议通道。
                 </p>
               ) : (
-                data.keys.map((k) => {
-                  const pct =
-                    k.monthly_limit_usd > 0
-                      ? Math.min(100, (k.spent_usd / k.monthly_limit_usd) * 100)
-                      : 0;
+                data.channels.map((ch) => {
+                  const hasCap = ch.monthly_limit_usd > 0;
+                  const pct = hasCap
+                    ? Math.min(100, (ch.spent_usd / ch.monthly_limit_usd) * 100)
+                    : 100;
+                  const meta = PROVIDER_META[ch.protocol];
                   return (
-                    <div key={`gem-${k.id}`} className="space-y-1">
-                      <div className="flex items-center justify-between text-xs">
+                    <div key={ch.id} className="space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-xs">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="mono text-[10px] px-1 py-0.5 rounded bg-muted text-muted-foreground">
-                            GEM
+                          <span className="mono text-[10px] px-1 py-0.5 rounded bg-muted text-muted-foreground shrink-0">
+                            {meta?.short ?? ch.protocol}
                           </span>
                           <span className="font-medium text-foreground truncate">
-                            {k.name}
+                            {ch.name}
                           </span>
-                          <span className="mono text-[11px] text-muted-foreground">
-                            {k.masked_key}
+                          <span className="mono text-[11px] text-muted-foreground truncate">
+                            {ch.masked_key}
                           </span>
                         </div>
-                        <span className="mono tabular text-[11px] text-muted-foreground">
-                          {formatUsd(k.spent_usd)} / {formatUsd(k.monthly_limit_usd)}
+                        <span className="mono tabular text-[11px] text-muted-foreground shrink-0">
+                          {hasCap
+                            ? `${formatUsd(ch.spent_usd)} / ${formatUsd(ch.monthly_limit_usd)}`
+                            : `${formatUsd(ch.spent_usd)} · 无封顶 (${ch.requests})`}
                         </span>
                       </div>
                       <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
                         <div
                           className={cn(
                             "h-full rounded-full",
-                            !k.enabled
+                            !ch.enabled
                               ? "bg-muted-foreground/40"
-                              : k.exhausted
+                              : ch.exhausted
                                 ? "bg-[var(--status-err-fg)]"
-                                : "bg-foreground",
+                                : hasCap
+                                  ? "bg-foreground"
+                                  : "bg-[var(--status-ok-fg)]",
                           )}
                           style={{ width: `${pct}%` }}
                         />
@@ -300,63 +327,23 @@ export function OverviewView({
                 })
               )}
 
-              {(data.openai_keys ?? []).map((k) => {
-                const pct =
-                  k.monthly_limit_usd > 0
-                    ? Math.min(100, (k.spent_usd / k.monthly_limit_usd) * 100)
-                    : 0;
-                return (
-                  <div key={`oai-${k.id}`} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="mono text-[10px] px-1 py-0.5 rounded bg-muted text-muted-foreground">
-                          OAI
-                        </span>
-                        <span className="font-medium text-foreground truncate">
-                          {k.name}
-                        </span>
-                        <span className="mono text-[11px] text-muted-foreground">
-                          {k.masked_key}
-                        </span>
-                      </div>
-                      <span className="mono tabular text-[11px] text-muted-foreground">
-                        {formatUsd(k.spent_usd)} / {formatUsd(k.monthly_limit_usd)}
-                      </span>
-                    </div>
-                    <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
-                      <div
-                        className={cn(
-                          "h-full rounded-full",
-                          !k.enabled
-                            ? "bg-muted-foreground/40"
-                            : k.exhausted
-                              ? "bg-[var(--status-err-fg)]"
-                              : "bg-[var(--status-ok-fg)]",
-                        )}
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-
               <div className="pt-2 border-t border-border flex items-center justify-between text-xs">
-                <span className="text-muted-foreground">MiniMax 通道</span>
+                <span className="text-muted-foreground">自动跨协议回退</span>
                 <AnimatedBadge
                   size="sm"
                   status={
-                    !data.minimax_configured
+                    (data.total_active_channels ?? 0) === 0
                       ? "neutral"
                       : data.fallback_enabled
                         ? "success"
                         : "warning"
                   }
                 >
-                  {!data.minimax_configured
-                    ? "未配置 Key"
+                  {(data.total_active_channels ?? 0) === 0
+                    ? "无可用通道"
                     : data.fallback_enabled
-                      ? "自动接管就绪"
-                      : "已暂停自动回退"}
+                      ? `就绪 (${data.total_active_channels}/${data.total_channels})`
+                      : "已暂停"}
                 </AnimatedBadge>
               </div>
             </div>
