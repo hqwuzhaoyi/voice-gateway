@@ -114,7 +114,7 @@ operator ── Localhost / LAN / Tailscale ───────────▶
 
 | Provider / Dialect   | Inbound Endpoints                                                             | Upstream Endpoints                                        | Capabilities                    | Default Models & Voice                                                   |
 | -------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------- | ------------------------------------------------------------------------ |
-| **OpenAI & Relays**  | `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/realtime`, `/v1/models` | `/v1/audio/transcriptions`, `/v1/realtime` (+ `/v1/audio/speech` on compatible relays) | STT, Realtime WS (+ Relay TTS) | `gpt-transcribe` / `gpt-realtime-2.1-mini` / `coral` (TTS retired; optional relay model) |
+| **OpenAI & Relays**  | `/v1/audio/speech`, `/v1/audio/voices`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/realtime`, `/v1/models` | `/v1/audio/transcriptions`, `/v1/realtime` (+ `/v1/audio/speech` on compatible relays) | STT, Realtime WS (+ Relay TTS) | `gpt-transcribe` / `gpt-realtime-2.1-mini` / `coral` (TTS retired; optional relay model) |
 | **Google Gemini**    | `/v1beta/models/{model}:generateContent`, `:streamGenerateContent`            | Gemini REST + SSE (`x-goog-api-key`)                      | TTS (Sync + SSE), STT (inline)  | `gemini-3.8-flash-tts` / `gemini-3.8-flash` / `Aoede`                    |
 | **MiniMax**          | `/v1/t2a_v2`, `/v1/speech_to_text`                                            | `/v1/t2a_v2` (sync + hex SSE), `/v1/speech_to_text`       | TTS (Sync + SSE), STT           | `speech-2.8-turbo` / `asr-1.0` / `female-shaonv`                         |
 | **Xiaomi MiMo**      | `/v1/chat/completions` (`audio` & `input_audio`)                              | `/v1/chat/completions` (audio sync/SSE & multimodal STT)  | TTS (Sync + SSE), STT           | `mimo-v2.5-tts` / `mimo-v2.6-pro` / `冰糖`                               |
@@ -233,6 +233,7 @@ Inbound auth on `:8091` accepts `Authorization: Bearer <key>`, `x-goog-api-key: 
 - **Gateway (`:8091` host / `:8090` container)**
   - `GET /` — Public service info & capability descriptor (version, protocols, `routing_order`)
   - `POST /v1/audio/speech` — OpenAI sync (`mp3`, `wav`, `flac`, `pcm`/`pcm16`, `opus`) & SSE (`stream_format: "sse"`)
+  - `GET /v1/audio/voices`, `GET /v1/audio/speech/voices` — Discover available TTS voices (`{"voices": [...]}`) ordered by active TTS routing, with optional `?provider=` / `?model=` filters (auth-protected)
   - `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` — OpenAI STT (`json`, `verbose_json`)
   - `GET /v1/realtime` — OpenAI Realtime WebSocket proxy (`?model=...` or `?intent=transcription`) with pre-upgrade channel failover & `101` tracing
   - `POST /v1beta/models/{model}:generateContent` & `:streamGenerateContent` — Gemini TTS/STT ingress

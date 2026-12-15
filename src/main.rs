@@ -295,6 +295,8 @@ fn router(state: AppState) -> Router {
         .route("/v1/audio/transcriptions", post(ingress::openai_transcribe))
         .route("/v1/audio/translations", post(ingress::openai_transcribe))
         .route("/v1/audio/speech", post(ingress::openai_speech))
+        .route("/v1/audio/voices", get(ingress::openai_list_voices))
+        .route("/v1/audio/speech/voices", get(ingress::openai_list_voices))
         .route("/v1/models", get(ingress::openai_list_models))
         .route("/v1/realtime", get(realtime::openai_realtime_ws))
         // Gemini native (:generateContent / :streamGenerateContent)
@@ -349,6 +351,8 @@ async fn index(State(state): State<AppState>) -> Json<Value> {
             "/v1/audio/transcriptions",
             "/v1/audio/translations",
             "/v1/audio/speech",
+            "/v1/audio/voices",
+            "/v1/audio/speech/voices",
             "/v1/models",
             "/v1/realtime",
             "/v1beta/models/{model}:generateContent",
@@ -490,6 +494,383 @@ pub(crate) fn build_gateway_models_catalog(store: &Store) -> Vec<Value> {
         }));
     }
     data
+}
+
+fn push_voice(out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return;
+    }
+    if seen.insert(trimmed.to_string()) {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn protocol_prebuilt_voices(proto: ProtocolKind) -> &'static [&'static str] {
+    match proto {
+        ProtocolKind::Gemini => crate::gemini::GEMINI_PREBUILT_VOICES,
+        ProtocolKind::MiniMax => crate::providers::minimax::MINIMAX_PREBUILT_VOICES,
+        ProtocolKind::XiaomiMimo => crate::providers::xiaomi_mimo::MIMO_VOICES,
+        ProtocolKind::OpenAi => crate::openai_upstream::OPENAI_PREBUILT_VOICES,
+    }
+}
+
+fn canonicalize_protocol_voice(proto: ProtocolKind, raw: &str) -> &str {
+    let trimmed = raw.trim();
+    protocol_prebuilt_voices(proto)
+        .iter()
+        .copied()
+        .find(|v| v.eq_ignore_ascii_case(trimmed))
+        .unwrap_or(trimmed)
+}
+
+fn protocol_global_default_voice(proto: ProtocolKind, cfg: &store::RuntimeConfig) -> &str {
+    let configured = match proto {
+        ProtocolKind::Gemini => cfg.gemini_default_voice.trim(),
+        ProtocolKind::OpenAi => cfg.openai_default_voice.trim(),
+        ProtocolKind::MiniMax => cfg.minimax_default_voice.trim(),
+        ProtocolKind::XiaomiMimo => cfg.xiaomi_mimo_default_voice.trim(),
+    };
+    if configured.is_empty() {
+        proto.default_voice()
+    } else {
+        configured
+    }
+}
+
+fn ordered_enabled_group_members(
+    store: &Store,
+    group: &store::AdminRouteGroupView,
+    current_month: &str,
+) -> Vec<(ProtocolKind, Option<String>)> {
+    let mut members: Vec<(usize, ProtocolKind, Option<String>)> = group
+        .members
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.enabled)
+        .filter_map(|(idx, m)| {
+            let pk = ProtocolKind::from_str_loose(&m.protocol)?;
+            let voice = {
+                let trimmed = m.voice.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            };
+            Some((idx, pk, voice))
+        })
+        .collect();
+
+    if group.strategy == "quota_first" && members.len() > 1 {
+        let ratios = store.protocol_best_remaining_ratios("tts", current_month);
+        members.sort_by(|(idx_a, pa, _), (idx_b, pb, _)| {
+            let ra = ratios.get(pa).copied().unwrap_or(-1.0);
+            let rb = ratios.get(pb).copied().unwrap_or(-1.0);
+            rb.partial_cmp(&ra)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| idx_a.cmp(idx_b))
+        });
+    }
+
+    members
+        .into_iter()
+        .map(|(_, pk, voice)| (pk, voice))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_protocol_voices(
+    out: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+    proto: ProtocolKind,
+    store: &Store,
+    cfg: &store::RuntimeConfig,
+    current_month: &str,
+    preferred_voice: Option<&str>,
+    prefer_group_voice_over_channel: bool,
+) {
+    let active_chs = store.eligible_channels(proto, "tts", 0.0, current_month);
+    if prefer_group_voice_over_channel {
+        if let Some(pv) = preferred_voice.map(str::trim).filter(|s| !s.is_empty()) {
+            push_voice(out, seen, canonicalize_protocol_voice(proto, pv));
+        }
+        for ch in &active_chs {
+            let dv = ch.default_voice.trim();
+            if !dv.is_empty() {
+                push_voice(out, seen, canonicalize_protocol_voice(proto, dv));
+            }
+        }
+    } else {
+        if let Some(first_ch) = active_chs.first() {
+            let dv = first_ch.default_voice.trim();
+            if !dv.is_empty() {
+                push_voice(out, seen, canonicalize_protocol_voice(proto, dv));
+            }
+        }
+        if let Some(pv) = preferred_voice.map(str::trim).filter(|s| !s.is_empty()) {
+            push_voice(out, seen, canonicalize_protocol_voice(proto, pv));
+        }
+        let global_def = protocol_global_default_voice(proto, cfg);
+        push_voice(out, seen, canonicalize_protocol_voice(proto, global_def));
+        for ch in active_chs.iter().skip(1) {
+            let dv = ch.default_voice.trim();
+            if !dv.is_empty() {
+                push_voice(out, seen, canonicalize_protocol_voice(proto, dv));
+            }
+        }
+    }
+    let global_def = protocol_global_default_voice(proto, cfg);
+    push_voice(out, seen, canonicalize_protocol_voice(proto, global_def));
+    for v in protocol_prebuilt_voices(proto) {
+        push_voice(out, seen, v);
+    }
+}
+
+fn resolve_explicit_model_protocol(
+    raw_model: &str,
+    cfg: &store::RuntimeConfig,
+) -> Option<ProtocolKind> {
+    let trimmed = raw_model.trim();
+    if trimmed.is_empty()
+        || crate::canonical::is_deprecated_openai_tts_model(trimmed)
+        || trimmed.eq_ignore_ascii_case("whisper-1")
+    {
+        return None;
+    }
+    if router_engine::is_explicit_mimo_model(Some(trimmed)) {
+        return Some(ProtocolKind::XiaomiMimo);
+    }
+    if router_engine::is_explicit_minimax_model(Some(trimmed)) {
+        return Some(ProtocolKind::MiniMax);
+    }
+    if router_engine::is_explicit_openai_model(Some(trimmed))
+        || trimmed.to_ascii_lowercase().starts_with("gpt-realtime")
+    {
+        return Some(ProtocolKind::OpenAi);
+    }
+    if router_engine::is_explicit_gemini_model(Some(trimmed)) {
+        return Some(ProtocolKind::Gemini);
+    }
+    if !cfg.gemini_tts_model.trim().is_empty()
+        && trimmed.eq_ignore_ascii_case(cfg.gemini_tts_model.trim())
+    {
+        return Some(ProtocolKind::Gemini);
+    }
+    if !cfg.minimax_tts_model.trim().is_empty()
+        && trimmed.eq_ignore_ascii_case(cfg.minimax_tts_model.trim())
+    {
+        return Some(ProtocolKind::MiniMax);
+    }
+    if !cfg.xiaomi_mimo_tts_model.trim().is_empty()
+        && trimmed.eq_ignore_ascii_case(cfg.xiaomi_mimo_tts_model.trim())
+    {
+        return Some(ProtocolKind::XiaomiMimo);
+    }
+    let custom_oai = cfg.openai_tts_model.trim();
+    if !custom_oai.is_empty()
+        && !crate::canonical::is_deprecated_openai_tts_model(custom_oai)
+        && trimmed.eq_ignore_ascii_case(custom_oai)
+    {
+        return Some(ProtocolKind::OpenAi);
+    }
+    None
+}
+
+pub(crate) fn build_gateway_voices_catalog(
+    store: &Store,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Vec<String> {
+    let cfg = store.runtime_config();
+    let (_, current_month) = crate::quota::utc_year_month(std::time::SystemTime::now());
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(proto) = provider.and_then(ProtocolKind::from_str_loose) {
+        append_protocol_voices(
+            &mut out,
+            &mut seen,
+            proto,
+            store,
+            &cfg,
+            &current_month,
+            None,
+            false,
+        );
+        return out;
+    }
+
+    if let Some(raw_model) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(alias) = store.resolve_model_alias(Some(raw_model)) {
+            if let Some(tp) = ProtocolKind::from_str_loose(&alias.target_protocol) {
+                let target_voice = {
+                    let trimmed = alias.target_voice.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
+                };
+                append_protocol_voices(
+                    &mut out,
+                    &mut seen,
+                    tp,
+                    store,
+                    &cfg,
+                    &current_month,
+                    target_voice,
+                    true,
+                );
+                return out;
+            }
+        }
+
+        if let Some(group) = store.resolve_route_group(Some(raw_model)) {
+            if !group.is_default {
+                let members = ordered_enabled_group_members(store, &group, &current_month);
+                let mut active = Vec::new();
+                let mut enabled_exhausted = Vec::new();
+                for (proto, voice) in &members {
+                    if !store
+                        .eligible_channels(*proto, "tts", 0.0, &current_month)
+                        .is_empty()
+                    {
+                        active.push((*proto, voice.clone()));
+                    } else if store.has_enabled_protocol_with_capability(*proto, "tts") {
+                        enabled_exhausted.push((*proto, voice.clone()));
+                    }
+                }
+                let chosen: Vec<(ProtocolKind, Option<String>)> =
+                    if !active.is_empty() || !enabled_exhausted.is_empty() {
+                        active.into_iter().chain(enabled_exhausted).collect()
+                    } else {
+                        members
+                    };
+                for (proto, voice) in &chosen {
+                    append_protocol_voices(
+                        &mut out,
+                        &mut seen,
+                        *proto,
+                        store,
+                        &cfg,
+                        &current_month,
+                        voice.as_deref(),
+                        true,
+                    );
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+
+        if let Some(proto) = resolve_explicit_model_protocol(raw_model, &cfg) {
+            append_protocol_voices(
+                &mut out,
+                &mut seen,
+                proto,
+                store,
+                &cfg,
+                &current_month,
+                None,
+                false,
+            );
+            return out;
+        }
+    }
+
+    let ordered_members: Vec<(ProtocolKind, Option<String>)> =
+        if let Some(default_group) = store.resolve_route_group(Some("default")) {
+            let group_members = ordered_enabled_group_members(store, &default_group, &current_month);
+            if group_members.is_empty() {
+                cfg.routing_order
+                    .iter()
+                    .filter_map(|s| ProtocolKind::from_str_loose(s))
+                    .map(|p| (p, None))
+                    .collect()
+            } else {
+                group_members
+            }
+        } else {
+            cfg.routing_order
+                .iter()
+                .filter_map(|s| ProtocolKind::from_str_loose(s))
+                .map(|p| (p, None))
+                .collect()
+        };
+
+    let mut active_protos = Vec::new();
+    let mut enabled_exhausted_protos = Vec::new();
+    for (proto, voice) in &ordered_members {
+        if !store
+            .eligible_channels(*proto, "tts", 0.0, &current_month)
+            .is_empty()
+        {
+            active_protos.push((*proto, voice.clone()));
+        } else if store.has_enabled_protocol_with_capability(*proto, "tts") {
+            enabled_exhausted_protos.push((*proto, voice.clone()));
+        }
+    }
+
+    if active_protos.is_empty() && enabled_exhausted_protos.is_empty() {
+        for proto_str in crate::canonical::ALL_PROTOCOLS {
+            if let Some(proto) = ProtocolKind::from_str_loose(proto_str) {
+                if ordered_members.iter().any(|(p, _)| *p == proto) {
+                    continue;
+                }
+                if !store
+                    .eligible_channels(proto, "tts", 0.0, &current_month)
+                    .is_empty()
+                {
+                    active_protos.push((proto, None));
+                } else if store.has_enabled_protocol_with_capability(proto, "tts") {
+                    enabled_exhausted_protos.push((proto, None));
+                }
+            }
+        }
+    }
+
+    for (proto, voice) in active_protos.into_iter().chain(enabled_exhausted_protos) {
+        append_protocol_voices(
+            &mut out,
+            &mut seen,
+            proto,
+            store,
+            &cfg,
+            &current_month,
+            voice.as_deref(),
+            false,
+        );
+    }
+
+    if out.is_empty() {
+        let mut fallback_protos: Vec<(ProtocolKind, Option<String>)> = ordered_members
+            .into_iter()
+            .filter(|(p, _)| *p != ProtocolKind::OpenAi)
+            .collect();
+        if fallback_protos.is_empty() {
+            fallback_protos = vec![
+                (ProtocolKind::Gemini, None),
+                (ProtocolKind::MiniMax, None),
+                (ProtocolKind::XiaomiMimo, None),
+            ];
+        }
+        for (proto, voice) in fallback_protos {
+            append_protocol_voices(
+                &mut out,
+                &mut seen,
+                proto,
+                store,
+                &cfg,
+                &current_month,
+                voice.as_deref(),
+                false,
+            );
+        }
+    }
+
+    out
 }
 
 async fn quota_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -639,26 +1020,29 @@ const OPENAI_VOICES: &[&str] = &[
 ];
 
 /// Mirror the production Hermes wrapper's voice mapping: empty -> default,
-/// Gemini/OpenAI voice names -> default MiniMax voice, prefix `female-`
-/// unless already a known MiniMax voice id shape.
+/// Gemini/OpenAI voice names -> default MiniMax voice, preserve mixed-case system
+/// or cloned MiniMax voice IDs containing `_` or `-`, lowercase standard `female-*`/
+/// `male-*` shapes, and prefix `female-` for bare shorthands.
 pub(crate) fn normalize_voice(voice: Option<&str>, default: &str) -> String {
-    let v = voice
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_lowercase())
-        .unwrap_or_else(|| default.to_string());
-    if gemini::is_gemini_prebuilt_voice(&v) || OPENAI_VOICES.contains(&v.as_str()) {
-        return default.to_string();
+    let fallback = default.trim();
+    let Some(raw) = voice.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback.to_string();
+    };
+    let lower = raw.to_ascii_lowercase();
+    if gemini::is_gemini_prebuilt_voice(raw) || OPENAI_VOICES.contains(&lower.as_str()) {
+        return fallback.to_string();
     }
-    if v.starts_with("female-")
-        || v.starts_with("male-")
-        || v == "presenter_female"
-        || v == "audiobook_female_1"
+    if lower.starts_with("female-")
+        || lower.starts_with("male-")
+        || lower == "presenter_female"
+        || lower == "audiobook_female_1"
     {
-        v
-    } else {
-        format!("female-{}", v)
+        return lower;
     }
+    if raw.contains('_') || raw.contains('-') {
+        return raw.to_string();
+    }
+    format!("female-{lower}")
 }
 
 /// MiniMax t2a_v2 cannot emit opus; opus requests are synthesized as mp3 upstream
@@ -3874,5 +4258,589 @@ mod tests {
             .unwrap();
         assert_eq!(speech_resp.status(), StatusCode::OK);
         assert_eq!(speech_resp.headers().get(PROVIDER_HEADER).unwrap(), "openai:oai-relay");
+    }
+
+    #[test]
+    fn normalize_voice_preserves_mixed_case_and_cloned_ids() {
+        // Mixed-case MiniMax system voices and cloned voice IDs containing `_` or `-` keep original case
+        assert_eq!(
+            normalize_voice(Some("English_Graceful_Lady"), "female-shaonv"),
+            "English_Graceful_Lady"
+        );
+        assert_eq!(
+            normalize_voice(Some("  moss_audio_1234  "), "female-shaonv"),
+            "moss_audio_1234"
+        );
+        assert_eq!(
+            normalize_voice(Some("Chinese (Mandarin)_Lyrical_Voice"), "female-shaonv"),
+            "Chinese (Mandarin)_Lyrical_Voice"
+        );
+        assert_eq!(
+            normalize_voice(Some("Custom-Clone-01"), "female-shaonv"),
+            "Custom-Clone-01"
+        );
+
+        // Empty / Gemini / 13 OpenAI voices still fall back to default.trim() without altering default's case
+        assert_eq!(
+            normalize_voice(None, "  English_Graceful_Lady "),
+            "English_Graceful_Lady"
+        );
+        assert_eq!(
+            normalize_voice(Some("   "), "moss_audio_1234"),
+            "moss_audio_1234"
+        );
+        assert_eq!(
+            normalize_voice(Some("alloy"), "female-shaonv"),
+            "female-shaonv"
+        );
+        assert_eq!(
+            normalize_voice(Some("nova"), "female-shaonv"),
+            "female-shaonv"
+        );
+        assert_eq!(
+            normalize_voice(Some("Aoede"), "female-shaonv"),
+            "female-shaonv"
+        );
+        assert_eq!(
+            normalize_voice(Some("aoede"), "English_Graceful_Lady"),
+            "English_Graceful_Lady"
+        );
+
+        // Standard MiniMax shapes and bare shorthands preserve existing normalization
+        assert_eq!(
+            normalize_voice(Some("shaonv"), "female-shaonv"),
+            "female-shaonv"
+        );
+        assert_eq!(
+            normalize_voice(Some("Tianmei"), "female-shaonv"),
+            "female-tianmei"
+        );
+        assert_eq!(
+            normalize_voice(Some("FEMALE-Tianmei"), "female-shaonv"),
+            "female-tianmei"
+        );
+        assert_eq!(
+            normalize_voice(Some("male-qn-jingying"), "female-shaonv"),
+            "male-qn-jingying"
+        );
+        assert_eq!(
+            normalize_voice(Some("PRESENTER_FEMALE"), "female-shaonv"),
+            "presenter_female"
+        );
+        assert_eq!(
+            normalize_voice(Some("Audiobook_Female_1"), "female-shaonv"),
+            "audiobook_female_1"
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_voices_endpoints_auth_index_routing_and_filters() {
+        let state = test_state();
+        let app = router(state.clone());
+
+        // 1. GET / index endpoints include both new voice discovery paths
+        let idx_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(idx_resp.status(), StatusCode::OK);
+        let idx_json: Value =
+            serde_json::from_slice(&idx_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let endpoints: Vec<&str> = idx_json["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(endpoints.contains(&"/v1/audio/voices"));
+        assert!(endpoints.contains(&"/v1/audio/speech/voices"));
+
+        // 2. Auth enforcement (missing and wrong key -> 401 on both routes)
+        for path in ["/v1/audio/voices", "/v1/audio/speech/voices"] {
+            let unauth = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+            let wrong = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(path)
+                        .header("authorization", "Bearer wrong-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // 3. Equivalent responses on /v1/audio/voices and /v1/audio/speech/voices (Bearer & ?key=)
+        let r_main = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/audio/voices")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_main.status(), StatusCode::OK);
+        let j_main: Value =
+            serde_json::from_slice(&r_main.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+
+        let r_alias = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/audio/speech/voices?key=bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_alias.status(), StatusCode::OK);
+        let j_alias: Value =
+            serde_json::from_slice(&r_alias.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(j_main, j_alias);
+
+        let mm_only: Vec<String> = serde_json::from_value(j_main["voices"].clone()).unwrap();
+        assert!(!mm_only.is_empty());
+        assert_eq!(mm_only[0], "female-shaonv");
+        assert!(mm_only.contains(&"female-yujie".to_string()));
+        assert!(!mm_only.contains(&"Aoede".to_string()));
+        assert!(!mm_only.contains(&"coral".to_string()));
+        assert!(!mm_only.contains(&"冰糖".to_string()));
+        let uniq: std::collections::HashSet<&str> = mm_only.iter().map(String::as_str).collect();
+        assert_eq!(uniq.len(), mm_only.len());
+        assert!(mm_only.iter().all(|v| !v.is_empty() && v.len() <= 256));
+
+        // 4. Add Gemini active key + official OpenAI (stt-only) + verify OpenAI stays excluded while Gemini leads
+        let state_multi = test_state_with_keys(vec![GeminiKeyConfig {
+            name: "gem-1".into(),
+            api_key: "k-gem".into(),
+            monthly_limit_usd: 10.0,
+        }]);
+        state_multi
+            .store
+            .update_settings(SettingsPatch {
+                gemini_default_voice: Some("Kore".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        state_multi
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "oai-stt-only".into(),
+                protocol: "openai".into(),
+                api_key: "sk-oai".into(),
+                capabilities: "stt".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let app_multi = router(state_multi.clone());
+        let r_multi = app_multi
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/audio/voices")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let j_multi: Value =
+            serde_json::from_slice(&r_multi.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let v_multi: Vec<String> = serde_json::from_value(j_multi["voices"].clone()).unwrap();
+        assert_eq!(v_multi[0], "Kore");
+        assert!(v_multi.contains(&"Aoede".to_string()));
+        assert!(v_multi.contains(&"female-shaonv".to_string()));
+        assert!(!v_multi.contains(&"coral".to_string()));
+        let uniq_multi: std::collections::HashSet<&str> =
+            v_multi.iter().map(String::as_str).collect();
+        assert_eq!(uniq_multi.len(), v_multi.len());
+
+        // 5. Compatible OpenAI relay with `tts` capability enabled appends OpenAI voices
+        state_multi
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "oai-tts-relay".into(),
+                protocol: "openai".into(),
+                api_key: "sk-relay".into(),
+                capabilities: "tts,stt".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let r_relay = app_multi
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/audio/voices")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let j_relay: Value =
+            serde_json::from_slice(&r_relay.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let v_relay: Vec<String> = serde_json::from_value(j_relay["voices"].clone()).unwrap();
+        assert_eq!(v_relay[0], "Kore");
+        assert!(v_relay.contains(&"coral".to_string()));
+        assert!(v_relay.contains(&"alloy".to_string()));
+
+        // 6. Query filters: ?provider=... and ?model=... (direct model, tts-1 fallback, alias, custom route group)
+        for (uri, expected_first, expected_member) in [
+            ("/v1/audio/voices?provider=minimax", "female-shaonv", "male-qn-jingying"),
+            ("/v1/audio/voices?provider=gemini", "Kore", "Aoede"),
+            ("/v1/audio/voices?provider=xiaomi_mimo", "冰糖", "茉莉"),
+            ("/v1/audio/voices?provider=openai", "coral", "alloy"),
+            ("/v1/audio/voices?model=speech-2.8-turbo", "female-shaonv", "female-yujie"),
+            ("/v1/audio/voices?model=gemini-3.8-flash-tts", "Kore", "Aoede"),
+            ("/v1/audio/voices?model=mimo-v2.5-tts", "冰糖", "Mia"),
+            ("/v1/audio/voices?model=tts-1", "Kore", "female-shaonv"),
+        ] {
+            let resp = app_multi
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .header("authorization", "Bearer bridge-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed uri: {uri}");
+            let body: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let voices: Vec<String> = serde_json::from_value(body["voices"].clone()).unwrap();
+            assert_eq!(voices[0], expected_first, "uri: {uri}");
+            assert!(voices.contains(&expected_member.to_string()), "uri: {uri}");
+        }
+
+        // Alias filter preserves target_voice case as first element
+        state_multi
+            .store
+            .upsert_model_alias(
+                "narrator-en",
+                "minimax",
+                "speech-2.8-turbo",
+                Some("English_Graceful_Lady"),
+                true,
+            )
+            .unwrap();
+        let r_alias_filter = app_multi
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/audio/voices?model=narrator-en")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let j_alias_filter: Value = serde_json::from_slice(
+            &r_alias_filter.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let v_alias_filter: Vec<String> =
+            serde_json::from_value(j_alias_filter["voices"].clone()).unwrap();
+        assert_eq!(v_alias_filter[0], "English_Graceful_Lady");
+        assert!(v_alias_filter.contains(&"female-shaonv".to_string()));
+
+        // Custom route group filter (`cn-fast` and `group/cn-fast`)
+        state_multi
+            .store
+            .upsert_route_group(crate::store::RouteGroupInput {
+                slug: "cn-fast".into(),
+                name: "CN Fast".into(),
+                description: String::new(),
+                strategy: "priority".into(),
+                fallback_enabled: true,
+                members: vec![
+                    crate::store::RouteGroupMember {
+                        protocol: "xiaomi_mimo".into(),
+                        tts_model: String::new(),
+                        stt_model: String::new(),
+                        voice: "茉莉".into(),
+                        instructions: String::new(),
+                        enabled: true,
+                    },
+                    crate::store::RouteGroupMember {
+                        protocol: "minimax".into(),
+                        tts_model: String::new(),
+                        stt_model: String::new(),
+                        voice: String::new(),
+                        instructions: String::new(),
+                        enabled: true,
+                    },
+                ],
+                enabled: true,
+            })
+            .unwrap();
+
+        // While xiaomi_mimo has no channel, custom group prefers active minimax member first
+        let r_grp_unavail = app_multi
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/audio/voices?model=cn-fast")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let j_grp_unavail: Value = serde_json::from_slice(
+            &r_grp_unavail.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let v_grp_unavail: Vec<String> =
+            serde_json::from_value(j_grp_unavail["voices"].clone()).unwrap();
+        assert_eq!(v_grp_unavail[0], "female-shaonv");
+
+        // Once xiaomi_mimo channel is active, custom group member voice ("茉莉") leads
+        state_multi
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "mimo-cn".into(),
+                protocol: "xiaomi_mimo".into(),
+                api_key: "sk-mimo".into(),
+                capabilities: "tts,stt".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        for group_uri in [
+            "/v1/audio/voices?model=cn-fast",
+            "/v1/audio/voices?model=group/cn-fast",
+        ] {
+            let r_grp = app_multi
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(group_uri)
+                        .header("authorization", "Bearer bridge-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let j_grp: Value =
+                serde_json::from_slice(&r_grp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let v_grp: Vec<String> = serde_json::from_value(j_grp["voices"].clone()).unwrap();
+            assert_eq!(v_grp[0], "茉莉", "uri: {group_uri}");
+            assert!(v_grp.contains(&"female-shaonv".to_string()));
+        }
+
+        // 7. Channel-level custom MiniMax cloned voice becomes primary voice when MiniMax leads
+        let mm_ch_id = state
+            .store
+            .list_channels_with_usage()
+            .into_iter()
+            .find(|c| c.protocol == "minimax")
+            .unwrap()
+            .id;
+        state
+            .store
+            .update_channel(
+                mm_ch_id,
+                crate::store::ChannelPatch {
+                    default_voice: Some("moss_audio_1234".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let r_cloned = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/audio/voices")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let j_cloned: Value =
+            serde_json::from_slice(&r_cloned.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let v_cloned: Vec<String> = serde_json::from_value(j_cloned["voices"].clone()).unwrap();
+        assert_eq!(v_cloned[0], "moss_audio_1234");
+        assert!(v_cloned.contains(&"female-shaonv".to_string()));
+
+        // 8. Zero configured TTS channels still returns non-empty fallback list starting with Aoede
+        let empty_seed = EnvSeed {
+            gemini_keys: Vec::new(),
+            gemini_api_base: "http://127.0.0.1:1".into(),
+            gemini_tts_model: "gemini-3.8-flash-tts".into(),
+            gemini_stt_model: "gemini-3.8-flash".into(),
+            gemini_default_voice: "Aoede".into(),
+            openai_keys: Vec::new(),
+            openai_api_base: "http://127.0.0.1:1".into(),
+            openai_tts_model: String::new(),
+            openai_stt_model: "gpt-4o-mini-transcribe".into(),
+            openai_default_voice: "coral".into(),
+            xiaomi_mimo_keys: Vec::new(),
+            xiaomi_mimo_api_base: "http://127.0.0.1:1".into(),
+            xiaomi_mimo_tts_model: "mimo-v2.5-tts".into(),
+            xiaomi_mimo_stt_model: "mimo-v2.6-pro".into(),
+            xiaomi_mimo_default_voice: "冰糖".into(),
+            routing_order: "gemini,minimax,openai,xiaomi_mimo".into(),
+            minimax_api_key: None,
+            minimax_api_base: "http://127.0.0.1:1".into(),
+            minimax_stt_model: "asr-1.0".into(),
+            minimax_tts_model: "speech-2.8-turbo".into(),
+            minimax_default_voice: "female-shaonv".into(),
+            gateway_public_url: String::new(),
+            quota_file: None,
+        };
+        let empty_state = AppState {
+            http: reqwest::Client::new(),
+            store: Store::open_in_memory(empty_seed).unwrap(),
+            listen_port: 8091,
+            bridge_key: Some("bridge-key".into()),
+            admin_password: Some("admin-secret".into()),
+            admin_auth_source: "ADMIN_PASSWORD",
+            started_at: Instant::now(),
+            login_limiter: Arc::new(Mutex::new(LoginRateLimiter::default())),
+        };
+        let r_empty = router(empty_state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/audio/voices")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_empty.status(), StatusCode::OK);
+        let j_empty: Value =
+            serde_json::from_slice(&r_empty.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let v_empty: Vec<String> = serde_json::from_value(j_empty["voices"].clone()).unwrap();
+        assert!(!v_empty.is_empty());
+        assert_eq!(v_empty[0], "Aoede");
+        assert!(v_empty.contains(&"female-shaonv".to_string()));
+        assert!(v_empty.contains(&"冰糖".to_string()));
+    }
+
+    #[tokio::test]
+    async fn minimax_audio_download_octet_stream_falls_back_to_format_mime() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let audio_url = format!("http://{addr}/audio/clip");
+        let wav_payload = dummy_wav_bytes();
+        let wav_for_srv = wav_payload.clone();
+
+        let upstream = Router::new()
+            .route(
+                "/v1/t2a_v2",
+                post(move |Json(body): Json<Value>| {
+                    let audio_url = audio_url.clone();
+                    async move {
+                        assert_eq!(
+                            body["voice_setting"]["voice_id"],
+                            "English_Graceful_Lady"
+                        );
+                        Json(json!({
+                            "data": { "audio": audio_url },
+                            "base_resp": { "status_code": 0 }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/audio/clip",
+                get(move || {
+                    let bytes = wav_for_srv.clone();
+                    async move {
+                        (
+                            [(header::CONTENT_TYPE, "application/octet-stream")],
+                            Bytes::from(bytes),
+                        )
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let state = test_state();
+        state
+            .store
+            .update_settings(SettingsPatch {
+                minimax_api_base: Some(format!("http://{addr}")),
+                minimax_api_key: Some("minimax-secret".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let app = router(state);
+
+        for (fmt, expected_ct) in [("wav", "audio/wav"), ("flac", "audio/flac")] {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/audio/speech")
+                .header("authorization", "Bearer bridge-key")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "tts-1",
+                        "voice": "English_Graceful_Lady",
+                        "input": "Hello world",
+                        "response_format": fmt
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers().get(PROVIDER_HEADER).unwrap(), "minimax");
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                expected_ct
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&bytes[..], &wav_payload[..]);
+        }
     }
 }

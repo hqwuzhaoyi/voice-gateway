@@ -37,7 +37,7 @@ struct RoutePlan {
     apply_group_model_default: bool,
 }
 
-fn is_explicit_mimo_model(model: Option<&str>) -> bool {
+pub(crate) fn is_explicit_mimo_model(model: Option<&str>) -> bool {
     let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
@@ -45,7 +45,7 @@ fn is_explicit_mimo_model(model: Option<&str>) -> bool {
     lower.starts_with("mimo-") || lower.starts_with("xiaomi/")
 }
 
-fn is_explicit_minimax_model(model: Option<&str>) -> bool {
+pub(crate) fn is_explicit_minimax_model(model: Option<&str>) -> bool {
     let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
@@ -53,7 +53,7 @@ fn is_explicit_minimax_model(model: Option<&str>) -> bool {
     lower.starts_with("speech-") || lower.starts_with("asr-") || lower.starts_with("minimax")
 }
 
-fn is_explicit_openai_model(model: Option<&str>) -> bool {
+pub(crate) fn is_explicit_openai_model(model: Option<&str>) -> bool {
     let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
@@ -63,7 +63,7 @@ fn is_explicit_openai_model(model: Option<&str>) -> bool {
         || (lower.starts_with("gpt-4o") && lower.contains("transcribe"))
 }
 
-fn is_explicit_gemini_model(model: Option<&str>) -> bool {
+pub(crate) fn is_explicit_gemini_model(model: Option<&str>) -> bool {
     model
         .map(str::trim)
         .filter(|s| !s.is_empty())
