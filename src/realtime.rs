@@ -644,7 +644,7 @@ mod tests {
             gemini_default_voice: "Aoede".into(),
             openai_keys: Vec::new(),
             openai_api_base: "http://127.0.0.1:1".into(),
-            openai_tts_model: "gpt-4o-mini-tts".into(),
+            openai_tts_model: String::new(),
             openai_stt_model: "gpt-4o-mini-transcribe".into(),
             openai_default_voice: "coral".into(),
             xiaomi_mimo_keys: Vec::new(),

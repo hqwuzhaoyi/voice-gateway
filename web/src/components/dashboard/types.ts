@@ -4,6 +4,14 @@ export type TabId = "overview" | "providers" | "routing" | "gateway" | "logs";
 
 export type ProtocolKind = "gemini" | "openai" | "minimax" | "xiaomi_mimo";
 
+const DEPRECATED_OPENAI_TTS_MODELS = new Set(["tts-1", "tts-1-hd", "gpt-4o-mini-tts"]);
+
+export function isDeprecatedOpenAiTtsModel(model?: string | null): boolean {
+  const lower = (model ?? "").trim().toLowerCase();
+  if (!lower) return false;
+  return DEPRECATED_OPENAI_TTS_MODELS.has(lower) || lower.startsWith("gpt-4o-mini-tts-");
+}
+
 export interface NavItemDef {
   id: TabId;
   label: string;
@@ -99,9 +107,9 @@ export function getProviderMeta(lang: AppLocale): Record<ProtocolKind, ProviderM
       openai: {
         label: "OpenAI Pool",
         short: "OAI",
-        desc: "Official / NewAPI compatible Audio APIs & Realtime WS",
+        desc: "STT (gpt-transcribe) + Realtime WS (/v1/realtime); legacy HTTP TTS retired (compat relays optional)",
         defaultBase: "https://api.openai.com/v1",
-        defaultTts: "gpt-4o-mini-tts",
+        defaultTts: "",
         defaultStt: "gpt-transcribe",
         defaultVoice: "coral",
       },
@@ -138,9 +146,9 @@ export function getProviderMeta(lang: AppLocale): Record<ProtocolKind, ProviderM
     openai: {
       label: "OpenAI 池",
       short: "OAI",
-      desc: "官方 / NewAPI 兼容音频接口与 gpt-transcribe STT",
+      desc: "STT (gpt-transcribe) + Realtime WS (/v1/realtime)；官方传统 TTS 已下线（兼容中转站可选）",
       defaultBase: "https://api.openai.com/v1",
-      defaultTts: "gpt-4o-mini-tts",
+      defaultTts: "",
       defaultStt: "gpt-transcribe",
       defaultVoice: "coral",
     },

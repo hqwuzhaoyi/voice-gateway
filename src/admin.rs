@@ -891,7 +891,7 @@ struct CreateChannelReq {
     stt_model: String,
     #[serde(default)]
     default_voice: String,
-    #[serde(default = "default_caps")]
+    #[serde(default)]
     capabilities: String,
     #[serde(default)]
     monthly_limit_usd: f64,
@@ -899,10 +899,6 @@ struct CreateChannelReq {
     enabled: bool,
     #[serde(default)]
     extra_json: String,
-}
-
-fn default_caps() -> String {
-    "tts,stt".to_string()
 }
 
 #[derive(Deserialize)]

@@ -678,6 +678,30 @@ impl Store {
             != 0
     }
 
+    pub fn has_enabled_protocol_with_capability(
+        &self,
+        protocol: ProtocolKind,
+        capability: &str,
+    ) -> bool {
+        let conn = self.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT capabilities FROM channels WHERE protocol = ?1 AND enabled = 1 AND trim(api_key) != ''",
+        ) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let rows = match stmt.query_map([protocol.as_str()], |r| r.get::<_, String>(0)) {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+        for caps in rows.flatten() {
+            if capabilities_include(&caps, capability) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn protocol_key_summaries(&self, protocol: ProtocolKind) -> Vec<(String, f64)> {
         let conn = self.lock();
         let mut stmt = match conn.prepare(
@@ -779,12 +803,7 @@ impl Store {
             .filter(|(c, spent, exhausted)| {
                 let caps_ok = match cap_needle.as_deref() {
                     None => true,
-                    Some(needle) => {
-                        c.capabilities.trim().is_empty()
-                            || c.capabilities
-                                .split(',')
-                                .any(|part| part.trim().eq_ignore_ascii_case(needle))
-                    }
+                    Some(needle) => capabilities_include(&c.capabilities, needle),
                 };
                 if !caps_ok || *exhausted {
                     return false;
@@ -907,7 +926,7 @@ impl Store {
             ));
         }
         let clean_base = input.api_base.trim().trim_end_matches('/').to_string();
-        let clean_caps = normalize_capabilities(&input.capabilities);
+        let clean_caps = normalize_capabilities(&input.capabilities, proto);
         let extra = if input.extra_json.trim().is_empty() {
             "{}".to_string()
         } else {
@@ -1032,7 +1051,7 @@ impl Store {
             .unwrap_or(old.default_voice);
         let new_caps = patch
             .capabilities
-            .map(|s| normalize_capabilities(&s))
+            .map(|s| normalize_capabilities(&s, new_proto))
             .unwrap_or(old.capabilities);
         let new_limit = match patch.monthly_limit_usd {
             Some(v) => {
@@ -1400,7 +1419,11 @@ impl Store {
                 let (tts_k, stt_k, voice_k) = protocol_settings_keys(pk);
                 let (cur_tts, cur_stt, cur_voice) = member_defaults_from_settings(&map, pk);
                 if m.tts_model.is_empty() {
-                    m.tts_model = cur_tts;
+                    if pk == ProtocolKind::OpenAi {
+                        settings_updates.push((tts_k, String::new()));
+                    } else {
+                        m.tts_model = cur_tts;
+                    }
                 } else {
                     settings_updates.push((tts_k, m.tts_model.clone()));
                 }
@@ -1826,7 +1849,7 @@ impl Store {
         estimated_usd: f64,
         current_month: &str,
     ) -> Vec<OpenAiKeyRecord> {
-        self.eligible_channels(ProtocolKind::OpenAi, "tts", estimated_usd, current_month)
+        self.eligible_channels(ProtocolKind::OpenAi, "stt", estimated_usd, current_month)
             .into_iter()
             .map(|c| OpenAiKeyRecord { name: c.name })
             .collect()
@@ -1979,7 +2002,7 @@ impl Store {
             protocol: "openai".into(),
             api_key: api_key.into(),
             api_base: api_base.into(),
-            capabilities: "tts,stt".into(),
+            capabilities: ProtocolKind::OpenAi.default_capabilities().into(),
             monthly_limit_usd,
             enabled,
             ..Default::default()
@@ -2243,11 +2266,7 @@ impl Store {
             pairs.push(("openai_api_base", clean));
         }
         if let Some(v) = patch.openai_tts_model {
-            let clean = v.trim().to_string();
-            if clean.is_empty() {
-                return Err(StoreError::Validation("openai_tts_model cannot be empty".into()));
-            }
-            pairs.push(("openai_tts_model", clean));
+            pairs.push(("openai_tts_model", v.trim().to_string()));
         }
         if let Some(v) = patch.openai_stt_model {
             let clean = v.trim().to_string();
@@ -3057,7 +3076,11 @@ fn build_provider_summary_item(
             "OpenAI",
             "OAI",
             cfg.openai_api_base.clone(),
-            cfg.openai_tts_model.clone(),
+            if crate::canonical::is_deprecated_openai_tts_model(&cfg.openai_tts_model) {
+                String::new()
+            } else {
+                cfg.openai_tts_model.clone()
+            },
             cfg.openai_stt_model.clone(),
             cfg.openai_default_voice.clone(),
         ),
@@ -3119,14 +3142,25 @@ fn build_provider_summary_item(
         }
         ProtocolKind::OpenAi => {
             let model_presets: &[(&str, &'static str, &[&'static str], &str)] = &[
-                ("gpt-4o-mini-tts", "tts", &["tts", "sse"], "支持 instructions 语气指令与 SSE 流式"),
-                ("tts-1-hd", "tts", &["tts", "sse"], "OpenAI 高清语音合成"),
                 ("gpt-transcribe", "stt", &["stt"], "OpenAI 通用高精度语音转写"),
                 ("gpt-4o-mini-transcribe", "stt", &["stt"], "OpenAI 轻量快速语音转写"),
                 ("gpt-4o-transcribe", "stt", &["stt"], "OpenAI GPT-4o 旗舰语音转写"),
                 ("gpt-realtime-2.1-mini", "realtime", &["realtime", "ws", "tts", "stt"], "OpenAI Realtime WebSocket 默认实时语音与转写模型"),
                 ("gpt-realtime", "realtime", &["realtime", "ws", "tts", "stt"], "OpenAI Realtime 全双工实时语音模型"),
             ];
+            let has_openai_tts_channel = all_channels.iter().any(|c| {
+                c.protocol == "openai"
+                    && c.enabled
+                    && !c.exhausted
+                    && capabilities_include(&c.capabilities, "tts")
+            });
+            let active_tts = if has_openai_tts_channel
+                && !crate::canonical::is_deprecated_openai_tts_model(&tts_model)
+            {
+                tts_model.as_str()
+            } else {
+                ""
+            };
             let voice_rows: Vec<(&str, &str, &'static str, &str)> = crate::openai_upstream::OPENAI_PREBUILT_VOICES
                 .iter()
                 .map(|&id| {
@@ -3135,7 +3169,7 @@ fn build_provider_summary_item(
                 })
                 .collect();
             (
-                build_model_specs(model_presets, &tts_model, &stt_model),
+                build_model_specs(model_presets, active_tts, &stt_model),
                 build_voice_specs(&voice_rows, &default_voice),
             )
         }
@@ -3200,7 +3234,15 @@ fn build_provider_summary_item(
     }
 }
 
-fn normalize_capabilities(raw: &str) -> String {
+pub fn capabilities_include(raw: &str, capability: &str) -> bool {
+    let needle = capability.trim().to_ascii_lowercase();
+    raw.trim().is_empty()
+        || raw
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case(&needle))
+}
+
+fn normalize_capabilities(raw: &str, proto: ProtocolKind) -> String {
     let mut caps = Vec::new();
     for seg in raw.split(',') {
         let c = seg.trim().to_ascii_lowercase();
@@ -3209,7 +3251,7 @@ fn normalize_capabilities(raw: &str) -> String {
         }
     }
     if caps.is_empty() {
-        "tts,stt".to_string()
+        proto.default_capabilities().to_string()
     } else {
         caps.join(",")
     }
@@ -3849,7 +3891,7 @@ fn migrate_legacy_pools_to_channels(conn: &mut Connection, seed: &EnvSeed) -> an
                 "INSERT INTO channels (
                     name, protocol, api_key, api_base, tts_model, stt_model, default_voice,
                     capabilities, monthly_limit_usd, priority, enabled, extra_json, created_at, updated_at
-                 ) VALUES (?1, 'openai', ?2, ?3, '', '', '', 'tts,stt', ?4, ?5, ?6, '{}', ?7, ?8)",
+                 ) VALUES (?1, 'openai', ?2, ?3, '', '', '', 'stt', ?4, ?5, ?6, '{}', ?7, ?8)",
                 params![cname, api_key, api_base, limit, next_prio, enabled, created_at, updated_at],
             )?;
             let ch_id = tx.last_insert_rowid();
@@ -4130,7 +4172,7 @@ mod tests {
             gemini_default_voice: "Aoede".into(),
             openai_keys: Vec::new(),
             openai_api_base: "https://api.openai.com/v1".into(),
-            openai_tts_model: "gpt-4o-mini-tts".into(),
+            openai_tts_model: String::new(),
             openai_stt_model: "gpt-4o-mini-transcribe".into(),
             openai_default_voice: "coral".into(),
             xiaomi_mimo_keys: Vec::new(),
@@ -4524,7 +4566,7 @@ mod tests {
                 members: vec![
                     RouteGroupMember {
                         protocol: "openai".into(),
-                        tts_model: "tts-1-hd".into(),
+                        tts_model: "relay-tts-hd".into(),
                         stt_model: "gpt-4o-transcribe".into(),
                         voice: "nova".into(),
                         instructions: "warm".into(),
@@ -4553,7 +4595,7 @@ mod tests {
             vec!["openai", "gemini", "minimax", "xiaomi_mimo"]
         );
         assert!(!cfg.fallback_enabled);
-        assert_eq!(cfg.openai_tts_model, "tts-1-hd");
+        assert_eq!(cfg.openai_tts_model, "relay-tts-hd");
         assert_eq!(cfg.openai_stt_model, "gpt-4o-transcribe");
         assert_eq!(cfg.openai_default_voice, "nova");
         assert_eq!(cfg.gemini_tts_model, "gemini-2.5-pro-preview-tts");
@@ -4603,7 +4645,7 @@ mod tests {
                 fallback_enabled: true,
                 members: vec![RouteGroupMember {
                     protocol: "openai".into(),
-                    tts_model: "gpt-4o-mini-tts".into(),
+                    tts_model: "relay-tts-v1".into(),
                     stt_model: "gpt-4o-transcribe".into(),
                     voice: "sage".into(),
                     instructions: "calm host".into(),
@@ -4741,6 +4783,14 @@ mod tests {
             crate::openai_upstream::OPENAI_PREBUILT_VOICES.len()
         );
         assert!(oai.voices.iter().any(|v| v.id == "coral" && v.is_default));
+        assert!(!oai
+            .models
+            .iter()
+            .any(|m| m.id == "gpt-4o-mini-tts" || m.id == "tts-1-hd"));
+        assert!(oai
+            .models
+            .iter()
+            .any(|m| m.id == "gpt-transcribe" && m.kind == "stt"));
         assert!(oai
             .models
             .iter()
@@ -4815,5 +4865,117 @@ mod tests {
             assert_eq!(gem_legacy, 1);
             assert_eq!(oai_legacy, 0);
         }
+    }
+
+    #[test]
+    fn legacy_sqlite_db_with_deprecated_openai_tts_loads_losslessly() {
+        let dir = std::env::temp_dir().join(format!("vg-legacy-oai-tts-{}", now_unix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("gateway.db");
+
+        let (_, ym) = utc_year_month(SystemTime::now());
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES
+             ('routing_order', 'gemini,minimax,openai,xiaomi_mimo'),
+             ('openai_tts_model', 'gpt-4o-mini-tts'),
+             ('openai_stt_model', 'gpt-transcribe'),
+             ('openai_default_voice', 'coral')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES
+             ('bootstrapped_at', '100'),
+             ('openai_bootstrapped_at', '100'),
+             ('channels_migrated_v1', '100'),
+             ('xiaomi_mimo_bootstrapped_at', '100')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channels (name, protocol, api_key, api_base, tts_model, stt_model, default_voice, capabilities, monthly_limit_usd, priority, enabled, extra_json, created_at, updated_at)
+             VALUES ('oai-legacy', 'openai', 'sk-oai-legacy', '', '', '', '', 'tts,stt', 25.0, 0, 1, '{}', 100, 100),
+                    ('gem-legacy', 'gemini', 'AIzaLegacy', '', '', '', '', 'tts,stt', 30.0, 1, 1, '{}', 100, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_monthly_usage (month, channel_id, spent_usd, requests, input_tokens, output_tokens, exhausted)
+             VALUES (?1, 1, 2.5, 4, 100, 50, 0), (?1, 2, 1.25, 2, 80, 40, 0)",
+            [&ym],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gateway_tokens (name, token, note, enabled, created_at, updated_at, last_used_at)
+             VALUES ('Memos', 'sk-vg-legacytoken0001', 'notes', 1, 100, 100, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO route_groups (slug, name, description, strategy, fallback_enabled, members_json, is_default, enabled, updated_at)
+             VALUES ('default', '默认路由组', '', 'priority', 1,
+                     '[{\"protocol\":\"openai\",\"tts_model\":\"gpt-4o-mini-tts\",\"stt_model\":\"gpt-transcribe\",\"voice\":\"coral\",\"enabled\":true}]',
+                     1, 1, 100),
+                    ('hermes-cn', 'Hermes', '', 'priority', 1,
+                     '[{\"protocol\":\"gemini\",\"enabled\":true}]',
+                     0, 1, 100)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open_and_bootstrap(&db_path, sample_seed(None)).unwrap();
+        let cfg = store.runtime_config();
+        assert_eq!(cfg.openai_stt_model, "gpt-transcribe");
+
+        let channels = store.list_channels_with_usage();
+        assert_eq!(channels.len(), 2);
+        assert!((channels[0].spent_usd - 2.5).abs() < 1e-6);
+        assert!((channels[1].spent_usd - 1.25).abs() < 1e-6);
+        assert!(store.authenticate_gateway_token("sk-vg-legacytoken0001").is_some());
+        assert!(store.resolve_route_group(Some("hermes-cn")).is_some());
+
+        let (_, _, providers) = store.providers_summary();
+        let oai = providers.iter().find(|p| p.protocol == "openai").unwrap();
+        assert_eq!(oai.tts_model, "");
+        assert!(!oai.models.iter().any(|m| m.id == "gpt-4o-mini-tts" || m.id == "tts-1-hd"));
+
+        let updated_settings = store
+            .update_settings(SettingsPatch {
+                openai_tts_model: Some(String::new()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated_settings.openai_tts_model, "");
+
+        let updated_def = store
+            .upsert_route_group(RouteGroupInput {
+                slug: "default".into(),
+                name: "默认路由组".into(),
+                description: String::new(),
+                strategy: "priority".into(),
+                fallback_enabled: true,
+                members: vec![RouteGroupMember {
+                    protocol: "openai".into(),
+                    tts_model: String::new(),
+                    stt_model: "gpt-transcribe".into(),
+                    voice: "coral".into(),
+                    instructions: String::new(),
+                    enabled: true,
+                }],
+                enabled: true,
+            })
+            .unwrap();
+        let oai_member = updated_def
+            .members
+            .iter()
+            .find(|m| m.protocol == "openai")
+            .unwrap();
+        assert_eq!(oai_member.tts_model, "");
+        assert_eq!(store.runtime_config().openai_tts_model, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

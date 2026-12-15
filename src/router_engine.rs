@@ -59,9 +59,8 @@ fn is_explicit_openai_model(model: Option<&str>) -> bool {
     };
     let lower = m.to_ascii_lowercase();
     lower.starts_with("openai/")
-        || lower == "tts-1-hd"
         || lower.starts_with("gpt-transcribe")
-        || (lower.starts_with("gpt-4o") && (lower.contains("tts") || lower.contains("transcribe")))
+        || (lower.starts_with("gpt-4o") && lower.contains("transcribe"))
 }
 
 fn is_explicit_gemini_model(model: Option<&str>) -> bool {
@@ -83,7 +82,7 @@ fn is_generic_or_group_model(requested_model: Option<&str>, group_slug: &str) ->
     let Some(raw) = requested_model.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    if raw.eq_ignore_ascii_case("tts-1") || raw.eq_ignore_ascii_case("whisper-1") {
+    if crate::canonical::is_deprecated_openai_tts_model(raw) || raw.eq_ignore_ascii_case("whisper-1") {
         return true;
     }
     let raw_stripped = strip_group_prefix_loose(raw);
@@ -368,13 +367,16 @@ fn candidates_for_step(
 ) -> Option<Vec<ChannelRecord>> {
     if let Some(cid) = force_channel_id {
         if let Some(ch) = store.get_channel_by_id(cid) {
-            if ch.enabled && !ch.api_key.trim().is_empty() {
+            if ch.enabled
+                && !ch.api_key.trim().is_empty()
+                && crate::store::capabilities_include(&ch.capabilities, capability)
+            {
                 return Some(vec![ch]);
             }
         }
-        return Some(Vec::new());
+        return None;
     }
-    if !store.has_enabled_protocol(proto) {
+    if !store.has_enabled_protocol_with_capability(proto, capability) {
         return None;
     }
     Some(store.eligible_channels(proto, capability, est_usd, month))
