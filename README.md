@@ -96,7 +96,7 @@ Filter searchable TTS, STT, and `101 WS` Realtime request logs by protocol, chan
 ```text
 OpenAI   (/v1/audio/*, /v1/models, /v1/realtime WS)  ┐                     ┌── Gemini      (AI Studio / Vertex + :streamGenerateContent)
 Gemini   (/v1beta/models/{m}:generateContent|stream) ├──▶ Canonical IR ──┼── MiniMax     (t2a_v2 sync & hex SSE + speech_to_text)
-MiniMax  (/v1/t2a_v2, /v1/speech_to_text)            │    (:8091 Bridge)   ├── OpenAI      (/v1/audio/* + /v1/realtime WS + compatible relays)
+MiniMax  (/v1/t2a_v2, /v1/speech_to_text)            │    (:8091 Bridge)   ├── OpenAI      (/v1/audio/transcriptions + /v1/realtime WS + compat relays)
 MiMo     (/v1/chat/completions audio sync/SSE & STT) ┘         ▲           └── Xiaomi MiMo (mimo-v2.5-tts SSE + mimo-v2.6-pro input_audio)
                                                                │
 operator ── HTTP LAN / Tailscale ──────────────────▶ Admin   (:8092) ──▶ SQLite WAL (channels, ledger, route_groups, model_aliases, gateway_tokens)
@@ -109,9 +109,9 @@ operator ── HTTP LAN / Tailscale ──────────────�
 3. **Explicit Provider Prefixes**:
    - `mimo-*` or `xiaomi/*` -> Xiaomi MiMo (`xiaomi/` stripped)
    - `speech-*`, `asr-*`, or `minimax*` -> MiniMax
-   - `openai/*`, `gpt-4o*tts*`, `gpt-4o*transcribe*`, `gpt-transcribe*`, `tts-1-hd`, or `gpt-realtime*` -> OpenAI pool (`openai/` stripped)
+   - `openai/*`, `gpt-4o*transcribe*`, `gpt-transcribe*`, or `gpt-realtime*` -> OpenAI pool (`openai/` stripped; `openai/*` TTS only targets channels with `tts` capability enabled for compatible relays)
    - `gemini-*` -> prioritizes Gemini pool with optional cross-protocol fallback
-4. **Default Chain** — standard placeholders (`tts-1`, `whisper-1`, or omitted model) follow the `default` route group order (`gemini -> minimax -> openai -> xiaomi_mimo` by default). Responses include `x-voice-provider` (`<protocol>:<channel>`).
+4. **Default Chain** — inbound OpenAI TTS compatibility placeholders (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts` including snapshots), `whisper-1`, or omitted `model` follow the `default` route group order (`gemini -> minimax -> openai -> xiaomi_mimo` by default). Official OpenAI channels default to `stt` capability only (while keeping `/v1/realtime` active), so TTS routes to Gemini / MiniMax / Xiaomi MiMo automatically. Responses include `x-voice-provider` (`<protocol>:<channel>`).
 
 ---
 
@@ -205,7 +205,7 @@ Authentication on `:8091` accepts `Authorization: Bearer <key>`, `x-goog-api-key
 | `OPENAI_KEYS`           | (first-boot seed)                           | Comma-separated `name:limit_usd:api_key` OpenAI-compatible key pool    |
 | `OPENAI_API_KEY`        | (fallback single key)                       | Optional single OpenAI key seeded when pool is empty                   |
 | `OPENAI_API_BASE`       | `https://api.openai.com/v1`                 | Default OpenAI / compatible relay base URL                             |
-| `OPENAI_TTS_MODEL`      | `gpt-4o-mini-tts`                           | Default OpenAI TTS model                                               |
+| `OPENAI_TTS_MODEL`      | `(empty — retired)`                         | Optional custom TTS model for OpenAI-compatible relays only            |
 | `OPENAI_STT_MODEL`      | `gpt-transcribe`                            | Default OpenAI STT model                                               |
 | `OPENAI_TTS_VOICE`      | `coral`                                     | Default OpenAI voice                                                   |
 | `MINIMAX_API_KEY`       | (first-boot seed)                           | MiniMax platform API key                                               |

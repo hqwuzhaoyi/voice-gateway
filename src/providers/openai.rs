@@ -30,6 +30,11 @@ pub async fn synthesize_sync(
     requested_voice: Option<&str>,
     req: &CanonicalTtsRequest,
 ) -> Result<(CanonicalTtsResponse, UsageCharge), ProviderError> {
+    if model.trim().is_empty() {
+        return Err(ProviderError::Upstream(
+            "openai TTS model is not configured (legacy OpenAI TTS models are deprecated; configure a custom openai_tts_model or pass openai/<model> for compatible relays)".into(),
+        ));
+    }
     let base = effective_base(ch, cfg);
     let voice_name =
         openai_upstream::resolve_openai_voice(requested_voice, effective_default_voice(ch, cfg));
@@ -157,6 +162,15 @@ pub async fn synthesize_stream(
     let base = effective_base(ch, cfg);
     let voice_name =
         openai_upstream::resolve_openai_voice(requested_voice, effective_default_voice(ch, cfg));
+    if model.trim().is_empty() {
+        let _ = tx
+            .send(TtsStreamEvent::Error {
+                is_quota: false,
+                message: "openai TTS model is not configured (legacy OpenAI TTS models are deprecated; configure a custom openai_tts_model or pass openai/<model> for compatible relays)".into(),
+            })
+            .await;
+        return (String::new(), voice_name);
+    }
     let url = format!("{}/audio/speech", openai_upstream::normalize_openai_base(base));
 
     let mut body = json!({

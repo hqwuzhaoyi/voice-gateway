@@ -81,6 +81,7 @@ import {
   formatTs,
   formatUsd,
   getProviderMeta,
+  isDeprecatedOpenAiTtsModel,
 } from "../types";
 
 export interface RoutingViewProps {
@@ -140,9 +141,11 @@ function getFallbackDefaults(
   summary?: ProviderSummaryItem,
 ): { tts: string; stt: string; voice: string } {
   const meta = PROVIDER_META[proto];
+  const sanitizeTts = (raw: string | undefined) =>
+    proto === "openai" && isDeprecatedOpenAiTtsModel(raw) ? "" : (raw ?? "");
   if (summary) {
     return {
-      tts: summary.tts_model || meta.defaultTts,
+      tts: sanitizeTts(summary.tts_model) || meta.defaultTts,
       stt: summary.stt_model || meta.defaultStt,
       voice: summary.default_voice || meta.defaultVoice,
     };
@@ -157,7 +160,7 @@ function getFallbackDefaults(
         };
       case "openai":
         return {
-          tts: settings.openai_tts_model || meta.defaultTts,
+          tts: sanitizeTts(settings.openai_tts_model) || meta.defaultTts,
           stt: settings.openai_stt_model || meta.defaultStt,
           voice: settings.openai_default_voice || meta.defaultVoice,
         };
@@ -240,10 +243,14 @@ function normalizeDraftMembers(
   return orderedProtos.map((proto) => {
     const found = existingMap.get(proto);
     const defs = getFallbackDefaults(proto, settings, summaryMap.get(proto));
+    const rawTts =
+      proto === "openai" && isDeprecatedOpenAiTtsModel(found?.tts_model)
+        ? ""
+        : (found?.tts_model ?? "");
     return {
       id: proto,
       protocol: proto,
-      tts_model: found?.tts_model || defs.tts,
+      tts_model: rawTts || defs.tts,
       stt_model: found?.stt_model || defs.stt,
       voice: found?.voice ?? (enableAllByDefault ? defs.voice : ""),
       instructions: found?.instructions ?? "",
@@ -270,6 +277,7 @@ function getProtocolModelOptions(
   if (fromSummary.length > 0) return fromSummary;
   const defs = getFallbackDefaults(proto, settings, summary);
   const id = kind === "tts" ? defs.tts : defs.stt;
+  if (!id) return [];
   return [{ value: id, label: id, note: defaultNote }];
 }
 
@@ -804,7 +812,7 @@ export function RoutingView({
     const nextProto = nextStr as ProtocolKind;
     setAliasProtocol(nextProto);
     const defs = getFallbackDefaults(nextProto, settings, summaryMap.get(nextProto));
-    setAliasTargetModel(defs.tts);
+    setAliasTargetModel(defs.tts || defs.stt);
   };
 
   const handleUpsertAlias = async (e: FormEvent) => {
@@ -1038,8 +1046,8 @@ export function RoutingView({
                         {displayGroupDesc ||
                           (group.is_default
                             ? tr(
-                                "客户端传标准 tts-1 / whisper-1 时命中此默认链；编辑此处即直接修改全局协议默认参数与回退",
-                                "Standard tts-1 / whisper-1 requests match this default chain; edit here to configure global defaults & fallback",
+                                "客户端传 tts-1 / tts-1-hd / gpt-4o-mini-tts / whisper-1 时命中此默认链；编辑此处即直接修改全局协议默认参数与回退",
+                                "Standard tts-1 / tts-1-hd / gpt-4o-mini-tts / whisper-1 requests match this default chain; edit here to configure global defaults & fallback",
                               )
                             : tr(
                                 `客户端传 model="${group.slug}" 或 "${group.slug.startsWith("group/") ? group.slug.slice(6) : `group/${group.slug}`}" 时命中此路由组`,
@@ -1146,8 +1154,12 @@ export function RoutingView({
                               limit > 0 ? Math.min(100, Math.max(0, (spent / limit) * 100)) : 0;
                             const activeCh = summary?.active_channels ?? 0;
                             const totalCh = summary?.total_channels ?? 0;
-                            const ttsVal =
+                            const rawTtsVal =
                               member.tts_model || summary?.tts_model || meta.defaultTts;
+                            const ttsVal =
+                              member.protocol === "openai" && isDeprecatedOpenAiTtsModel(rawTtsVal)
+                                ? ""
+                                : rawTtsVal;
                             const sttVal =
                               member.stt_model || summary?.stt_model || meta.defaultStt;
                             const voiceVal = member.voice || tr("默认", "Default");
@@ -1188,9 +1200,15 @@ export function RoutingView({
                                     </span>
                                   ) : null}
                                   <div className="flex flex-wrap items-center gap-1">
-                                    <span className="mono text-[11px] px-1.5 py-0.5 rounded-[5px] border border-border bg-card text-foreground">
-                                      TTS {ttsVal}
-                                    </span>
+                                    {ttsVal ? (
+                                      <span className="mono text-[11px] px-1.5 py-0.5 rounded-[5px] border border-border bg-card text-foreground">
+                                        TTS {ttsVal}
+                                      </span>
+                                    ) : member.protocol === "openai" ? (
+                                      <span className="text-[11px] px-1.5 py-0.5 rounded-[5px] border border-border bg-muted/50 text-muted-foreground">
+                                        {tr("TTS 已下线（仅 STT/Realtime）", "TTS Retired (STT/Realtime)")}
+                                      </span>
+                                    ) : null}
                                     <span className="mono text-[11px] px-1.5 py-0.5 rounded-[5px] border border-border bg-card text-muted-foreground">
                                       STT {sttVal}
                                     </span>
@@ -2004,7 +2022,13 @@ export function RoutingView({
                                     label={tr("TTS 模型", "TTS Model")}
                                     value={member.tts_model}
                                     options={ttsOptions}
-                                    placeholder={meta.defaultTts}
+                                    placeholder={
+                                      member.protocol === "openai"
+                                        ? tr("留空（仅 STT + Realtime）", "Empty (STT + Realtime only)")
+                                        : meta.defaultTts
+                                    }
+                                    allowEmptyDefault={member.protocol === "openai"}
+                                    emptyLabel={tr("未配置（仅 STT + Realtime）", "None (STT + Realtime only)")}
                                     open={openSelectKey === `${member.protocol}-tts`}
                                     onOpenChange={(open) =>
                                       setOpenSelectKey(open ? `${member.protocol}-tts` : null)

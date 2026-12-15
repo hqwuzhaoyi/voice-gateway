@@ -41,6 +41,7 @@ import {
   type ProtocolKind,
   formatUsd,
   getProviderMeta,
+  isDeprecatedOpenAiTtsModel,
 } from "./types";
 
 export const VOICE_GENDER_LABELS: Record<string, string> = {
@@ -104,20 +105,6 @@ const FALLBACK_MODELS: Record<ProtocolKind, ProviderModelSpec[]> = {
     },
   ],
   openai: [
-    {
-      id: "gpt-4o-mini-tts",
-      kind: "tts",
-      capabilities: ["tts", "sse"],
-      is_default: true,
-      note: "支持 instructions 语气指令与 SSE 流式",
-    },
-    {
-      id: "tts-1-hd",
-      kind: "tts",
-      capabilities: ["tts", "sse"],
-      is_default: false,
-      note: "OpenAI 高清语音合成",
-    },
     {
       id: "gpt-transcribe",
       kind: "stt",
@@ -259,15 +246,21 @@ export function getProviderCatalogModels(
   }
   const defaults = getProviderDefaultModels(protocol, settings);
   const base = FALLBACK_MODELS[protocol];
+  const effectiveTtsDefault =
+    protocol === "openai" && isDeprecatedOpenAiTtsModel(defaults.ttsModel)
+      ? ""
+      : defaults.ttsModel;
   const mapped = base.map((m) => ({
     ...m,
     is_default:
-      (m.kind === "tts" && m.id === defaults.ttsModel) ||
-      (m.kind === "stt" && m.id === defaults.sttModel),
+      m.kind === "realtime"
+        ? m.is_default
+        : (m.kind === "tts" && m.id === effectiveTtsDefault) ||
+          (m.kind === "stt" && m.id === defaults.sttModel),
   }));
-  if (defaults.ttsModel && !mapped.some((m) => m.id === defaults.ttsModel)) {
+  if (effectiveTtsDefault && !mapped.some((m) => m.id === effectiveTtsDefault)) {
     mapped.unshift({
-      id: defaults.ttsModel,
+      id: effectiveTtsDefault,
       kind: "tts",
       capabilities: ["tts"],
       is_default: true,
@@ -393,10 +386,26 @@ export function ProviderSandbox({
     [channels, protocol],
   );
 
+  const openaiHasTtsChannel = useMemo(() => {
+    if (protocol !== "openai") return true;
+    return enabledChannels.some((c) => {
+      const parts = c.capabilities
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      return parts.length === 0 || parts.includes("tts");
+    });
+  }, [protocol, enabledChannels]);
+
+  const fallbackTtsDefault =
+    protocol === "openai" && isDeprecatedOpenAiTtsModel(defaults.ttsModel)
+      ? ""
+      : defaults.ttsModel;
+
   const defaultTtsId =
     ttsModels.find((m) => m.is_default)?.id ??
     ttsModels[0]?.id ??
-    defaults.ttsModel ??
+    fallbackTtsDefault ??
     meta.defaultTts;
 
   const defaultRealtimeId =
@@ -410,7 +419,9 @@ export function ProviderSandbox({
     defaults.defaultVoice ??
     meta.defaultVoice;
 
-  const [ttsMode, setTtsMode] = useState<"http" | "realtime">("http");
+  const [ttsMode, setTtsMode] = useState<"http" | "realtime">(
+    protocol === "openai" ? "realtime" : "http",
+  );
   const [sampleText, setSampleText] = useState(
     lang === "en" ? DEFAULT_SAMPLE_EN : DEFAULT_SAMPLE_ZH,
   );
@@ -456,7 +467,7 @@ export function ProviderSandbox({
   }, [lang]);
 
   useEffect(() => {
-    if (!ttsModels.some((m) => m.id === selectedModel)) {
+    if (ttsModels.length > 0 && !ttsModels.some((m) => m.id === selectedModel)) {
       setSelectedModel(defaultTtsId);
     }
   }, [ttsModels, selectedModel, defaultTtsId]);
@@ -873,47 +884,81 @@ export function ProviderSandbox({
       </div>
 
       {supportsRealtime ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-border bg-background px-2.5 py-2">
-          <div className="inline-flex items-center rounded-[7px] bg-muted p-0.5">
-            <button
-              type="button"
-              onClick={() => {
-                stopRealtimeStream();
-                setRtState("idle");
-                setTtsMode("http");
-              }}
-              className={
-                ttsMode === "http"
-                  ? "rounded-[5px] bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-sm"
-                  : "rounded-[5px] px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
-              }
-            >
-              HTTP Speech (/v1/audio/speech)
-            </button>
-            <button
-              type="button"
-              onClick={() => setTtsMode("realtime")}
-              className={
-                ttsMode === "realtime"
-                  ? "rounded-[5px] bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-sm inline-flex items-center gap-1.5"
-                  : "rounded-[5px] px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground inline-flex items-center gap-1.5"
-              }
-            >
-              <Radio className="h-3 w-3" />
-              Realtime WS (/v1/realtime)
-            </button>
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-border bg-background px-2.5 py-2">
+            <div className="inline-flex items-center rounded-[7px] bg-muted p-0.5">
+              <button
+                type="button"
+                onClick={() => setTtsMode("realtime")}
+                className={
+                  ttsMode === "realtime"
+                    ? "rounded-[5px] bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-sm inline-flex items-center gap-1.5"
+                    : "rounded-[5px] px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground inline-flex items-center gap-1.5"
+                }
+              >
+                <Radio className="h-3 w-3" />
+                Realtime WS (/v1/realtime)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  stopRealtimeStream();
+                  setRtState("idle");
+                  setTtsMode("http");
+                }}
+                className={
+                  ttsMode === "http"
+                    ? "rounded-[5px] bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-sm"
+                    : "rounded-[5px] px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+                }
+              >
+                {protocol === "openai"
+                  ? tr("HTTP Speech (兼容中转站)", "HTTP Speech (Compat Relay)")
+                  : "HTTP Speech (/v1/audio/speech)"}
+              </button>
+            </div>
+            <span className="text-[11px] text-muted-foreground">
+              {ttsMode === "realtime"
+                ? tr(
+                    "WebSocket 全双工流式合成 · 边收 PCM16 分片边播 · 结束后可重放 WAV 或回环 STT",
+                    "Full-duplex WebSocket streaming · plays PCM16 chunks live · replay WAV or run STT after",
+                  )
+                : protocol === "openai"
+                  ? tr(
+                      "OpenAI 官方传统 TTS 已下线，仅适用于第三方兼容中转站",
+                      "Official OpenAI legacy TTS is retired; HTTP mode is for compatible relays only",
+                    )
+                  : tr(
+                      "标准 REST 语音合成 · 支持 mp3 / wav / opus 与跨通道回退",
+                      "Standard REST TTS · supports mp3 / wav / opus with cross-channel fallback",
+                    )}
+            </span>
           </div>
-          <span className="text-[11px] text-muted-foreground">
-            {ttsMode === "realtime"
-              ? tr(
-                  "WebSocket 全双工流式合成 · 边收 PCM16 分片边播 · 结束后可重放 WAV 或回环 STT",
-                  "Full-duplex WebSocket streaming · plays PCM16 chunks live · replay WAV or run STT after",
-                )
-              : tr(
-                  "标准 REST 语音合成 · 支持 mp3 / wav / opus 与跨通道回退",
-                  "Standard REST TTS · supports mp3 / wav / opus with cross-channel fallback",
-                )}
-          </span>
+
+          {protocol === "openai" && ttsMode === "http" ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--status-warn-bd)] bg-[var(--status-warn-bg)] px-3 py-2 text-xs text-[var(--status-warn-fg)]">
+              <span>
+                {openaiHasTtsChannel
+                  ? tr(
+                      "OpenAI 官方传统 /v1/audio/speech（tts-1 / tts-1-hd / gpt-4o-mini-tts）已下线，此处仅适用于配置了 TTS 能力的兼容中转站。",
+                      "Official OpenAI legacy /v1/audio/speech models are retired; HTTP mode only targets TTS-enabled compatible relays.",
+                    )
+                  : tr(
+                      "OpenAI 官方传统 TTS 已下线，当前 OpenAI 通道未启用 TTS 能力，请使用 Realtime WS (/v1/realtime)（仅兼容中转站需在通道中勾选 TTS）。",
+                      "Official OpenAI legacy TTS is retired and no active OpenAI channel has TTS enabled. Use Realtime WS (/v1/realtime), or enable TTS on a compatible relay channel.",
+                    )}
+              </span>
+              {!openaiHasTtsChannel ? (
+                <button
+                  type="button"
+                  onClick={() => setTtsMode("realtime")}
+                  className="shrink-0 rounded-[6px] border border-current/25 px-2 py-0.5 text-[11px] font-medium hover:bg-background/40 cursor-pointer"
+                >
+                  {tr("切回 Realtime WS", "Use Realtime WS")}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -974,6 +1019,21 @@ export function ProviderSandbox({
                   ))}
                 </SelectContent>
               </Select>
+            </div>
+          ) : protocol === "openai" && modelOptions.length === 0 ? (
+            <div className="space-y-1">
+              <div className="text-xs font-medium text-muted-foreground">
+                {tr("中转站 TTS 模型", "Relay TTS Model")}
+              </div>
+              <Input
+                value={selectedModel}
+                onChange={setSelectedModel}
+                placeholder={tr("中转站自定义模型名，如 openai/...", "Custom relay model ID")}
+                classNames={{
+                  field: "h-8 rounded-[8px] px-2.5 border-border bg-background",
+                  input: "text-xs mono",
+                }}
+              />
             </div>
           ) : (
             <div className="space-y-1">
@@ -1114,7 +1174,10 @@ export function ProviderSandbox({
               type="button"
               size="sm"
               state={ttsState}
-              disabled={!sampleText.trim()}
+              disabled={
+                !sampleText.trim() ||
+                (protocol === "openai" && (!openaiHasTtsChannel || !selectedModel.trim()))
+              }
               sound={false}
               icon={<Volume2 className="h-3.5 w-3.5" />}
               loadingText={tr("合成中…", "Synthesizing…")}

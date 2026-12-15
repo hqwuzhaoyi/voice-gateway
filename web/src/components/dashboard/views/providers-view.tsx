@@ -300,7 +300,7 @@ export function ProvidersView({
     setFormName("");
     setFormSecret("");
     setFormApiBase(baseDrafts[proto] || meta.defaultBase);
-    setFormCapTts(true);
+    setFormCapTts(proto !== "openai");
     setFormCapStt(true);
     setFormLimit(proto === "gemini" || proto === "openai" ? "20" : "0");
     setFormEnabled(true);
@@ -335,6 +335,8 @@ export function ProvidersView({
     setFormProtocol(nextProto);
     if (editingId === null) {
       applyProtocolDefaults(nextProto, prevProto);
+      setFormCapTts(nextProto !== "openai");
+      setFormCapStt(true);
     }
   };
 
@@ -922,8 +924,8 @@ export function ProvidersView({
                 {proto === "openai" ? (
                   <span className="mono text-[11px] px-1.5 py-0.5 rounded border border-border bg-background text-muted-foreground">
                     {tr(
-                      "支持 /v1/realtime WebSocket 代理与断线前通道容灾",
-                      "Supports /v1/realtime WebSocket proxy & pre-audio channel failover",
+                      "STT (gpt-transcribe) + /v1/realtime WS · 断线前通道容灾",
+                      "STT (gpt-transcribe) + /v1/realtime WS · Pre-upgrade failover",
                     )}
                   </span>
                 ) : null}
@@ -1350,7 +1352,7 @@ export function ProvidersView({
 
                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/70 text-[11px] text-muted-foreground">
                     <span className="mono tabular truncate">
-                      {tr(`${stats.requests} 次`, `${stats.requests} reqs`)} · {hostBadge || meta.defaultTts}
+                      {tr(`${stats.requests} 次`, `${stats.requests} reqs`)} · {hostBadge || meta.defaultTts || meta.defaultStt}
                     </span>
                     <button
                       type="button"
@@ -1537,6 +1539,14 @@ export function ProvidersView({
                   {tr("STT 语音识别", "STT Transcription")}
                 </label>
               </div>
+              {formProtocol === "openai" ? (
+                <p className="text-[11px] text-muted-foreground">
+                  {tr(
+                    "官方 OpenAI 仅需勾选 STT（/v1/realtime 自动可用）；仅第三方兼容中转站需开启 TTS",
+                    "Official OpenAI only needs STT (/v1/realtime works automatically); enable TTS only for compatible relays",
+                  )}
+                </p>
+              ) : null}
             </div>
 
             <Input

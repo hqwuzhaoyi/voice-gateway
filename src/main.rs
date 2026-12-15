@@ -112,8 +112,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "https://api.openai.com/v1".to_string())
         .trim_end_matches('/')
         .to_string();
-    let openai_tts_model =
-        std::env::var("OPENAI_TTS_MODEL").unwrap_or_else(|_| "gpt-4o-mini-tts".to_string());
+    let openai_tts_model = env_non_empty("OPENAI_TTS_MODEL").unwrap_or_default();
     let openai_stt_model =
         std::env::var("OPENAI_STT_MODEL").unwrap_or_else(|_| "gpt-transcribe".to_string());
     let openai_default_voice =
@@ -400,9 +399,7 @@ pub(crate) fn build_gateway_models_catalog(store: &Store) -> Vec<Value> {
 
     let mut entries = vec![
         entry("tts-1", "voice-gateway", "voice-gateway", &["tts", "sse"], "标准通用 TTS（按优先级链路路由）"),
-        entry("tts-1-hd", "openai", "openai", &["tts", "sse"], "OpenAI HD TTS"),
         entry("whisper-1", "voice-gateway", "voice-gateway", &["stt"], "标准通用 STT（按优先级链路路由）"),
-        entry("gpt-4o-mini-tts", "openai", "openai", &["tts", "sse"], "支持 instructions 语气指令与 SSE"),
         entry("gpt-transcribe", "openai", "openai", &["stt"], "OpenAI 语音转写"),
         entry("gpt-4o-mini-transcribe", "openai", "openai", &["stt"], "OpenAI 轻量语音转写"),
         entry("gpt-4o-transcribe", "openai", "openai", &["stt"], "OpenAI 高精度语音转写"),
@@ -410,7 +407,6 @@ pub(crate) fn build_gateway_models_catalog(store: &Store) -> Vec<Value> {
         entry("gpt-realtime", "openai", "openai", &["realtime", "ws", "tts", "stt"], "OpenAI Realtime 全双工实时语音模型"),
         entry(&cfg.gemini_tts_model, "google", "gemini", &["tts", "sse"], "Gemini 默认语音合成"),
         entry(&cfg.gemini_stt_model, "google", "gemini", &["stt"], "Gemini 默认语音理解"),
-        entry(&cfg.openai_tts_model, "openai", "openai", &["tts", "sse"], "OpenAI 全局默认 TTS"),
         entry(&cfg.openai_stt_model, "openai", "openai", &["stt"], "OpenAI 全局默认 STT"),
         entry(&cfg.minimax_tts_model, "minimax", "minimax", &["tts", "sse"], "MiniMax T2A v2 合成"),
         entry(&cfg.minimax_stt_model, "minimax", "minimax", &["stt"], "MiniMax ASR 识别"),
@@ -419,6 +415,20 @@ pub(crate) fn build_gateway_models_catalog(store: &Store) -> Vec<Value> {
         entry("mimo-v2.5-tts-voicedesign", "xiaomi_mimo", "xiaomi_mimo", &["tts", "sse"], "小米 MiMo 音色风格控制"),
         entry(&cfg.xiaomi_mimo_stt_model, "xiaomi_mimo", "xiaomi_mimo", &["stt"], "小米 MiMo Multimodal STT"),
     ];
+
+    let custom_openai_tts = cfg.openai_tts_model.trim();
+    if !custom_openai_tts.is_empty()
+        && !crate::canonical::is_deprecated_openai_tts_model(custom_openai_tts)
+        && store.has_enabled_protocol_with_capability(ProtocolKind::OpenAi, "tts")
+    {
+        entries.push(entry(
+            custom_openai_tts,
+            "openai",
+            "openai",
+            &["tts", "sse"],
+            "OpenAI 兼容中转站 TTS",
+        ));
+    }
 
     for alias in aliases {
         if alias.enabled {
@@ -714,7 +724,7 @@ mod tests {
             gemini_default_voice: "Aoede".into(),
             openai_keys: Vec::new(),
             openai_api_base: "http://127.0.0.1:1".into(),
-            openai_tts_model: "gpt-4o-mini-tts".into(),
+            openai_tts_model: String::new(),
             openai_stt_model: "gpt-4o-mini-transcribe".into(),
             openai_default_voice: "coral".into(),
             xiaomi_mimo_keys: Vec::new(),
@@ -1819,7 +1829,10 @@ mod tests {
             .collect();
         assert!(ids.contains(&"tts-1"));
         assert!(ids.contains(&"whisper-1"));
-        assert!(ids.contains(&"gpt-4o-mini-tts"));
+        assert!(ids.contains(&"gpt-transcribe"));
+        assert!(ids.contains(&"gpt-realtime-2.1-mini"));
+        assert!(!ids.contains(&"tts-1-hd"));
+        assert!(!ids.contains(&"gpt-4o-mini-tts"));
         assert!(ids.contains(&"gemini-3.8-flash-tts"));
         assert!(ids.contains(&"speech-2.8-turbo"));
     }
@@ -1868,6 +1881,7 @@ mod tests {
                                 )
                                     .into_response()
                             } else {
+                                assert_eq!(body["model"], "relay-tts-v1");
                                 assert_eq!(body["voice"], "coral");
                                 (
                                     StatusCode::OK,
@@ -1920,16 +1934,32 @@ mod tests {
             .unwrap();
         state
             .store
-            .create_openai_key("oai-1", "sk-oai-1", "", 10.0, true)
+            .create_channel(crate::store::ChannelInput {
+                name: "oai-1".into(),
+                protocol: "openai".into(),
+                api_key: "sk-oai-1".into(),
+                capabilities: "tts,stt".into(),
+                monthly_limit_usd: 10.0,
+                enabled: true,
+                ..Default::default()
+            })
             .unwrap();
         state
             .store
-            .create_openai_key("oai-2", "sk-oai-2", "", 15.0, true)
+            .create_channel(crate::store::ChannelInput {
+                name: "oai-2".into(),
+                protocol: "openai".into(),
+                api_key: "sk-oai-2".into(),
+                capabilities: "tts,stt".into(),
+                monthly_limit_usd: 15.0,
+                enabled: true,
+                ..Default::default()
+            })
             .unwrap();
 
         let app = router(state.clone());
 
-        // 1. Explicit gpt-4o-mini-tts bypasses Gemini & maps Gemini voice "Aoede" -> "coral";
+        // 1. Explicit openai/relay-tts-v1 targets OpenAI compat relay & maps Gemini voice "Aoede" -> "coral";
         //    oai-1 returns insufficient_quota (marked exhausted) -> rolls over to oai-2.
         let r1 = app
             .clone()
@@ -1940,7 +1970,7 @@ mod tests {
                     .header("authorization", "Bearer bridge-key")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"model":"gpt-4o-mini-tts","voice":"Aoede","input":"hello world","response_format":"mp3"}"#,
+                        r#"{"model":"openai/relay-tts-v1","voice":"Aoede","input":"hello world","response_format":"mp3"}"#,
                     ))
                     .unwrap(),
             )
@@ -1966,7 +1996,7 @@ mod tests {
                     .header("authorization", "Bearer bridge-key")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"model":"openai/tts-1","input":"trigger-429","response_format":"mp3"}"#,
+                        r#"{"model":"openai/relay-tts-v1","input":"trigger-429","response_format":"mp3"}"#,
                     ))
                     .unwrap(),
             )
@@ -2387,14 +2417,30 @@ mod tests {
             .unwrap();
         state
             .store
-            .create_openai_key("oai-busy", "sk-rate-limited", "", 10.0, true)
+            .create_channel(crate::store::ChannelInput {
+                name: "oai-busy".into(),
+                protocol: "openai".into(),
+                api_key: "sk-rate-limited".into(),
+                capabilities: "tts,stt".into(),
+                monthly_limit_usd: 10.0,
+                enabled: true,
+                ..Default::default()
+            })
             .unwrap();
         state
             .store
-            .create_openai_key("oai-ok", "sk-ok", "", 10.0, true)
+            .create_channel(crate::store::ChannelInput {
+                name: "oai-ok".into(),
+                protocol: "openai".into(),
+                api_key: "sk-ok".into(),
+                capabilities: "tts,stt".into(),
+                monthly_limit_usd: 10.0,
+                enabled: true,
+                ..Default::default()
+            })
             .unwrap();
 
-        // Register model alias: "my-custom-alias" -> openai:gpt-4o-mini-tts
+        // Register model alias: "my-custom-alias" -> openai:relay-tts-sse
         let admin_app = admin_router(state.clone(), None);
         let login = admin_app
             .clone()
@@ -2427,7 +2473,7 @@ mod tests {
                     .header("cookie", &cookie)
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"alias":"my-custom-alias","target_protocol":"openai","target_model":"gpt-4o-mini-tts","target_voice":"coral","enabled":true}"#,
+                        r#"{"alias":"my-custom-alias","target_protocol":"openai","target_model":"relay-tts-sse","target_voice":"coral","enabled":true}"#,
                     ))
                     .unwrap(),
             )
@@ -2486,7 +2532,15 @@ mod tests {
             .unwrap();
         state
             .store
-            .create_openai_key("oai-1", "sk-oai-test", "", 10.0, true)
+            .create_channel(crate::store::ChannelInput {
+                name: "oai-1".into(),
+                protocol: "openai".into(),
+                api_key: "sk-oai-test".into(),
+                capabilities: "tts,stt".into(),
+                monthly_limit_usd: 10.0,
+                enabled: true,
+                ..Default::default()
+            })
             .unwrap();
 
         let admin_app = admin_router(state.clone(), None);
@@ -2604,7 +2658,7 @@ mod tests {
                     .header("authorization", format!("Bearer {secret}"))
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"model":"gpt-4o-mini-tts","input":"hello token usage","voice":"coral"}"#,
+                        r#"{"model":"openai/relay-tts","input":"hello token usage","voice":"coral"}"#,
                     ))
                     .unwrap(),
             )
@@ -2761,7 +2815,7 @@ mod tests {
                 protocol: "openai".into(),
                 api_key: "sk-oai-rg".into(),
                 api_base: format!("http://{addr}/v1"),
-                tts_model: "gpt-4o-mini-tts".into(),
+                tts_model: "relay-tts-default".into(),
                 stt_model: "gpt-transcribe".into(),
                 default_voice: "coral".into(),
                 capabilities: "tts,stt".into(),
@@ -2849,7 +2903,7 @@ mod tests {
                             "enabled": true,
                             "members": [{
                                 "protocol": "openai",
-                                "tts_model": "tts-1-hd",
+                                "tts_model": "relay-tts-hd",
                                 "stt_model": "gpt-4o-transcribe",
                                 "voice": "sage",
                                 "instructions": "温柔讲故事语气",
@@ -2974,11 +3028,11 @@ mod tests {
         {
             let calls = recorded_tts_bodies.lock().unwrap();
             assert_eq!(calls.len(), 2);
-            assert_eq!(calls[0]["model"], "tts-1-hd");
+            assert_eq!(calls[0]["model"], "relay-tts-hd");
             assert_eq!(calls[0]["voice"], "sage");
             assert_eq!(calls[0]["instructions"], "温柔讲故事语气");
 
-            assert_eq!(calls[1]["model"], "tts-1-hd");
+            assert_eq!(calls[1]["model"], "relay-tts-hd");
             assert_eq!(calls[1]["voice"], "alloy");
             assert_eq!(calls[1]["instructions"], "兴奋语气");
         }
@@ -3122,6 +3176,8 @@ mod tests {
                 protocol: "openai".into(),
                 api_key: "sk-oai".into(),
                 api_base: format!("http://{addr}/v1"),
+                tts_model: "relay-tts".into(),
+                capabilities: "tts,stt".into(),
                 monthly_limit_usd: 10.0,
                 enabled: true,
                 ..Default::default()
@@ -3352,5 +3408,471 @@ mod tests {
         assert_eq!(gem_after["requests"].as_u64().unwrap(), 0);
         assert!((oai_after["spent_usd"].as_f64().unwrap() - 8.0).abs() < 1e-6);
         assert_eq!(oai_after["requests"].as_u64().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_openai_tts_models_route_via_default_chain_to_active_provider() {
+        let oai_speech_calls = Arc::new(AtomicUsize::new(0));
+        let oai_calls_srv = Arc::clone(&oai_speech_calls);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = Router::new()
+            .route(
+                "/v1/audio/speech",
+                post(move || {
+                    let calls = Arc::clone(&oai_calls_srv);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "error": { "message": "model retired" } })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/t2a_v2",
+                post(|| async {
+                    Json(json!({
+                        "base_resp": { "status_code": 0, "status_msg": "success" },
+                        "data": { "audio": hex::encode(b"MM_FALLBACK_OK") }
+                    }))
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let state = test_state();
+        state
+            .store
+            .update_settings(SettingsPatch {
+                minimax_api_base: Some(format!("http://{addr}")),
+                openai_api_base: Some(format!("http://{addr}/v1")),
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "oai-official".into(),
+                protocol: "openai".into(),
+                api_key: "sk-oai-stt-only".into(),
+                capabilities: "stt".into(),
+                monthly_limit_usd: 20.0,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let app = router(state);
+        for legacy_model in [
+            "tts-1",
+            "tts-1-hd",
+            "gpt-4o-mini-tts",
+            "gpt-4o-mini-tts-2025-12-15",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/audio/speech")
+                        .header("authorization", "Bearer bridge-key")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "model": legacy_model,
+                                "voice": "coral",
+                                "input": "兼容老模型请求",
+                                "response_format": "mp3"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "model={legacy_model}");
+            assert_eq!(
+                resp.headers().get(PROVIDER_HEADER).unwrap(),
+                "minimax"
+            );
+        }
+        assert_eq!(oai_speech_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn openai_stt_only_channel_skips_tts_without_429_and_keeps_stt_and_realtime() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::Message as TungMessage;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(|| async { Json(json!({ "text": "openai stt still ok", "duration": 1.0 })) }),
+        );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_srv = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            tx.send(TungMessage::Text(
+                r#"{"type":"session.created","session":{"model":"gpt-realtime-2.1-mini"}}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = rx.next().await;
+        });
+
+        let state = test_state();
+        state
+            .store
+            .update_settings(SettingsPatch {
+                minimax_api_key: Some(String::new()),
+                openai_api_base: Some(format!("http://{addr}/v1")),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let admin_app = admin_router(state.clone(), None);
+        let login = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"password":"admin-secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Create OpenAI channel omitting `capabilities` -> defaults to `"stt"`
+        let created = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/channels")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "oai-official",
+                            "protocol": "openai",
+                            "api_key": "sk-oai-official",
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created_json: Value =
+            serde_json::from_slice(&created.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(created_json["channel"]["capabilities"], "stt");
+        let oai_id = created_json["channel"]["id"].as_i64().unwrap();
+
+        let app = router(state.clone());
+        for m in ["openai/custom-tts", "tts-1"] {
+            let r_tts = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/audio/speech")
+                        .header("authorization", "Bearer bridge-key")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "model": m, "input": "hello", "response_format": "mp3" })
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_tts.status(), StatusCode::BAD_GATEWAY);
+            assert_ne!(r_tts.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+
+        // OpenAI STT still works
+        let boundary = "BOUNDARY_OAI_STT";
+        let mut stt_body = Vec::new();
+        stt_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+                .as_bytes(),
+        );
+        stt_body.extend_from_slice(&dummy_wav_bytes());
+        stt_body.extend_from_slice(
+            format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-transcribe\r\n--{boundary}--\r\n")
+                .as_bytes(),
+        );
+        let r_stt = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/transcriptions")
+                    .header("authorization", "Bearer bridge-key")
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(stt_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_stt.status(), StatusCode::OK);
+        assert_eq!(r_stt.headers().get(PROVIDER_HEADER).unwrap(), "openai:oai-official");
+
+        // OpenAI Realtime WS still works on an `stt`-only channel
+        state
+            .store
+            .update_channel(
+                oai_id,
+                crate::store::ChannelPatch {
+                    api_base: Some(format!("http://{ws_addr}/v1")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_task = tokio::spawn(async move {
+            axum::serve(gw_listener, app).await.unwrap();
+        });
+        let mut ws_req = format!("ws://{gw_addr}/v1/realtime?model=gpt-realtime-2.1-mini")
+            .into_client_request()
+            .unwrap();
+        ws_req.headers_mut().insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer bridge-key"),
+        );
+        let (client_ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+        let (mut c_tx, mut c_rx) = client_ws.split();
+        let first = c_rx.next().await.unwrap().unwrap();
+        assert!(matches!(first, TungMessage::Text(t) if t.contains("session.created")));
+        c_tx.send(TungMessage::Close(None)).await.unwrap();
+        let _ = ws_srv.await;
+        gw_task.abort();
+    }
+
+    #[tokio::test]
+    async fn models_catalog_and_provider_summary_hide_legacy_openai_tts_and_allow_compat_relay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = Router::new().route(
+            "/v1/audio/speech",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["model"], "kokoro-relay-v1");
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "audio/mpeg")],
+                    b"RELAY_MP3".to_vec(),
+                )
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let state = test_state();
+        // Simulate legacy setting holding `gpt-4o-mini-tts`
+        state
+            .store
+            .update_settings(SettingsPatch {
+                openai_tts_model: Some("gpt-4o-mini-tts".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let admin_app = admin_router(state.clone(), None);
+        let login = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"password":"admin-secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let app = router(state.clone());
+        let v1_models = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v1_json: Value =
+            serde_json::from_slice(&v1_models.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let ids: Vec<&str> = v1_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"tts-1"));
+        assert!(ids.contains(&"gpt-transcribe"));
+        assert!(ids.contains(&"gpt-realtime-2.1-mini"));
+        assert!(!ids.contains(&"tts-1-hd"));
+        assert!(!ids.contains(&"gpt-4o-mini-tts"));
+
+        let sum_r = admin_app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/admin/providers/summary")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sum_json: Value =
+            serde_json::from_slice(&sum_r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let oai_sum = sum_json["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["protocol"] == "openai")
+            .unwrap();
+        let oai_model_ids: Vec<&str> = oai_sum["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(!oai_model_ids.contains(&"tts-1-hd"));
+        assert!(!oai_model_ids.contains(&"gpt-4o-mini-tts"));
+        assert!(oai_model_ids.contains(&"gpt-transcribe"));
+        assert!(oai_model_ids.contains(&"gpt-realtime-2.1-mini"));
+
+        // Configure TTS-enabled compatible relay with custom non-deprecated model
+        state
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "oai-relay".into(),
+                protocol: "openai".into(),
+                api_key: "sk-relay".into(),
+                api_base: format!("http://{addr}/v1"),
+                capabilities: "tts,stt".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .store
+            .update_settings(SettingsPatch {
+                openai_tts_model: Some("kokoro-relay-v1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let v1_relay = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header("authorization", "Bearer bridge-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v1_relay_json: Value =
+            serde_json::from_slice(&v1_relay.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let relay_ids: Vec<&str> = v1_relay_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(relay_ids.contains(&"kokoro-relay-v1"));
+
+        let sum_relay = admin_app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/admin/providers/summary")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sum_relay_json: Value =
+            serde_json::from_slice(&sum_relay.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let oai_relay_sum = sum_relay_json["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["protocol"] == "openai")
+            .unwrap();
+        assert!(oai_relay_sum["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "kokoro-relay-v1"));
+
+        let speech_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/speech")
+                    .header("authorization", "Bearer bridge-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"openai/kokoro-relay-v1","input":"hi relay","voice":"coral"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(speech_resp.status(), StatusCode::OK);
+        assert_eq!(speech_resp.headers().get(PROVIDER_HEADER).unwrap(), "openai:oai-relay");
     }
 }

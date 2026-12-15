@@ -96,7 +96,7 @@
 ```text
 OpenAI   (/v1/audio/*, /v1/models, /v1/realtime WS)  ┐                     ┌── Gemini      (AI Studio / Vertex + :streamGenerateContent)
 Gemini   (/v1beta/models/{m}:generateContent|stream) ├──▶ Canonical IR ──┼── MiniMax     (t2a_v2 同步 & hex SSE + speech_to_text)
-MiniMax  (/v1/t2a_v2, /v1/speech_to_text)            │    (:8091 Bridge)   ├── OpenAI      (/v1/audio/* + /v1/realtime WS + 兼容中转站)
+MiniMax  (/v1/t2a_v2, /v1/speech_to_text)            │    (:8091 Bridge)   ├── OpenAI      (/v1/audio/transcriptions + /v1/realtime WS + 兼容中转站)
 MiMo     (/v1/chat/completions audio 同步/SSE & STT) ┘         ▲           └── 小米 MiMo   (mimo-v2.5-tts SSE + mimo-v2.6-pro input_audio)
                                                                │
 operator ── HTTP LAN / Tailscale ──────────────────▶ Admin   (:8092) ──▶ SQLite WAL (channels, ledger, route_groups, model_aliases, gateway_tokens)
@@ -109,9 +109,9 @@ operator ── HTTP LAN / Tailscale ──────────────�
 3. **显式协议前缀**：
    - `mimo-*` 或 `xiaomi/*` -> 小米 MiMo（自动剥离 `xiaomi/`）
    - `speech-*`、`asr-*` 或 `minimax*` -> MiniMax
-   - `openai/*`、`gpt-4o*tts*`、`gpt-4o*transcribe*`、`gpt-transcribe*`、`tts-1-hd` 或 `gpt-realtime*` -> OpenAI 池（自动剥离 `openai/`）
+   - `openai/*`、`gpt-4o*transcribe*`、`gpt-transcribe*` 或 `gpt-realtime*` -> OpenAI 池（自动剥离 `openai/`；`openai/*` TTS 仅命中开启了 `tts` 能力的兼容中转站通道）
    - `gemini-*` -> 优先走 Gemini 池（开启回退时可跨协议兜底）
-4. **默认路由链**——通用占位符（`tts-1`、`whisper-1` 或省略 `model`）按 `default` 路由组顺序依次尝试（默认 `gemini -> minimax -> openai -> xiaomi_mimo`），响应头 `x-voice-provider` 会返回实际命中的 `<protocol>:<channel>`。
+4. **默认路由链**——入站兼容占位符（`tts-1`、`tts-1-hd`、`gpt-4o-mini-tts` 含日期快照）、`whisper-1` 或省略 `model` 按 `default` 路由组顺序依次尝试（默认 `gemini -> minimax -> openai -> xiaomi_mimo`）。官方 OpenAI 通道默认仅启用 `stt` 能力（保留 `/v1/realtime` 实时语音），TTS 会自动调度至 Gemini / MiniMax / 小米 MiMo；响应头 `x-voice-provider` 会返回实际命中的 `<protocol>:<channel>`。
 
 ---
 
@@ -205,7 +205,7 @@ curl -sS -X POST http://127.0.0.1:8091/v1/audio/transcriptions \
 | `OPENAI_KEYS`           | （首次初始化导入）                          | 逗号分隔 `name:limit_usd:api_key` OpenAI / 兼容中转池              |
 | `OPENAI_API_KEY`        | （单 Key 兜底）                             | 当 `OPENAI_KEYS` 为空时的单 Key 种子                               |
 | `OPENAI_API_BASE`       | `https://api.openai.com/v1`                 | OpenAI / 兼容中转默认 Base URL                                     |
-| `OPENAI_TTS_MODEL`      | `gpt-4o-mini-tts`                           | OpenAI 默认 TTS 模型                                               |
+| `OPENAI_TTS_MODEL`      | `（空，已下线）`                            | 可选；仅第三方 OpenAI 兼容中转站需配置自定义 TTS 模型                  |
 | `OPENAI_STT_MODEL`      | `gpt-transcribe`                            | OpenAI 默认 STT 模型                                               |
 | `OPENAI_TTS_VOICE`      | `coral`                                     | OpenAI 默认音色                                                    |
 | `MINIMAX_API_KEY`       | （首次初始化导入）                          | MiniMax 平台 API Key                                               |

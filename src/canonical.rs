@@ -49,9 +49,16 @@ impl ProtocolKind {
     pub const fn default_tts_model(self) -> &'static str {
         match self {
             ProtocolKind::Gemini => "gemini-3.8-flash-tts",
-            ProtocolKind::OpenAi => "gpt-4o-mini-tts",
+            ProtocolKind::OpenAi => "",
             ProtocolKind::MiniMax => "speech-2.8-turbo",
             ProtocolKind::XiaomiMimo => "mimo-v2.5-tts",
+        }
+    }
+
+    pub const fn default_capabilities(self) -> &'static str {
+        match self {
+            ProtocolKind::OpenAi => "stt",
+            ProtocolKind::Gemini | ProtocolKind::MiniMax | ProtocolKind::XiaomiMimo => "tts,stt",
         }
     }
 
@@ -78,6 +85,15 @@ impl fmt::Display for ProtocolKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Legacy OpenAI `/v1/audio/speech` TTS models scheduled for retirement on 2027-01-06.
+pub fn is_deprecated_openai_tts_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower == "tts-1"
+        || lower == "tts-1-hd"
+        || lower == "gpt-4o-mini-tts"
+        || lower.starts_with("gpt-4o-mini-tts-")
 }
 
 /// Normalize client-supplied audio format names (`pcm16` -> `pcm`, etc.).

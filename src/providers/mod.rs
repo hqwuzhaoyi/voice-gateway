@@ -116,10 +116,8 @@ pub fn select_model_for_protocol(
         ProtocolKind::OpenAi => {
             if lower.starts_with("openai/") {
                 raw[7..].trim().to_string()
-            } else if lower == "tts-1-hd"
-                || lower.starts_with("gpt-transcribe")
-                || (lower.starts_with("gpt-4o")
-                    && (lower.contains("tts") || lower.contains("transcribe")))
+            } else if lower.starts_with("gpt-transcribe")
+                || (lower.starts_with("gpt-4o") && lower.contains("transcribe"))
             {
                 raw.to_string()
             } else {
