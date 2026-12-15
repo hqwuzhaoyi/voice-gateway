@@ -114,7 +114,7 @@ operator ── Localhost / LAN / Tailscale ───────────▶
 
 | 供应商 / 协议方言       | 入站端点                                                                                          | 上游端点                                                  | 支持能力                           | 默认模型与音色                                                           |
 | ----------------------- | ------------------------------------------------------------------------------------------------- | --------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------ |
-| **OpenAI 及兼容中转**   | `/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/realtime`、`/v1/models` | `/v1/audio/transcriptions`、`/v1/realtime`（兼容中转支持 `/v1/audio/speech`） | STT、Realtime WS（+ 兼容中转 TTS） | `gpt-transcribe` / `gpt-realtime-2.1-mini` / `coral`（官方 TTS 已下线，兼容中转可选配） |
+| **OpenAI 及兼容中转**   | `/v1/audio/speech`、`/v1/audio/voices`、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/realtime`、`/v1/models` | `/v1/audio/transcriptions`、`/v1/realtime`（兼容中转支持 `/v1/audio/speech`） | STT、Realtime WS（+ 兼容中转 TTS） | `gpt-transcribe` / `gpt-realtime-2.1-mini` / `coral`（官方 TTS 已下线，兼容中转可选配） |
 | **Google Gemini**       | `/v1beta/models/{model}:generateContent`、`:streamGenerateContent`                                | Gemini REST + SSE（`x-goog-api-key`）                     | TTS（同步 + SSE）、STT（inline 音频） | `gemini-3.8-flash-tts` / `gemini-3.8-flash` / `Aoede`                    |
 | **MiniMax**             | `/v1/t2a_v2`、`/v1/speech_to_text`                                                                | `/v1/t2a_v2`（同步 + hex SSE）、`/v1/speech_to_text`      | TTS（同步 + SSE）、STT             | `speech-2.8-turbo` / `asr-1.0` / `female-shaonv`                         |
 | **小米 MiMo**           | `/v1/chat/completions`（`audio` 与 `input_audio`）                                                | `/v1/chat/completions`（音频同步/SSE 与多模态 STT）       | TTS（同步 + SSE）、STT             | `mimo-v2.5-tts` / `mimo-v2.6-pro` / `冰糖`                               |
@@ -233,6 +233,7 @@ curl -sS -X POST http://127.0.0.1:8091/v1/audio/transcriptions \
 - **语音网关（宿主机 `:8091` / 容器 `:8090`）**
   - `GET /` — 服务基本信息与支持的协议/路由顺序
   - `POST /v1/audio/speech` — OpenAI 同步（`mp3` / `wav` / `flac` / `pcm` / `pcm16` / `opus`）与 SSE 流式（`stream_format: "sse"`）
+  - `GET /v1/audio/voices`、`GET /v1/audio/speech/voices` — 音色发现端点（返回 `{"voices": [...]}`），按活跃 TTS 路由顺序汇总可用音色，支持可选 `?provider=` / `?model=` 筛选（需鉴权）
   - `POST /v1/audio/transcriptions`、`POST /v1/audio/translations` — OpenAI 语音识别与翻译（`json`、`verbose_json`）
   - `GET /v1/realtime` — OpenAI Realtime WebSocket 代理（支持 `?model=...` 或 `?intent=transcription`，以及 `101` 握手前多通道容灾切换与日志追踪）
   - `POST /v1beta/models/{model}:generateContent` & `:streamGenerateContent` — Gemini 原生入站

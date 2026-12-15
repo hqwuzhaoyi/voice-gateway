@@ -1,5 +1,5 @@
 //! Four inbound HTTP + SSE protocols exposed on `:8091`:
-//! 1. OpenAI Audio (`POST /v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `GET /v1/models`)
+//! 1. OpenAI Audio (`POST /v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `GET /v1/models`, `GET /v1/audio/voices`, `GET /v1/audio/speech/voices`)
 //! 2. Gemini Native (`POST /v1beta/models/{model_action}` — `:generateContent` & `:streamGenerateContent`)
 //! 3. MiniMax Native (`POST /v1/t2a_v2`, `POST /v1/speech_to_text`)
 //! 4. Xiaomi MiMo / Chat Audio (`POST /v1/chat/completions` — sync + SSE audio & multimodal `input_audio` STT)
@@ -302,6 +302,20 @@ pub async fn openai_list_models(
         })
         .collect();
     (StatusCode::OK, Json(json!({ "object": "list", "data": data }))).into_response()
+}
+
+pub async fn openai_list_voices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = check_inbound_auth_multi(&state, &headers, Some(&query)) {
+        return resp;
+    }
+    let provider = query.get("provider").map(String::as_str);
+    let model = query.get("model").map(String::as_str);
+    let voices = crate::build_gateway_voices_catalog(&state.store, provider, model);
+    (StatusCode::OK, Json(json!({ "voices": voices }))).into_response()
 }
 
 // ---------------------------------------------------------------------------

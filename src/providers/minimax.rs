@@ -15,6 +15,25 @@ use crate::providers::{
 use crate::store::{ChannelRecord, RuntimeConfig};
 use crate::{build_t2a_body, map_upstream_body, normalize_voice, upstream_t2a_format};
 
+pub const MINIMAX_PREBUILT_VOICES: &[&str] = &[
+    "female-shaonv",
+    "female-yujie",
+    "female-chengshu",
+    "female-tianmei",
+    "male-qn-qingse",
+    "male-qn-jingying",
+    "audiobook_female_1",
+    "audiobook_male_1",
+];
+
+pub(crate) fn resolve_downloaded_content_type(raw_header: Option<&str>, format: &str) -> String {
+    raw_header
+        .map(str::trim)
+        .filter(|v| v.len() > 6 && v[..6].eq_ignore_ascii_case("audio/"))
+        .map(str::to_string)
+        .unwrap_or_else(|| content_type_for(format).to_string())
+}
+
 pub async fn probe(
     http: &reqwest::Client,
     base: &str,
@@ -137,13 +156,13 @@ pub async fn synthesize_sync(
                 audio_resp.status().as_u16()
             )));
         }
-        let ct = audio_resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| v.starts_with("audio/"))
-            .map(str::to_string)
-            .unwrap_or_else(|| content_type_for(&req.format).to_string());
+        let ct = resolve_downloaded_content_type(
+            audio_resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            &req.format,
+        );
         let b = audio_resp
             .bytes()
             .await
@@ -391,4 +410,51 @@ pub async fn transcribe_sync(
         },
         charge,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloaded_content_type_ignores_non_audio_and_falls_back_to_format() {
+        assert_eq!(
+            resolve_downloaded_content_type(Some("application/octet-stream"), "wav"),
+            "audio/wav"
+        );
+        assert_eq!(
+            resolve_downloaded_content_type(Some("application/octet-stream"), "mp3"),
+            "audio/mpeg"
+        );
+        assert_eq!(
+            resolve_downloaded_content_type(Some("application/octet-stream"), "flac"),
+            "audio/flac"
+        );
+        assert_eq!(
+            resolve_downloaded_content_type(Some("application/octet-stream"), "opus"),
+            "audio/ogg"
+        );
+        assert_eq!(
+            resolve_downloaded_content_type(Some("application/octet-stream"), "pcm"),
+            "audio/pcm"
+        );
+        assert_eq!(resolve_downloaded_content_type(None, "wav"), "audio/wav");
+        assert_eq!(resolve_downloaded_content_type(Some(""), "wav"), "audio/wav");
+        assert_eq!(
+            resolve_downloaded_content_type(Some("text/plain"), "mp3"),
+            "audio/mpeg"
+        );
+        assert_eq!(
+            resolve_downloaded_content_type(Some("audio/"), "flac"),
+            "audio/flac"
+        );
+        assert_eq!(
+            resolve_downloaded_content_type(Some("audio/mpeg"), "mp3"),
+            "audio/mpeg"
+        );
+        assert_eq!(
+            resolve_downloaded_content_type(Some(" Audio/wav; charset=binary "), "wav"),
+            "Audio/wav; charset=binary"
+        );
+    }
 }
