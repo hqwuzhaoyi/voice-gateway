@@ -365,7 +365,11 @@ async fn index(State(state): State<AppState>) -> Json<Value> {
         "routing_order": cfg.routing_order,
         "gemini_tts_model": cfg.gemini_tts_model,
         "gemini_stt_model": cfg.gemini_stt_model,
-        "openai_tts_model": cfg.openai_tts_model,
+        "openai_tts_model": if canonical::is_deprecated_openai_tts_model(&cfg.openai_tts_model) {
+            ""
+        } else {
+            &cfg.openai_tts_model
+        },
         "openai_stt_model": cfg.openai_stt_model,
         "xiaomi_mimo_tts_model": cfg.xiaomi_mimo_tts_model,
         "xiaomi_mimo_stt_model": cfg.xiaomi_mimo_stt_model,
@@ -4983,6 +4987,101 @@ mod tests {
                     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn index_hides_retired_tts() {
+        let state = test_state();
+        state
+            .store
+            .update_settings(crate::store::SettingsPatch {
+                openai_tts_model: Some("gpt-4o-mini-tts".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(index(State(state)).await.0["openai_tts_model"], "");
+    }
+
+    #[test]
+    fn channel_model_passthrough_is_opt_in() {
+        let state = test_state();
+        add_stt_channel(&state, "openai", "http://localhost");
+        let cfg = state.store.runtime_config();
+        let mut ch = state
+            .store
+            .active_channels_for_protocol(ProtocolKind::OpenAi, "2026-12")
+            .remove(0);
+        ch.stt_model = "gpt-transcribe".into();
+        for model in ["glm-asr-2512", "step-asr", "whisper-1"] {
+            ch.extra_json = r#"{"passthrough_models":false}"#.into();
+            assert_eq!(
+                providers::effective_stt_model(&ch, &cfg, Some(model)),
+                "gpt-transcribe"
+            );
+            ch.extra_json = r#"{"passthrough_models":true}"#.into();
+            assert_eq!(
+                providers::effective_stt_model(&ch, &cfg, Some(model)),
+                model
+            );
+        }
+        assert_eq!(
+            providers::effective_stt_model(&ch, &cfg, Some(" ")),
+            "gpt-transcribe"
+        );
+        assert_eq!(
+            providers::effective_tts_model(&ch, &cfg, Some("custom-voice")),
+            "custom-voice"
+        );
+    }
+
+    #[tokio::test]
+    async fn passthrough_models_survive_default_group_routing() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let base = mock_base(Router::new().route(
+            "/v1/audio/transcriptions",
+            post(move |mut fields: Multipart| {
+                let tx = tx.clone();
+                async move {
+                    while let Some(field) = fields.next_field().await.unwrap() {
+                        if field.name() == Some("model") {
+                            tx.send(field.text().await.unwrap()).unwrap();
+                        }
+                    }
+                    Json(json!({"text":"ok"}))
+                }
+            }),
+        ))
+        .await;
+        let state = test_state();
+        state
+            .store
+            .update_settings(SettingsPatch {
+                routing_order: Some(vec!["openai".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "relay".into(),
+                protocol: "openai".into(),
+                api_key: "secret".into(),
+                api_base: base,
+                extra_json: r#"{"passthrough_models":true}"#.into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let app = router(state);
+        for model in ["glm-asr-2512", "step-asr", "whisper-1"] {
+            let resp = app
+                .clone()
+                .oneshot(transcription_request(model))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(rx.try_recv().unwrap(), model);
         }
     }
 

@@ -117,7 +117,7 @@ pub fn effective_tts_model(
     } else {
         ch.tts_model.trim()
     };
-    select_model_for_protocol(ch.protocol, requested_model, channel_default)
+    select_model_for_protocol(ch, requested_model, channel_default)
 }
 
 pub fn effective_stt_model(
@@ -135,7 +135,7 @@ pub fn effective_stt_model(
     } else {
         ch.stt_model.trim()
     };
-    select_model_for_protocol(ch.protocol, requested_model, channel_default)
+    select_model_for_protocol(ch, requested_model, channel_default)
 }
 
 pub fn effective_default_voice<'a>(ch: &'a ChannelRecord, cfg: &'a RuntimeConfig) -> &'a str {
@@ -151,8 +151,8 @@ pub fn effective_default_voice<'a>(ch: &'a ChannelRecord, cfg: &'a RuntimeConfig
     }
 }
 
-pub fn select_model_for_protocol(
-    protocol: ProtocolKind,
+fn select_model_for_protocol(
+    ch: &ChannelRecord,
     requested: Option<&str>,
     default_model: &str,
 ) -> String {
@@ -160,7 +160,7 @@ pub fn select_model_for_protocol(
         return default_model.to_string();
     };
     let lower = raw.to_ascii_lowercase();
-    match protocol {
+    match ch.protocol {
         ProtocolKind::Gemini => {
             if lower.starts_with("gemini-") {
                 raw.to_string()
@@ -171,7 +171,8 @@ pub fn select_model_for_protocol(
         ProtocolKind::OpenAi => {
             if lower.starts_with("openai/") {
                 raw[7..].trim().to_string()
-            } else if lower.starts_with("gpt-transcribe")
+            } else if ch.passthrough_models()
+                || lower.starts_with("gpt-transcribe")
                 || (lower.starts_with("gpt-4o") && lower.contains("transcribe"))
             {
                 raw.to_string()

@@ -194,9 +194,16 @@ fn stt_override_model_for_step<'a>(
     plan: &'a RoutePlan,
     proto: ProtocolKind,
     ch: &ChannelRecord,
+    requested_model: Option<&str>,
 ) -> Option<&'a str> {
     if plan.alias_protocol == Some(proto) {
         return plan.alias_model.as_deref();
+    }
+    // Whisper selects the default group but is also a valid upstream model.
+    if requested_model.is_some_and(|m| m.trim().eq_ignore_ascii_case("whisper-1"))
+        && ch.passthrough_models()
+    {
+        return None;
     }
     let member = group_member_for(plan, proto)?;
     let is_default_group = plan.group.as_ref().is_some_and(|g| g.is_default);
@@ -1029,7 +1036,8 @@ pub(crate) async fn execute_canonical_stt(
 
         let mut attempt_in_proto = false;
         for ch in candidates {
-            let override_model = stt_override_model_for_step(&plan, *proto, &ch);
+            let override_model =
+                stt_override_model_for_step(&plan, *proto, &ch, req.requested_model.as_deref());
             attempt_in_proto = true;
             let step_start = Instant::now();
             match providers::transcribe_sync(

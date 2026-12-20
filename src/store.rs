@@ -133,6 +133,14 @@ pub struct ChannelRecord {
     pub extra_json: String,
 }
 
+impl ChannelRecord {
+    pub fn passthrough_models(&self) -> bool {
+        self.protocol == ProtocolKind::OpenAi
+            && serde_json::from_str::<serde_json::Value>(&self.extra_json)
+                .is_ok_and(|extra| extra["passthrough_models"] == true)
+    }
+}
+
 impl std::fmt::Debug for ChannelRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChannelRecord")
