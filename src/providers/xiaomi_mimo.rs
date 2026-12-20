@@ -365,32 +365,30 @@ pub async fn transcribe_sync(
     let mime = infer_audio_mime(req.content_type.as_deref(), &req.filename);
     let data_uri = format!("data:{mime};base64,{}", BASE64.encode(&req.audio));
 
-    let mut prompt =
-        "Transcribe the spoken words in this audio accurately and verbatim. Return ONLY the transcript text."
-            .to_string();
-    if let Some(lang) = req.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        prompt.push_str(&format!(" Primary language: {lang}."));
+    let lower = model.to_ascii_lowercase();
+    let native_asr = lower.starts_with("mimo-") && lower.contains("-asr");
+    let mut content = vec![json!({"type":"input_audio", "input_audio":{"data":data_uri}})];
+    if !native_asr {
+        let mut prompt =
+            "Transcribe the spoken words in this audio accurately and verbatim. Return ONLY the transcript text."
+                .to_string();
+        if let Some(lang) = req.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            prompt.push_str(&format!(" Primary language: {lang}."));
+        }
+        if let Some(hint) = req.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            prompt.push_str(&format!(" Context: {hint}"));
+        }
+        content.push(json!({"type":"text", "text":prompt}));
     }
-    if let Some(hint) = req.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        prompt.push_str(&format!(" Context: {hint}"));
-    }
-
-    let body = json!({
+    let mut body = json!({
         "model": model,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {
-                    "type": "input_audio",
-                    "input_audio": { "data": data_uri }
-                },
-                {
-                    "type": "text",
-                    "text": prompt
-                }
-            ]
-        }]
+        "messages": [{"role":"user", "content":content}]
     });
+    if native_asr {
+        if let Some(language) = &req.language {
+            body["asr_options"] = json!({"language":language});
+        }
+    }
 
     let resp = http
         .post(&url)

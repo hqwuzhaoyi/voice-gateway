@@ -4983,4 +4983,68 @@ mod tests {
             }
         }
     }
+
+    fn add_stt_channel(state: &AppState, protocol: &str, base: &str) {
+        state
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "mock-stt".into(),
+                protocol: protocol.into(),
+                api_key: "mock".into(),
+                api_base: base.into(),
+                tts_model: String::new(),
+                stt_model: String::new(),
+                default_voice: String::new(),
+                capabilities: "stt".into(),
+                monthly_limit_usd: 20.0,
+                enabled: true,
+                extra_json: "{}".into(),
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mimo_native_asr_language_and_multimodal_prompt() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let base = mock_base(Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                tx.send(body).unwrap();
+                async { Json(json!({"choices":[{"message":{"content":"hello"}}]})) }
+            }),
+        ))
+        .await;
+        let state = test_state();
+        add_stt_channel(&state, "xiaomi_mimo", &base);
+        let app = router(state);
+        for (model, language) in [
+            ("mimo-v2.5-asr", "zh"),
+            ("mimo-v2.5-asr", "auto"),
+            ("mimo-v2.5-asr", " "),
+            ("mimo-v2.6-pro", "en"),
+        ] {
+            let mut body = audio_chat(model);
+            body["asr_options"] = json!({"language":language});
+            let resp = app.clone().oneshot(chat_request(body)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let sent = rx.try_recv().unwrap();
+            assert_eq!(sent["model"], model);
+            let parts = sent["messages"][0]["content"].as_array().unwrap();
+            assert_eq!(parts[0]["type"], "input_audio");
+            if model == "mimo-v2.6-pro" {
+                assert_eq!(parts[1]["type"], "text");
+                assert!(parts[1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Primary language: en"));
+            } else {
+                assert_eq!(parts.len(), 1);
+                if language == "zh" {
+                    assert_eq!(sent["asr_options"]["language"], "zh");
+                } else {
+                    assert!(sent.get("asr_options").is_none());
+                }
+            }
+        }
+    }
 }

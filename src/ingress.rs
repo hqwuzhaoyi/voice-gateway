@@ -807,7 +807,11 @@ pub async fn chat_completions_audio(
             filename: format!("chat_input.{ext}"),
             content_type: Some(mime),
             requested_model: model,
-            language: None,
+            language: body.pointer("/asr_options/language")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                .map(str::to_owned),
             prompt: if text_prompts.is_empty() {
                 None
             } else {
