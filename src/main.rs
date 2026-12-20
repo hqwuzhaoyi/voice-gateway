@@ -183,6 +183,7 @@ async fn main() -> anyhow::Result<()> {
         && !store.has_enabled_keys()
         && !store.has_enabled_openai_keys()
         && !store.has_enabled_protocol(ProtocolKind::XiaomiMimo)
+        && !store.has_enabled_protocol(ProtocolKind::DashScope)
         && store.key_summaries().is_empty()
     {
         tracing::warn!(
@@ -299,6 +300,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/audio/speech/voices", get(ingress::openai_list_voices))
         .route("/v1/models", get(ingress::openai_list_models))
         .route("/v1/realtime", get(realtime::openai_realtime_ws))
+        .route(realtime::DASHSCOPE_PATH, get(realtime::dashscope_ws))
         .route(realtime::GEMINI_LIVE_PATH, get(realtime::gemini_live_ws))
         // Gemini native (:generateContent / :streamGenerateContent)
         .route("/v1beta/models/{model_action}", post(ingress::gemini_models_action))
@@ -347,7 +349,7 @@ async fn index(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "service": "voice-gateway",
         "version": env!("CARGO_PKG_VERSION"),
-        "protocols": ["openai", "gemini", "minimax", "xiaomi_mimo"],
+        "protocols": ["openai", "gemini", "minimax", "xiaomi_mimo", "dashscope"],
         "endpoints": [
             "/v1/audio/transcriptions",
             "/v1/audio/translations",
@@ -357,6 +359,7 @@ async fn index(State(state): State<AppState>) -> Json<Value> {
             "/v1/models",
             "/v1/realtime",
             realtime::GEMINI_LIVE_PATH,
+            realtime::DASHSCOPE_PATH,
             "/v1beta/models/{model}:generateContent",
             "/v1beta/models/{model}:streamGenerateContent",
             "/v1/t2a_v2",
@@ -413,6 +416,7 @@ pub(crate) fn build_gateway_models_catalog(store: &Store) -> Vec<Value> {
         entry("gpt-transcribe", "openai", "openai", &["stt"], "OpenAI 语音转写"),
         entry("gpt-4o-mini-transcribe", "openai", "openai", &["stt"], "OpenAI 轻量语音转写"),
         entry("gpt-4o-transcribe", "openai", "openai", &["stt"], "OpenAI 高精度语音转写"),
+        entry(realtime::DASHSCOPE_MODEL, "aliyun", "dashscope", &["realtime"], "阿里云百炼实时语音识别"),
         entry("gpt-realtime-2.1-mini", "openai", "openai", &["realtime", "ws", "tts", "stt"], "OpenAI Realtime WebSocket 默认实时语音/转写模型"),
         entry("gpt-realtime", "openai", "openai", &["realtime", "ws", "tts", "stt"], "OpenAI Realtime 全双工实时语音模型"),
         entry(&cfg.gemini_tts_model, "google", "gemini", &["tts", "sse"], "Gemini 默认语音合成"),
@@ -517,6 +521,7 @@ fn protocol_prebuilt_voices(proto: ProtocolKind) -> &'static [&'static str] {
     match proto {
         ProtocolKind::Gemini => crate::gemini::GEMINI_PREBUILT_VOICES,
         ProtocolKind::MiniMax => crate::providers::minimax::MINIMAX_PREBUILT_VOICES,
+        ProtocolKind::DashScope => &[],
         ProtocolKind::XiaomiMimo => crate::providers::xiaomi_mimo::MIMO_VOICES,
         ProtocolKind::OpenAi => crate::openai_upstream::OPENAI_PREBUILT_VOICES,
     }
@@ -536,6 +541,7 @@ fn protocol_global_default_voice(proto: ProtocolKind, cfg: &store::RuntimeConfig
         ProtocolKind::Gemini => cfg.gemini_default_voice.trim(),
         ProtocolKind::OpenAi => cfg.openai_default_voice.trim(),
         ProtocolKind::MiniMax => cfg.minimax_default_voice.trim(),
+        ProtocolKind::DashScope => "",
         ProtocolKind::XiaomiMimo => cfg.xiaomi_mimo_default_voice.trim(),
     };
     if configured.is_empty() {
@@ -556,7 +562,7 @@ fn ordered_enabled_group_members(
         .enumerate()
         .filter(|(_, m)| m.enabled)
         .filter_map(|(idx, m)| {
-            let pk = ProtocolKind::from_str_loose(&m.protocol)?;
+            let pk = ProtocolKind::from_http(&m.protocol)?;
             let voice = {
                 let trimmed = m.voice.trim();
                 if trimmed.is_empty() {
@@ -694,7 +700,7 @@ pub(crate) fn build_gateway_voices_catalog(
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    if let Some(proto) = provider.and_then(ProtocolKind::from_str_loose) {
+    if let Some(proto) = provider.and_then(ProtocolKind::from_http) {
         append_protocol_voices(
             &mut out,
             &mut seen,
@@ -710,7 +716,7 @@ pub(crate) fn build_gateway_voices_catalog(
 
     if let Some(raw_model) = model.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(alias) = store.resolve_model_alias(Some(raw_model)) {
-            if let Some(tp) = ProtocolKind::from_str_loose(&alias.target_protocol) {
+            if let Some(tp) = ProtocolKind::from_http(&alias.target_protocol) {
                 let target_voice = {
                     let trimmed = alias.target_voice.trim();
                     if trimmed.is_empty() {
@@ -793,7 +799,7 @@ pub(crate) fn build_gateway_voices_catalog(
             if group_members.is_empty() {
                 cfg.routing_order
                     .iter()
-                    .filter_map(|s| ProtocolKind::from_str_loose(s))
+                    .filter_map(|s| ProtocolKind::from_http(s))
                     .map(|p| (p, None))
                     .collect()
             } else {
@@ -802,7 +808,7 @@ pub(crate) fn build_gateway_voices_catalog(
         } else {
             cfg.routing_order
                 .iter()
-                .filter_map(|s| ProtocolKind::from_str_loose(s))
+                .filter_map(|s| ProtocolKind::from_http(s))
                 .map(|p| (p, None))
                 .collect()
         };
@@ -821,8 +827,8 @@ pub(crate) fn build_gateway_voices_catalog(
     }
 
     if active_protos.is_empty() && enabled_exhausted_protos.is_empty() {
-        for proto_str in crate::canonical::ALL_PROTOCOLS {
-            if let Some(proto) = ProtocolKind::from_str_loose(proto_str) {
+        for proto_str in crate::canonical::HTTP_PROTOCOLS {
+            if let Some(proto) = ProtocolKind::from_http(proto_str) {
                 if ordered_members.iter().any(|(p, _)| *p == proto) {
                     continue;
                 }

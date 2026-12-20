@@ -102,7 +102,7 @@ fn plan_from_route_group(
         .iter()
         .enumerate()
         .filter(|(_, m)| m.enabled)
-        .filter_map(|(idx, m)| ProtocolKind::from_str_loose(&m.protocol).map(|pk| (idx, pk)))
+        .filter_map(|(idx, m)| ProtocolKind::from_http(&m.protocol).map(|pk| (idx, pk)))
         .collect();
 
     if group.strategy == "quota_first" && enabled_members.len() > 1 {
@@ -139,7 +139,7 @@ fn group_member_for(
     plan.group.as_ref().and_then(|g| {
         g.members
             .iter()
-            .find(|m| m.enabled && ProtocolKind::from_str_loose(&m.protocol) == Some(proto))
+            .find(|m| m.enabled && ProtocolKind::from_http(&m.protocol) == Some(proto))
     })
 }
 
@@ -228,7 +228,7 @@ fn resolve_route_plan(
     let order: Vec<ProtocolKind> = cfg
         .routing_order
         .iter()
-        .filter_map(|s| ProtocolKind::from_str_loose(s))
+        .filter_map(|s| ProtocolKind::from_http(s))
         .collect();
 
     if let Some(fp) = force_protocol {
@@ -255,7 +255,7 @@ fn resolve_route_plan(
     };
 
     if let Some(alias) = store.resolve_model_alias(requested_model) {
-        if let Some(tp) = ProtocolKind::from_str_loose(&alias.target_protocol) {
+        if let Some(tp) = ProtocolKind::from_http(&alias.target_protocol) {
             let protocols = protocols_for(tp);
             return RoutePlan {
                 protocols,

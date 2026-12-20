@@ -11,21 +11,21 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::canonical::{ProtocolKind, ALL_PROTOCOLS};
+use crate::canonical::{ProtocolKind, HTTP_PROTOCOLS};
 use crate::quota::{recent_utc_days, utc_year_month, utc_ymd, GeminiKeyConfig, QuotaState};
 
 pub const DEFAULT_MAX_REQUEST_LOGS: usize = 2000;
 
-/// Parse comma-separated provider list into a normalized permutation of `ALL_PROTOCOLS`.
+/// Parse comma-separated provider list into a normalized permutation of `HTTP_PROTOCOLS`.
 pub fn parse_routing_order(raw: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(ALL_PROTOCOLS.len());
+    let mut out = Vec::with_capacity(HTTP_PROTOCOLS.len());
     for seg in raw.split(',') {
         let p = seg.trim().to_ascii_lowercase();
-        if ALL_PROTOCOLS.contains(&p.as_str()) && !out.contains(&p) {
+        if HTTP_PROTOCOLS.contains(&p.as_str()) && !out.contains(&p) {
             out.push(p);
         }
     }
-    for def in ALL_PROTOCOLS {
+    for def in HTTP_PROTOCOLS {
         let s = def.to_string();
         if !out.contains(&s) {
             out.push(s);
@@ -35,10 +35,10 @@ pub fn parse_routing_order(raw: &str) -> Vec<String> {
 }
 
 pub fn validate_routing_order(order: &[String]) -> Result<Vec<String>, StoreError> {
-    let mut out = Vec::with_capacity(ALL_PROTOCOLS.len());
+    let mut out = Vec::with_capacity(HTTP_PROTOCOLS.len());
     for item in order {
         let p = item.trim().to_ascii_lowercase();
-        if !ALL_PROTOCOLS.contains(&p.as_str()) {
+        if !HTTP_PROTOCOLS.contains(&p.as_str()) {
             return Err(StoreError::Validation(format!(
                 "invalid provider '{item}' in routing_order (expected gemini, minimax, openai, or xiaomi_mimo)"
             )));
@@ -52,7 +52,7 @@ pub fn validate_routing_order(order: &[String]) -> Result<Vec<String>, StoreErro
             "routing_order must contain at least one valid provider".into(),
         ));
     }
-    for def in ALL_PROTOCOLS {
+    for def in HTTP_PROTOCOLS {
         let s = def.to_string();
         if !out.contains(&s) {
             out.push(s);
@@ -918,7 +918,7 @@ impl Store {
         let clean_key = input.api_key.trim().to_string();
         let proto = ProtocolKind::from_str_loose(&input.protocol).ok_or_else(|| {
             StoreError::Validation(format!(
-                "unsupported protocol '{}' (expected gemini, openai, minimax, or xiaomi_mimo)",
+                "unsupported protocol '{}' (expected gemini, openai, minimax, xiaomi_mimo, or dashscope)",
                 input.protocol
             ))
         })?;
@@ -1060,7 +1060,13 @@ impl Store {
         let new_caps = patch
             .capabilities
             .map(|s| normalize_capabilities(&s, new_proto))
-            .unwrap_or(old.capabilities);
+            .unwrap_or_else(|| {
+                if old.protocol != new_proto && [old.protocol, new_proto].contains(&ProtocolKind::DashScope) {
+                    new_proto.default_capabilities().into()
+                } else {
+                    old.capabilities
+                }
+            });
         let new_limit = match patch.monthly_limit_usd {
             Some(v) => {
                 if !v.is_finite() || v < 0.0 {
@@ -1231,7 +1237,7 @@ impl Store {
         if clean_alias.is_empty() {
             return Err(StoreError::Validation("alias is required".into()));
         }
-        let proto = ProtocolKind::from_str_loose(target_protocol).ok_or_else(|| {
+        let proto = ProtocolKind::from_http(target_protocol).ok_or_else(|| {
             StoreError::Validation(format!("unsupported target_protocol '{target_protocol}'"))
         })?;
         let clean_model = target_model.trim().to_string();
@@ -1343,7 +1349,7 @@ impl Store {
         let mut normalized_members: Vec<RouteGroupMember> = Vec::new();
         let mut seen_protos: Vec<ProtocolKind> = Vec::new();
         for m in input.members {
-            let proto = ProtocolKind::from_str_loose(&m.protocol).ok_or_else(|| {
+            let proto = ProtocolKind::from_http(&m.protocol).ok_or_else(|| {
                 StoreError::Validation(format!(
                     "invalid member protocol '{}' (expected gemini, openai, minimax, or xiaomi_mimo)",
                     m.protocol
@@ -1404,7 +1410,7 @@ impl Store {
 
         if is_default {
             let map = load_settings_map(&tx)?;
-            for def_proto in ALL_PROTOCOLS {
+            for def_proto in HTTP_PROTOCOLS {
                 if let Some(pk) = ProtocolKind::from_str_loose(def_proto) {
                     if !seen_protos.contains(&pk) {
                         seen_protos.push(pk);
@@ -1423,7 +1429,7 @@ impl Store {
 
             let mut settings_updates: Vec<(&'static str, String)> = Vec::new();
             for m in &mut normalized_members {
-                let pk = ProtocolKind::from_str_loose(&m.protocol).expect("validated protocol");
+                let pk = ProtocolKind::from_http(&m.protocol).expect("validated protocol");
                 let (tts_k, stt_k, voice_k) = protocol_settings_keys(pk);
                 let (cur_tts, cur_stt, cur_voice) = member_defaults_from_settings(&map, pk);
                 if m.tts_model.is_empty() {
@@ -2147,7 +2153,7 @@ impl Store {
     pub fn reset_provider_month_ledger(&self, protocol: &str) -> Result<(String, String), StoreError> {
         let proto = ProtocolKind::from_str_loose(protocol).ok_or_else(|| {
             StoreError::Validation(format!(
-                "unsupported protocol '{protocol}' (expected gemini, openai, minimax, or xiaomi_mimo)"
+                "unsupported protocol '{protocol}'"
             ))
         })?;
         let (_, current_month) = utc_year_month(SystemTime::now());
@@ -2168,7 +2174,7 @@ impl Store {
                     [&current_month],
                 )?;
             }
-            ProtocolKind::MiniMax | ProtocolKind::XiaomiMimo => {}
+            ProtocolKind::MiniMax | ProtocolKind::XiaomiMimo | ProtocolKind::DashScope => {}
         }
         tx.commit()?;
         Ok((proto.as_str().to_string(), current_month))
@@ -2180,7 +2186,7 @@ impl Store {
         let cfg = self.runtime_config();
         let all_channels = self.list_channels_with_usage();
 
-        let providers = ALL_PROTOCOLS
+        let providers = HTTP_PROTOCOLS
             .iter()
             .filter_map(|p| ProtocolKind::from_str_loose(p))
             .map(|proto| build_provider_summary_item(proto, &cfg, &all_channels, &current_month))
@@ -2757,6 +2763,7 @@ fn map_route_group_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AdminRouteGrou
 
 fn protocol_settings_keys(proto: ProtocolKind) -> (&'static str, &'static str, &'static str) {
     match proto {
+        ProtocolKind::DashScope => unreachable!("HTTP settings exclude realtime-only channels"),
         ProtocolKind::Gemini => ("gemini_tts_model", "gemini_stt_model", "gemini_default_voice"),
         ProtocolKind::OpenAi => ("openai_tts_model", "openai_stt_model", "openai_default_voice"),
         ProtocolKind::MiniMax => ("minimax_tts_model", "minimax_stt_model", "minimax_default_voice"),
@@ -2837,7 +2844,7 @@ fn sync_default_route_group_from_settings_conn(
         ordered_protos.extend(routing_order);
     } else {
         for m in &existing_members {
-            if let Some(pk) = ProtocolKind::from_str_loose(&m.protocol) {
+            if let Some(pk) = ProtocolKind::from_http(&m.protocol) {
                 let s = pk.as_str().to_string();
                 if !ordered_protos.contains(&s) {
                     ordered_protos.push(s);
@@ -2854,10 +2861,10 @@ fn sync_default_route_group_from_settings_conn(
     let members: Vec<RouteGroupMember> = ordered_protos
         .into_iter()
         .filter_map(|p| {
-            let pk = ProtocolKind::from_str_loose(&p)?;
+            let pk = ProtocolKind::from_http(&p)?;
             let prev = existing_members
                 .iter()
-                .find(|m| ProtocolKind::from_str_loose(&m.protocol) == Some(pk));
+                .find(|m| ProtocolKind::from_http(&m.protocol) == Some(pk));
             let (tts_model, stt_model, voice) = member_defaults_from_settings(&map, pk);
             Some(RouteGroupMember {
                 protocol: pk.as_str().to_string(),
@@ -3072,6 +3079,7 @@ fn build_provider_summary_item(
 ) -> ProviderSummaryItem {
     let proto_str = proto.as_str();
     let (label, short, api_base, tts_model, stt_model, default_voice) = match proto {
+        ProtocolKind::DashScope => unreachable!("HTTP summary excludes realtime-only channels"),
         ProtocolKind::Gemini => (
             "Google Gemini",
             "GEM",
@@ -3127,6 +3135,7 @@ fn build_provider_summary_item(
     let total_channels = chs.len();
 
     let (models, voices) = match proto {
+        ProtocolKind::DashScope => unreachable!("HTTP summary excludes realtime-only channels"),
         ProtocolKind::Gemini => {
             let model_presets: &[(&str, &'static str, &[&'static str], &str)] = &[
                 ("gemini-3.8-flash-tts", "tts", &["tts", "sse"], "Gemini 3.8 Flash TTS（低延迟高性价比）"),
@@ -3251,6 +3260,9 @@ pub fn capabilities_include(raw: &str, capability: &str) -> bool {
 }
 
 fn normalize_capabilities(raw: &str, proto: ProtocolKind) -> String {
+    if proto == ProtocolKind::DashScope {
+        return proto.default_capabilities().into();
+    }
     let mut caps = Vec::new();
     for seg in raw.split(',') {
         let c = seg.trim().to_ascii_lowercase();
