@@ -97,13 +97,13 @@ pub async fn synthesize_sync(
         .json(&body)
         .send()
         .await
-        .map_err(|e| ProviderError::Upstream(format!("minimax request failed: {e}")))?;
+        .map_err(|e| ProviderError::Upstream(format!("minimax request failed: {e}").into()))?;
 
     let status = resp.status();
     let payload_str = resp
         .text()
         .await
-        .map_err(|e| ProviderError::Upstream(format!("minimax read failed: {e}")))?;
+        .map_err(|e| ProviderError::Upstream(format!("minimax read failed: {e}").into()))?;
 
     if !status.is_success() {
         let lower = payload_str.to_ascii_lowercase();
@@ -118,7 +118,7 @@ pub async fn synthesize_sync(
         {
             return Err(ProviderError::QuotaDepleted(msg));
         }
-        return Err(ProviderError::Upstream(msg));
+        return Err(ProviderError::Upstream(super::UpstreamError::http(status, &payload_str)));
     }
 
     let payload: Value = serde_json::from_str(&payload_str)
@@ -134,7 +134,7 @@ pub async fn synthesize_sync(
             if code == 1008 || lower.contains("insufficient") || lower.contains("balance") {
                 return Err(ProviderError::QuotaDepleted(err_text));
             }
-            return Err(ProviderError::Upstream(err_text));
+            return Err(ProviderError::Upstream(err_text.into()));
         }
     }
 
@@ -149,12 +149,12 @@ pub async fn synthesize_sync(
             .get(audio_field)
             .send()
             .await
-            .map_err(|e| ProviderError::Upstream(format!("audio CDN fetch failed: {e}")))?;
+            .map_err(|e| ProviderError::Upstream(format!("audio CDN fetch failed: {e}").into()))?;
         if !audio_resp.status().is_success() {
             return Err(ProviderError::Upstream(format!(
                 "audio CDN returned HTTP {}",
                 audio_resp.status().as_u16()
-            )));
+            ).into()));
         }
         let ct = resolve_downloaded_content_type(
             audio_resp
@@ -166,12 +166,12 @@ pub async fn synthesize_sync(
         let b = audio_resp
             .bytes()
             .await
-            .map_err(|e| ProviderError::Upstream(format!("audio CDN read failed: {e}")))?
+            .map_err(|e| ProviderError::Upstream(format!("audio CDN read failed: {e}").into()))?
             .to_vec();
         (b, ct)
     } else {
         let b = hex::decode(audio_field.trim())
-            .map_err(|e| ProviderError::Upstream(format!("invalid minimax hex audio: {e}")))?;
+            .map_err(|e| ProviderError::Upstream(format!("invalid minimax hex audio: {e}").into()))?;
         (b, content_type_for(&req.format).to_string())
     };
 
@@ -238,7 +238,7 @@ pub async fn synthesize_stream(
             let _ = tx
                 .send(TtsStreamEvent::Error {
                     is_quota: false,
-                    message: format!("minimax stream request failed: {e}"),
+                    message: format!("minimax stream request failed: {e}").into(),
                 })
                 .await;
             return (model.to_string(), voice_name);
@@ -251,11 +251,7 @@ pub async fn synthesize_stream(
         let _ = tx
             .send(TtsStreamEvent::Error {
                 is_quota: status == StatusCode::PAYMENT_REQUIRED,
-                message: format!(
-                    "minimax HTTP {}: {}",
-                    status.as_u16(),
-                    err_body.chars().take(240).collect::<String>()
-                ),
+                message: super::UpstreamError::http(status, &err_body),
             })
             .await;
         return (model.to_string(), voice_name);
@@ -273,7 +269,7 @@ pub async fn synthesize_stream(
         let val = match ev {
             Ok(v) => v,
             Err(err) => {
-                let _ = tx.send(TtsStreamEvent::Error { is_quota: false, message: err }).await;
+                let _ = tx.send(TtsStreamEvent::Error { is_quota: false, message: err.into() }).await;
                 return (model.to_string(), voice_name);
             }
         };
@@ -288,7 +284,7 @@ pub async fn synthesize_stream(
                 let _ = tx
                     .send(TtsStreamEvent::Error {
                         is_quota,
-                        message: err_str,
+                        message: err_str.into(),
                     })
                     .await;
                 return (model.to_string(), voice_name);
@@ -368,21 +364,26 @@ pub async fn transcribe_sync(
         .multipart(form)
         .send()
         .await
-        .map_err(|e| ProviderError::Upstream(format!("minimax STT request failed: {e}")))?;
+        .map_err(|e| ProviderError::Upstream(format!("minimax STT request failed: {e}").into()))?;
 
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| ProviderError::Upstream(format!("minimax STT read failed: {e}")))?;
+        .map_err(|e| ProviderError::Upstream(format!("minimax STT read failed: {e}").into()))?;
 
-    let value = map_upstream_body(status.as_u16(), &body, req.verbose).map_err(|err| {
-        if status == StatusCode::PAYMENT_REQUIRED || err.contains("1008") {
-            ProviderError::QuotaDepleted(err)
-        } else {
-            ProviderError::Upstream(err)
-        }
-    })?;
+    let mapped = map_upstream_body(status.as_u16(), &body, req.verbose);
+    if status == StatusCode::PAYMENT_REQUIRED
+        || mapped.as_ref().is_err_and(|err| err.starts_with("minimax error 1008:"))
+    {
+        return Err(ProviderError::QuotaDepleted(
+            mapped.err().unwrap_or_else(|| "minimax HTTP 402".into()),
+        ));
+    }
+    if !status.is_success() {
+        return Err(ProviderError::Upstream(super::UpstreamError::http(status, &body)));
+    }
+    let value = mapped.map_err(|err| ProviderError::Upstream(err.into()))?;
 
     let text = value
         .get("text")

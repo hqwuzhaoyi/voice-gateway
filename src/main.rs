@@ -1003,14 +1003,16 @@ pub(crate) fn map_upstream_body(status: u16, body: &str, verbose: bool) -> Resul
     }
 }
 
-pub(crate) fn openai_error(status: StatusCode, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": { "message": message.into(), "type": "invalid_request_error" }
-        })),
-    )
-        .into_response()
+pub(crate) fn openai_error(status: StatusCode, error: impl Into<providers::UpstreamError>) -> Response {
+    let error = error.into();
+    let mut body = json!({
+        "message": error.message,
+        "type": error.error_type.as_deref().unwrap_or("invalid_request_error")
+    });
+    if let Some(code) = error.code {
+        body["code"] = code;
+    }
+    (status, Json(json!({"error": body}))).into_response()
 }
 
 // ---------------- TTS helpers ----------------
@@ -5045,6 +5047,111 @@ mod tests {
                     assert!(sent.get("asr_options").is_none());
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn decisive_stt_failure_preserves_client_errors() {
+        for status in [400, 401, 403, 404, 429, 503] {
+            let base = mock_base(Router::new().route("/v1/audio/transcriptions",post(move || async move {
+                (StatusCode::from_u16(status).unwrap(),Json(json!({"error":{"message":"no speech found","type":"provider_error","code":"no_speech"}})))
+            }))).await;
+            let state = test_state();
+            state
+                .store
+                .update_settings(SettingsPatch {
+                    minimax_api_key: Some(String::new()),
+                    ..Default::default()
+                })
+                .unwrap();
+            add_stt_channel(&state, "openai", &base);
+            let resp = router(state)
+                .oneshot(transcription_request("gpt-4o-mini-transcribe"))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status().as_u16(),
+                if status < 500 { status } else { 502 }
+            );
+            if status < 500 {
+                let body: Value =
+                    serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                assert_eq!(
+                    body["error"],
+                    json!({"message":"no speech found","type":"provider_error","code":"no_speech"})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_silent_stt_after_unauthorized_primary() {
+        for (candidate, expected) in [
+            (json!({"finishReason":"STOP"}), 200),
+            (json!({"content":{"parts":[]}}), 200),
+            (json!({"finishReason":"SAFETY","content":{"parts":[]}}), 502),
+        ] {
+            let state = gemini_only(Router::new().route(
+                "/v1beta/models/gemini-3.8-flash:generateContent",
+                post(move || {
+                    let candidate = candidate.clone();
+                    async move { Json(json!({"candidates":[candidate]})) }
+                }),
+            ))
+            .await;
+            let base = mock_base(Router::new().route(
+                "/v1/audio/transcriptions",
+                post(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error":{"message":"invalid key"}})),
+                    )
+                }),
+            ))
+            .await;
+            add_stt_channel(&state, "openai", &base);
+            let resp = router(state)
+                .oneshot(transcription_request("gpt-4o-mini-transcribe"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), expected);
+            if expected == 200 {
+                let body: Value =
+                    serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                assert_eq!(body, json!({"text":""}));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn minimax_stt_preserves_quota_and_rejects_malformed_errors() {
+        for (payload, expected) in [
+            (
+                r#"{"base_resp":{"status_code":1008,"status_msg":"balance"}} "#,
+                429,
+            ),
+            ("<html>broken</html>", 502),
+        ] {
+            let base = mock_base(Router::new().route(
+                "/v1/speech_to_text",
+                post(move || async move { (StatusCode::FORBIDDEN, payload) }),
+            ))
+            .await;
+            let state = test_state();
+            state
+                .store
+                .update_settings(SettingsPatch {
+                    minimax_api_base: Some(base),
+                    ..Default::default()
+                })
+                .unwrap();
+            let resp = router(state)
+                .oneshot(transcription_request("asr-1.0"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), expected);
         }
     }
 }

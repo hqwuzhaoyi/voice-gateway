@@ -113,7 +113,7 @@ async fn synthesize_with_instructions(
         .json(&body)
         .send()
         .await
-        .map_err(|e| OpenAiError::Upstream(format!("openai TTS request failed: {e}")))?;
+        .map_err(|e| OpenAiError::Upstream(format!("openai TTS request failed: {e}").into()))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -130,7 +130,7 @@ async fn synthesize_with_instructions(
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| OpenAiError::Upstream(format!("openai TTS read failed: {e}")))?
+        .map_err(|e| OpenAiError::Upstream(format!("openai TTS read failed: {e}").into()))?
         .to_vec();
 
     if bytes.is_empty() {
@@ -199,7 +199,7 @@ pub async fn synthesize_stream(
             let _ = tx
                 .send(TtsStreamEvent::Error {
                     is_quota: false,
-                    message: format!("openai TTS stream request failed: {e}"),
+                    message: format!("openai TTS stream request failed: {e}").into(),
                 })
                 .await;
             return (model.to_string(), voice_name);
@@ -211,7 +211,7 @@ pub async fn synthesize_stream(
         let err_body = resp.text().await.unwrap_or_default();
         let mapped = map_openai_error(openai_upstream::classify_http_error(status, &err_body));
         let (is_quota, message) = match mapped {
-            ProviderError::QuotaDepleted(m) => (true, m),
+            ProviderError::QuotaDepleted(m) => (true, m.into()),
             ProviderError::TooLarge(m) | ProviderError::Upstream(m) => (false, m),
         };
         let _ = tx.send(TtsStreamEvent::Error { is_quota, message }).await;
@@ -237,7 +237,7 @@ pub async fn synthesize_stream(
             let val = match ev {
                 Ok(v) => v,
                 Err(err) => {
-                    let _ = tx.send(TtsStreamEvent::Error { is_quota: false, message: err }).await;
+                    let _ = tx.send(TtsStreamEvent::Error { is_quota: false, message: err.into() }).await;
                     return (model.to_string(), voice_name);
                 }
             };
@@ -314,7 +314,7 @@ pub async fn synthesize_stream(
                     let _ = tx
                         .send(TtsStreamEvent::Error {
                             is_quota: false,
-                            message: format!("openai audio stream failed: {e}"),
+                            message: format!("openai audio stream failed: {e}").into(),
                         })
                         .await;
                     return (model.to_string(), voice_name);

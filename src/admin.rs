@@ -799,7 +799,7 @@ async fn test_tts(
             );
             resp
         }
-        Err((status, msg)) => api_error(status, msg),
+        Err((status, msg)) => api_error(status, msg.message),
     }
 }
 
@@ -845,7 +845,7 @@ async fn test_stt(
             })),
         )
             .into_response(),
-        Err((status, msg)) => api_error(status, msg),
+        Err((status, msg)) => api_error(status, msg.message),
     }
 }
 

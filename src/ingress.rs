@@ -224,7 +224,7 @@ pub async fn openai_speech(
                         .to_string(),
                     )],
                 TtsStreamEvent::Error { message, .. } => vec![Event::default().event("error").data(
-                    json!({ "error": { "message": message } }).to_string(),
+                    json!({ "error": { "message": message.message } }).to_string(),
                 )],
             }),
             Err((status, msg)) => openai_error(status, msg),
@@ -516,7 +516,7 @@ pub async fn gemini_models_action(
                     .to_string(),
                 )],
                 TtsStreamEvent::Error { message, .. } => vec![Event::default().data(
-                    json!({ "error": { "message": message } }).to_string(),
+                    json!({ "error": { "message": message.message } }).to_string(),
                 )],
             }),
             Err((status, msg)) => openai_error(status, msg),
@@ -628,7 +628,7 @@ pub async fn minimax_t2a_v2(
                 )],
                 TtsStreamEvent::Error { message, .. } => vec![Event::default().data(
                     json!({
-                        "base_resp": { "status_code": 502, "status_msg": message }
+                        "base_resp": { "status_code": 502, "status_msg": message.message }
                     })
                     .to_string(),
                 )],
@@ -961,7 +961,7 @@ pub async fn chat_completions_audio(
                         Event::default().data("[DONE]"),
                     ],
                     TtsStreamEvent::Error { message, .. } => vec![Event::default().data(
-                        json!({ "error": { "message": message } }).to_string(),
+                        json!({ "error": { "message": message.message } }).to_string(),
                     )],
                 })
             }

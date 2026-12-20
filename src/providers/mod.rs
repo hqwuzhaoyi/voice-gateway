@@ -6,6 +6,7 @@ pub mod minimax;
 pub mod openai;
 pub mod xiaomi_mimo;
 
+use axum::http::StatusCode;
 use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -17,11 +18,65 @@ use crate::canonical::{
 use crate::gemini::UsageCharge;
 use crate::store::{ChannelRecord, RuntimeConfig};
 
+#[derive(Debug, Clone, Default)]
+pub struct UpstreamError {
+    pub message: String,
+    pub status: Option<StatusCode>,
+    pub error_type: Option<String>,
+    pub code: Option<Value>,
+}
+
+impl UpstreamError {
+    pub fn http(status: StatusCode, body: &str) -> Self {
+        let Ok(payload) = serde_json::from_str::<Value>(body) else {
+            return format!("upstream HTTP {status} returned invalid JSON").into();
+        };
+        let error = payload.get("error");
+        let message: String = error
+            .map(|e| e.get("message").unwrap_or(e))
+            .and_then(Value::as_str)
+            .unwrap_or(body)
+            .chars()
+            .take(240)
+            .collect();
+        Self {
+            message,
+            status: Some(status),
+            error_type: error.and_then(|e| e["type"].as_str()).map(str::to_owned),
+            code: error
+                .and_then(|e| e.get("code"))
+                .filter(|c| c.is_string() || c.is_number())
+                .cloned(),
+        }
+    }
+}
+
+impl From<String> for UpstreamError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&str> for UpstreamError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl std::fmt::Display for UpstreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 #[derive(Debug)]
 pub enum ProviderError {
     QuotaDepleted(String),
-    TooLarge(String),
-    Upstream(String),
+    TooLarge(UpstreamError),
+    Upstream(UpstreamError),
 }
 
 impl std::fmt::Display for ProviderError {

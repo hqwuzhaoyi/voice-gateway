@@ -16,7 +16,7 @@ pub enum OpenAiError {
     /// Upstream indicated billing/credit exhaustion for this key.
     QuotaDepleted(String),
     /// Transient rate limit (RPM/TPM) or upstream/network error; safe to retry next key/provider.
-    Upstream(String),
+    Upstream(crate::providers::UpstreamError),
 }
 
 impl std::fmt::Display for OpenAiError {
@@ -92,7 +92,7 @@ pub fn classify_http_error(status: StatusCode, body: &str) -> OpenAiError {
     if is_depleted {
         OpenAiError::QuotaDepleted(format!("HTTP {}: {snippet}", status.as_u16()))
     } else {
-        OpenAiError::Upstream(format!("openai HTTP {}: {snippet}", status.as_u16()))
+        OpenAiError::Upstream(crate::providers::UpstreamError::http(status, body))
     }
 }
 
@@ -203,7 +203,7 @@ pub async fn synthesize(
         .json(&body)
         .send()
         .await
-        .map_err(|e| OpenAiError::Upstream(format!("openai TTS request failed: {e}")))?;
+        .map_err(|e| OpenAiError::Upstream(format!("openai TTS request failed: {e}").into()))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -220,12 +220,12 @@ pub async fn synthesize(
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| OpenAiError::Upstream(format!("openai TTS read failed: {e}")))?
+        .map_err(|e| OpenAiError::Upstream(format!("openai TTS read failed: {e}").into()))?
         .to_vec();
 
     if bytes.is_empty() {
         return Err(OpenAiError::Upstream(
-            "openai TTS returned empty audio".to_string(),
+            "openai TTS returned empty audio".into(),
         ));
     }
 
@@ -258,7 +258,7 @@ pub async fn transcribe(
     let part = reqwest::multipart::Part::bytes(audio.to_vec())
         .file_name(filename.to_string())
         .mime_str(content_type.unwrap_or("application/octet-stream"))
-        .map_err(|e| OpenAiError::Upstream(format!("invalid upload mime: {e}")))?;
+        .map_err(|e| OpenAiError::Upstream(format!("invalid upload mime: {e}").into()))?;
 
     let mut form = reqwest::multipart::Form::new()
         .text("model", model.to_string())
@@ -279,20 +279,20 @@ pub async fn transcribe(
         .multipart(form)
         .send()
         .await
-        .map_err(|e| OpenAiError::Upstream(format!("openai STT request failed: {e}")))?;
+        .map_err(|e| OpenAiError::Upstream(format!("openai STT request failed: {e}").into()))?;
 
     let status = resp.status();
     let resp_text = resp
         .text()
         .await
-        .map_err(|e| OpenAiError::Upstream(format!("openai STT read failed: {e}")))?;
+        .map_err(|e| OpenAiError::Upstream(format!("openai STT read failed: {e}").into()))?;
 
     if !status.is_success() {
         return Err(classify_http_error(status, &resp_text));
     }
 
     let payload: Value = serde_json::from_str(&resp_text)
-        .map_err(|e| OpenAiError::Upstream(format!("openai STT invalid JSON: {e}")))?;
+        .map_err(|e| OpenAiError::Upstream(format!("openai STT invalid JSON: {e}").into()))?;
     let text = payload
         .get("text")
         .and_then(Value::as_str)
