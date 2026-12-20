@@ -4843,4 +4843,74 @@ mod tests {
             assert_eq!(&bytes[..], &wav_payload[..]);
         }
     }
+
+    async fn mock_base(upstream: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    fn chat_request(body: Value) -> axum::http::Request<Body> {
+        axum::http::Request::post("/v1/chat/completions")
+            .header("authorization", "Bearer bridge-key")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn chat_requires_audio_intent_before_synthesis() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let base = mock_base(Router::new().route(
+            "/v1/t2a_v2",
+            post(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({"data":{"audio":"41424344"},"base_resp":{"status_code":0}})) }
+            }),
+        ))
+        .await;
+        let state = test_state();
+        state
+            .store
+            .update_settings(SettingsPatch {
+                minimax_api_base: Some(base),
+                ..Default::default()
+            })
+            .unwrap();
+        let app = router(state);
+        let mut body =
+            json!({"model":"gpt-4.1-mini","messages":[{"role":"user","content":"Reply with: ok"}]});
+        let resp = app
+            .clone()
+            .oneshot(chat_request(body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let error: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(error["error"]["code"], "unsupported_text_chat");
+        for options in [
+            json!({"audio":{}}),
+            json!({"modalities":["audio"]}),
+            json!({"model":"tts-1"}),
+        ] {
+            let mut request = body.clone();
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(options.as_object().unwrap().clone());
+            let resp = app.clone().oneshot(chat_request(request)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        body["messages"][0]["content"] = json!([{"type":"input_audio"}]);
+        body["audio"] = json!({});
+        assert_eq!(
+            app.oneshot(chat_request(body)).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
 }

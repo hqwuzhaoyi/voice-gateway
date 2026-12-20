@@ -699,6 +699,45 @@ pub async fn minimax_stt(
 // 4. Xiaomi MiMo / OpenAI Chat Completions Audio Endpoint (`/v1/chat/completions`)
 // ---------------------------------------------------------------------------
 
+enum ChatIntent {
+    Stt,
+    Tts,
+    UnsupportedTextLlm,
+}
+
+fn classify_chat_completions_intent(body: &Value, messages: &[Value], known_tts: bool) -> ChatIntent {
+    if messages.iter().any(|msg| {
+        msg["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| part["type"] == "input_audio")
+        })
+    }) {
+        ChatIntent::Stt
+    } else if known_tts || body["audio"].is_object()
+        || body["modalities"].as_array().is_some_and(|items| items.iter().any(|m| m == "audio"))
+    {
+        ChatIntent::Tts
+    } else {
+        ChatIntent::UnsupportedTextLlm
+    }
+}
+
+fn known_chat_tts_model(store: &crate::Store, model: &str) -> bool {
+    let model = model.trim();
+    if model.is_empty() {
+        return false;
+    }
+    let lower = model.to_ascii_lowercase();
+    let cfg = store.runtime_config();
+    crate::canonical::is_deprecated_openai_tts_model(model)
+        || lower.starts_with("speech-")
+        || lower.ends_with("-tts")
+        || lower.starts_with("mimo-") && lower.contains("-tts-")
+        || [&cfg.gemini_tts_model, &cfg.minimax_tts_model, &cfg.xiaomi_mimo_tts_model, &cfg.openai_tts_model]
+            .iter().any(|m| m.eq_ignore_ascii_case(model))
+        || store.resolve_model_alias(Some(model)).is_some()
+        || store.resolve_route_group(Some(model)).is_some()
+}
+
 pub async fn chat_completions_audio(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -721,32 +760,43 @@ pub async fn chat_completions_audio(
         .cloned()
         .unwrap_or_default();
 
-    // Detect `input_audio` multimodal STT call first
-    let mut found_audio: Option<(String, Vec<u8>)> = None;
-    let mut text_prompts: Vec<String> = Vec::new();
-    for msg in &messages {
-        if let Some(arr) = msg.get("content").and_then(Value::as_array) {
-            for part in arr {
-                let typ = part.get("type").and_then(Value::as_str).unwrap_or("");
-                if typ == "input_audio" {
-                    if let Some(data_str) = part.pointer("/input_audio/data").and_then(Value::as_str) {
-                        let fmt_hint = part.pointer("/input_audio/format").and_then(Value::as_str);
-                        if let Some((mime, decoded)) = decode_data_or_b64(data_str, fmt_hint) {
-                            found_audio = Some((mime, decoded));
+    let known_tts = model.as_deref().is_some_and(|m| known_chat_tts_model(&state.store, m));
+    let intent = classify_chat_completions_intent(&body, &messages, known_tts);
+    if matches!(intent, ChatIntent::UnsupportedTextLlm) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": {
+            "message": "Only audio transcription and speech synthesis are supported on this endpoint",
+            "type": "invalid_request_error",
+            "code": "unsupported_text_chat"
+        }}))).into_response();
+    }
+    if matches!(intent, ChatIntent::Stt) {
+        let mut found_audio: Option<(String, Vec<u8>)> = None;
+        let mut text_prompts: Vec<String> = Vec::new();
+        for msg in &messages {
+            if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                for part in arr {
+                    let typ = part.get("type").and_then(Value::as_str).unwrap_or("");
+                    if typ == "input_audio" {
+                        if let Some(data_str) = part.pointer("/input_audio/data").and_then(Value::as_str) {
+                            let fmt_hint = part.pointer("/input_audio/format").and_then(Value::as_str);
+                            if let Some((mime, decoded)) = decode_data_or_b64(data_str, fmt_hint) {
+                                found_audio = Some((mime, decoded));
+                            }
                         }
-                    }
-                } else if typ == "text" {
-                    if let Some(t) = part.get("text").and_then(Value::as_str) {
-                        if !t.trim().is_empty() {
-                            text_prompts.push(t.trim().to_string());
+                    } else if typ == "text" {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            if !t.trim().is_empty() {
+                                text_prompts.push(t.trim().to_string());
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    if let Some((mime, audio_bytes)) = found_audio {
+        let Some((mime, audio_bytes)) = found_audio else {
+            return openai_error(StatusCode::BAD_REQUEST, "invalid input_audio data");
+        };
         let ext = if mime.contains("mp3") || mime.contains("mpeg") {
             "mp3"
         } else {
