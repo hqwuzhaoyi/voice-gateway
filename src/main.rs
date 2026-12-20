@@ -417,6 +417,7 @@ pub(crate) fn build_gateway_models_catalog(store: &Store) -> Vec<Value> {
         entry(&cfg.xiaomi_mimo_tts_model, "xiaomi_mimo", "xiaomi_mimo", &["tts", "sse"], "小米 MiMo 语音合成"),
         entry("mimo-v2.5-tts", "xiaomi_mimo", "xiaomi_mimo", &["tts", "sse"], "小米 MiMo v2.5 TTS（支持 SSE）"),
         entry("mimo-v2.5-tts-voicedesign", "xiaomi_mimo", "xiaomi_mimo", &["tts", "sse"], "小米 MiMo 音色风格控制"),
+        entry("mimo-v2.5-asr", "xiaomi_mimo", "xiaomi_mimo", &["stt"], "小米 MiMo ASR 识别"),
         entry(&cfg.xiaomi_mimo_stt_model, "xiaomi_mimo", "xiaomi_mimo", &["stt"], "小米 MiMo Multimodal STT"),
     ];
 
@@ -1002,14 +1003,16 @@ pub(crate) fn map_upstream_body(status: u16, body: &str, verbose: bool) -> Resul
     }
 }
 
-pub(crate) fn openai_error(status: StatusCode, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": { "message": message.into(), "type": "invalid_request_error" }
-        })),
-    )
-        .into_response()
+pub(crate) fn openai_error(status: StatusCode, error: impl Into<providers::UpstreamError>) -> Response {
+    let error = error.into();
+    let mut body = json!({
+        "message": error.message,
+        "type": error.error_type.as_deref().unwrap_or("invalid_request_error")
+    });
+    if let Some(code) = error.code {
+        body["code"] = code;
+    }
+    (status, Json(json!({"error": body}))).into_response()
 }
 
 // ---------------- TTS helpers ----------------
@@ -2214,6 +2217,7 @@ mod tests {
         assert!(ids.contains(&"tts-1"));
         assert!(ids.contains(&"whisper-1"));
         assert!(ids.contains(&"gpt-transcribe"));
+        assert!(ids.contains(&"mimo-v2.5-asr"));
         assert!(ids.contains(&"gpt-realtime-2.1-mini"));
         assert!(!ids.contains(&"tts-1-hd"));
         assert!(!ids.contains(&"gpt-4o-mini-tts"));
@@ -4137,6 +4141,7 @@ mod tests {
             .collect();
         assert!(ids.contains(&"tts-1"));
         assert!(ids.contains(&"gpt-transcribe"));
+        assert!(ids.contains(&"mimo-v2.5-asr"));
         assert!(ids.contains(&"gpt-realtime-2.1-mini"));
         assert!(!ids.contains(&"tts-1-hd"));
         assert!(!ids.contains(&"gpt-4o-mini-tts"));
@@ -4841,6 +4846,312 @@ mod tests {
             );
             let bytes = resp.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(&bytes[..], &wav_payload[..]);
+        }
+    }
+
+    async fn mock_base(upstream: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    fn chat_request(body: Value) -> axum::http::Request<Body> {
+        axum::http::Request::post("/v1/chat/completions")
+            .header("authorization", "Bearer bridge-key")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn chat_requires_audio_intent_before_synthesis() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let base = mock_base(Router::new().route(
+            "/v1/t2a_v2",
+            post(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({"data":{"audio":"41424344"},"base_resp":{"status_code":0}})) }
+            }),
+        ))
+        .await;
+        let state = test_state();
+        state
+            .store
+            .update_settings(SettingsPatch {
+                minimax_api_base: Some(base),
+                ..Default::default()
+            })
+            .unwrap();
+        let app = router(state);
+        let mut body =
+            json!({"model":"gpt-4.1-mini","messages":[{"role":"user","content":"Reply with: ok"}]});
+        let resp = app
+            .clone()
+            .oneshot(chat_request(body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let error: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(error["error"]["code"], "unsupported_text_chat");
+        for options in [
+            json!({"audio":{}}),
+            json!({"modalities":["audio"]}),
+            json!({"model":"tts-1"}),
+        ] {
+            let mut request = body.clone();
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(options.as_object().unwrap().clone());
+            let resp = app.clone().oneshot(chat_request(request)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        body["messages"][0]["content"] = json!([{"type":"input_audio"}]);
+        body["audio"] = json!({});
+        assert_eq!(
+            app.oneshot(chat_request(body)).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    fn transcription_request(model: &str) -> axum::http::Request<Body> {
+        let body = format!("--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFxxxx\r\n--B--\r\n");
+        axum::http::Request::post("/v1/audio/transcriptions")
+            .header("authorization", "Bearer bridge-key")
+            .header("content-type", "multipart/form-data; boundary=B")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    fn audio_chat(model: &str) -> Value {
+        json!({"model":model,"messages":[{"role":"user","content":[
+            {"type":"input_audio","input_audio":{"data":format!("data:audio/wav;base64,{}",BASE64.encode(dummy_wav_bytes()))}}
+        ]}]})
+    }
+
+    async fn gemini_only(upstream: Router) -> AppState {
+        let state = test_state_with_keys(vec![GeminiKeyConfig {
+            name: "test".into(),
+            api_key: "mock".into(),
+            monthly_limit_usd: 10.0,
+        }]);
+        state
+            .store
+            .update_settings(SettingsPatch {
+                gemini_api_base: Some(mock_base(upstream).await),
+                minimax_api_key: Some(String::new()),
+                fallback_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn explicit_stt_respects_fallback_to_gemini() {
+        let state = gemini_only(Router::new().route(
+            "/v1beta/models/gemini-3.8-flash:generateContent",
+            post(|| async {
+                Json(json!({"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}))
+            }),
+        ))
+        .await;
+        let app = router(state.clone());
+        for enabled in [false, true] {
+            state
+                .store
+                .update_settings(SettingsPatch {
+                    fallback_enabled: Some(enabled),
+                    ..Default::default()
+                })
+                .unwrap();
+            for req in [
+                transcription_request("gpt-4o-mini-transcribe"),
+                chat_request(audio_chat("mimo-v2.5-asr")),
+                transcription_request("asr-1.0"),
+            ] {
+                let resp = app.clone().oneshot(req).await.unwrap();
+                if enabled {
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(resp.headers()[PROVIDER_HEADER], "gemini:test");
+                } else {
+                    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+                }
+            }
+        }
+    }
+
+    fn add_stt_channel(state: &AppState, protocol: &str, base: &str) {
+        state
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "mock-stt".into(),
+                protocol: protocol.into(),
+                api_key: "mock".into(),
+                api_base: base.into(),
+                tts_model: String::new(),
+                stt_model: String::new(),
+                default_voice: String::new(),
+                capabilities: "stt".into(),
+                monthly_limit_usd: 20.0,
+                enabled: true,
+                extra_json: "{}".into(),
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mimo_native_asr_language_and_multimodal_prompt() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let base = mock_base(Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                tx.send(body).unwrap();
+                async { Json(json!({"choices":[{"message":{"content":"hello"}}]})) }
+            }),
+        ))
+        .await;
+        let state = test_state();
+        add_stt_channel(&state, "xiaomi_mimo", &base);
+        let app = router(state);
+        for (model, language) in [
+            ("mimo-v2.5-asr", "zh"),
+            ("mimo-v2.5-asr", "auto"),
+            ("mimo-v2.5-asr", " "),
+            ("mimo-v2.6-pro", "en"),
+        ] {
+            let mut body = audio_chat(model);
+            body["asr_options"] = json!({"language":language});
+            let resp = app.clone().oneshot(chat_request(body)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let sent = rx.try_recv().unwrap();
+            assert_eq!(sent["model"], model);
+            let parts = sent["messages"][0]["content"].as_array().unwrap();
+            assert_eq!(parts[0]["type"], "input_audio");
+            if model == "mimo-v2.6-pro" {
+                assert_eq!(parts[1]["type"], "text");
+                assert!(parts[1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Primary language: en"));
+            } else {
+                assert_eq!(parts.len(), 1);
+                if language == "zh" {
+                    assert_eq!(sent["asr_options"]["language"], "zh");
+                } else {
+                    assert!(sent.get("asr_options").is_none());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn decisive_stt_failure_preserves_client_errors() {
+        for status in [400, 401, 403, 404, 429, 503] {
+            let base = mock_base(Router::new().route("/v1/audio/transcriptions",post(move || async move {
+                (StatusCode::from_u16(status).unwrap(),Json(json!({"error":{"message":"no speech found","type":"provider_error","code":"no_speech"}})))
+            }))).await;
+            let state = test_state();
+            state
+                .store
+                .update_settings(SettingsPatch {
+                    minimax_api_key: Some(String::new()),
+                    ..Default::default()
+                })
+                .unwrap();
+            add_stt_channel(&state, "openai", &base);
+            let resp = router(state)
+                .oneshot(transcription_request("gpt-4o-mini-transcribe"))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status().as_u16(),
+                if status < 500 { status } else { 502 }
+            );
+            if status < 500 {
+                let body: Value =
+                    serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                assert_eq!(
+                    body["error"],
+                    json!({"message":"no speech found","type":"provider_error","code":"no_speech"})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_silent_stt_after_unauthorized_primary() {
+        for (candidate, expected) in [
+            (json!({"finishReason":"STOP"}), 200),
+            (json!({"content":{"parts":[]}}), 200),
+            (json!({"finishReason":"SAFETY","content":{"parts":[]}}), 502),
+        ] {
+            let state = gemini_only(Router::new().route(
+                "/v1beta/models/gemini-3.8-flash:generateContent",
+                post(move || {
+                    let candidate = candidate.clone();
+                    async move { Json(json!({"candidates":[candidate]})) }
+                }),
+            ))
+            .await;
+            let base = mock_base(Router::new().route(
+                "/v1/audio/transcriptions",
+                post(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error":{"message":"invalid key"}})),
+                    )
+                }),
+            ))
+            .await;
+            add_stt_channel(&state, "openai", &base);
+            let resp = router(state)
+                .oneshot(transcription_request("gpt-4o-mini-transcribe"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), expected);
+            if expected == 200 {
+                let body: Value =
+                    serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                assert_eq!(body, json!({"text":""}));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn minimax_stt_preserves_quota_and_rejects_malformed_errors() {
+        for (payload, expected) in [
+            (
+                r#"{"base_resp":{"status_code":1008,"status_msg":"balance"}} "#,
+                429,
+            ),
+            ("<html>broken</html>", 502),
+        ] {
+            let base = mock_base(Router::new().route(
+                "/v1/speech_to_text",
+                post(move || async move { (StatusCode::FORBIDDEN, payload) }),
+            ))
+            .await;
+            let state = test_state();
+            state
+                .store
+                .update_settings(SettingsPatch {
+                    minimax_api_base: Some(base),
+                    ..Default::default()
+                })
+                .unwrap();
+            let resp = router(state)
+                .oneshot(transcription_request("asr-1.0"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), expected);
         }
     }
 }

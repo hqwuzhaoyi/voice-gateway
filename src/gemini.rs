@@ -61,7 +61,7 @@ pub enum GeminiError {
     /// Audio payload exceeds inline request limit; caller should fall back.
     TooLarge,
     /// Transient or non-billing upstream/decode failure; caller may try next key/MiniMax.
-    Upstream(String),
+    Upstream(crate::providers::UpstreamError),
 }
 
 impl std::fmt::Display for GeminiError {
@@ -294,7 +294,7 @@ fn classify_http_error(status: StatusCode, body: &str) -> GeminiError {
     if is_billing_exhausted {
         GeminiError::QuotaDepleted(format!("HTTP {}: {snippet}", status.as_u16()))
     } else {
-        GeminiError::Upstream(format!("gemini HTTP {}: {snippet}", status.as_u16()))
+        GeminiError::Upstream(crate::providers::UpstreamError::http(status, body))
     }
 }
 
@@ -362,29 +362,29 @@ pub async fn synthesize(
         .json(&body)
         .send()
         .await
-        .map_err(|e| GeminiError::Upstream(format!("gemini TTS request failed: {e}")))?;
+        .map_err(|e| GeminiError::Upstream(format!("gemini TTS request failed: {e}").into()))?;
 
     let status = resp.status();
     let resp_text = resp
         .text()
         .await
-        .map_err(|e| GeminiError::Upstream(format!("gemini TTS read failed: {e}")))?;
+        .map_err(|e| GeminiError::Upstream(format!("gemini TTS read failed: {e}").into()))?;
 
     if !status.is_success() {
         return Err(classify_http_error(status, &resp_text));
     }
 
     let payload: Value = serde_json::from_str(&resp_text)
-        .map_err(|e| GeminiError::Upstream(format!("gemini TTS invalid JSON: {e}")))?;
+        .map_err(|e| GeminiError::Upstream(format!("gemini TTS invalid JSON: {e}").into()))?;
 
     let (mime_type, b64_data) = extract_inline_audio(&payload)?;
     let bytes = BASE64
         .decode(b64_data.trim())
-        .map_err(|e| GeminiError::Upstream(format!("gemini TTS invalid base64 audio: {e}")))?;
+        .map_err(|e| GeminiError::Upstream(format!("gemini TTS invalid base64 audio: {e}").into()))?;
 
     if bytes.is_empty() {
         return Err(GeminiError::Upstream(
-            "gemini TTS returned empty audio".to_string(),
+            "gemini TTS returned empty audio".into(),
         ));
     }
 
@@ -416,7 +416,7 @@ fn extract_inline_audio(payload: &Value) -> Result<(String, &str), GeminiError> 
         .and_then(|c| c.get("content"))
         .and_then(|c| c.get("parts"))
         .and_then(Value::as_array)
-        .ok_or_else(|| GeminiError::Upstream("gemini TTS response missing parts".to_string()))?;
+        .ok_or_else(|| GeminiError::Upstream("gemini TTS response missing parts".into()))?;
 
     for part in parts {
         if let Some(inline) = part.get("inlineData") {
@@ -432,7 +432,7 @@ fn extract_inline_audio(payload: &Value) -> Result<(String, &str), GeminiError> 
     }
 
     Err(GeminiError::Upstream(
-        "gemini TTS response missing inlineData audio".to_string(),
+        "gemini TTS response missing inlineData audio".into(),
     ))
 }
 
@@ -501,29 +501,39 @@ pub async fn transcribe(
         .json(&body)
         .send()
         .await
-        .map_err(|e| GeminiError::Upstream(format!("gemini STT request failed: {e}")))?;
+        .map_err(|e| GeminiError::Upstream(format!("gemini STT request failed: {e}").into()))?;
 
     let status = resp.status();
     let resp_text = resp
         .text()
         .await
-        .map_err(|e| GeminiError::Upstream(format!("gemini STT read failed: {e}")))?;
+        .map_err(|e| GeminiError::Upstream(format!("gemini STT read failed: {e}").into()))?;
 
     if !status.is_success() {
         return Err(classify_http_error(status, &resp_text));
     }
 
     let payload: Value = serde_json::from_str(&resp_text)
-        .map_err(|e| GeminiError::Upstream(format!("gemini STT invalid JSON: {e}")))?;
+        .map_err(|e| GeminiError::Upstream(format!("gemini STT invalid JSON: {e}").into()))?;
 
-    let parts = payload
-        .get("candidates")
-        .and_then(Value::as_array)
-        .and_then(|c| c.first())
-        .and_then(|c| c.get("content"))
-        .and_then(|c| c.get("parts"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| GeminiError::Upstream("gemini STT response missing parts".to_string()))?;
+    let candidate = payload
+        .pointer("/candidates/0")
+        .filter(|c| c.is_object())
+        .ok_or_else(|| GeminiError::Upstream("gemini STT response missing candidate".into()))?;
+    let parts = match candidate.pointer("/content/parts") {
+        Some(Value::Array(parts)) => parts.as_slice(),
+        None => &[],
+        _ => return Err(GeminiError::Upstream("invalid gemini STT parts".into())),
+    };
+    if parts.is_empty()
+        && (candidate.get("finishReason").is_some_and(|r| r != "STOP")
+            || payload.get("error").is_some()
+            || payload.pointer("/promptFeedback/blockReason").is_some())
+    {
+        return Err(GeminiError::Upstream(
+            "gemini STT response blocked or incomplete".into(),
+        ));
+    }
 
     let mut transcript = String::new();
     for part in parts {

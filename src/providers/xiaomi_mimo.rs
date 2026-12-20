@@ -55,7 +55,7 @@ fn classify_http_error(status: StatusCode, body: &str) -> ProviderError {
     {
         ProviderError::QuotaDepleted(format!("xiaomi_mimo HTTP {}: {snippet}", status.as_u16()))
     } else {
-        ProviderError::Upstream(format!("xiaomi_mimo HTTP {}: {snippet}", status.as_u16()))
+        ProviderError::Upstream(crate::providers::UpstreamError::http(status, body))
     }
 }
 
@@ -147,19 +147,19 @@ pub async fn synthesize_sync(
         .json(&body)
         .send()
         .await
-        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo TTS request failed: {e}")))?;
+        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo TTS request failed: {e}").into()))?;
 
     let status = resp.status();
     let resp_text = resp
         .text()
         .await
-        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo TTS read failed: {e}")))?;
+        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo TTS read failed: {e}").into()))?;
     if !status.is_success() {
         return Err(classify_http_error(status, &resp_text));
     }
 
     let payload: Value = serde_json::from_str(&resp_text)
-        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo TTS invalid JSON: {e}")))?;
+        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo TTS invalid JSON: {e}").into()))?;
     let b64_audio = payload
         .pointer("/choices/0/message/audio/data")
         .and_then(Value::as_str)
@@ -171,7 +171,7 @@ pub async fn synthesize_sync(
 
     let raw_bytes = BASE64
         .decode(b64_audio)
-        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo invalid base64 audio: {e}")))?;
+        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo invalid base64 audio: {e}").into()))?;
     if raw_bytes.is_empty() {
         return Err(ProviderError::Upstream("xiaomi_mimo returned empty audio".into()));
     }
@@ -186,7 +186,7 @@ pub async fn synthesize_sync(
     } else {
         let (b, c) = transcode_audio(&raw_bytes, src_mime, &req.format)
             .await
-            .map_err(|e| ProviderError::Upstream(format!("audio transcode failed: {e}")))?;
+            .map_err(|e| ProviderError::Upstream(format!("audio transcode failed: {e}").into()))?;
         (b, c.to_string())
     };
 
@@ -269,7 +269,7 @@ pub async fn synthesize_stream(
             let _ = tx
                 .send(TtsStreamEvent::Error {
                     is_quota: false,
-                    message: format!("xiaomi_mimo stream request failed: {e}"),
+                    message: format!("xiaomi_mimo stream request failed: {e}").into(),
                 })
                 .await;
             return (model.to_string(), voice_name);
@@ -281,7 +281,7 @@ pub async fn synthesize_stream(
         let err_body = resp.text().await.unwrap_or_default();
         let mapped = classify_http_error(status, &err_body);
         let (is_quota, message) = match mapped {
-            ProviderError::QuotaDepleted(m) => (true, m),
+            ProviderError::QuotaDepleted(m) => (true, m.into()),
             ProviderError::TooLarge(m) | ProviderError::Upstream(m) => (false, m),
         };
         let _ = tx.send(TtsStreamEvent::Error { is_quota, message }).await;
@@ -297,7 +297,7 @@ pub async fn synthesize_stream(
         let val = match ev {
             Ok(v) => v,
             Err(err) => {
-                let _ = tx.send(TtsStreamEvent::Error { is_quota: false, message: err }).await;
+                let _ = tx.send(TtsStreamEvent::Error { is_quota: false, message: err.into() }).await;
                 return (model.to_string(), voice_name);
             }
         };
@@ -365,32 +365,30 @@ pub async fn transcribe_sync(
     let mime = infer_audio_mime(req.content_type.as_deref(), &req.filename);
     let data_uri = format!("data:{mime};base64,{}", BASE64.encode(&req.audio));
 
-    let mut prompt =
-        "Transcribe the spoken words in this audio accurately and verbatim. Return ONLY the transcript text."
-            .to_string();
-    if let Some(lang) = req.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        prompt.push_str(&format!(" Primary language: {lang}."));
+    let lower = model.to_ascii_lowercase();
+    let native_asr = lower.starts_with("mimo-") && lower.contains("-asr");
+    let mut content = vec![json!({"type":"input_audio", "input_audio":{"data":data_uri}})];
+    if !native_asr {
+        let mut prompt =
+            "Transcribe the spoken words in this audio accurately and verbatim. Return ONLY the transcript text."
+                .to_string();
+        if let Some(lang) = req.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            prompt.push_str(&format!(" Primary language: {lang}."));
+        }
+        if let Some(hint) = req.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            prompt.push_str(&format!(" Context: {hint}"));
+        }
+        content.push(json!({"type":"text", "text":prompt}));
     }
-    if let Some(hint) = req.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        prompt.push_str(&format!(" Context: {hint}"));
-    }
-
-    let body = json!({
+    let mut body = json!({
         "model": model,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {
-                    "type": "input_audio",
-                    "input_audio": { "data": data_uri }
-                },
-                {
-                    "type": "text",
-                    "text": prompt
-                }
-            ]
-        }]
+        "messages": [{"role":"user", "content":content}]
     });
+    if native_asr {
+        if let Some(language) = &req.language {
+            body["asr_options"] = json!({"language":language});
+        }
+    }
 
     let resp = http
         .post(&url)
@@ -398,24 +396,24 @@ pub async fn transcribe_sync(
         .json(&body)
         .send()
         .await
-        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo STT request failed: {e}")))?;
+        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo STT request failed: {e}").into()))?;
 
     let status = resp.status();
     let resp_text = resp
         .text()
         .await
-        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo STT read failed: {e}")))?;
+        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo STT read failed: {e}").into()))?;
     if !status.is_success() {
         return Err(classify_http_error(status, &resp_text));
     }
 
     let payload: Value = serde_json::from_str(&resp_text)
-        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo STT invalid JSON: {e}")))?;
+        .map_err(|e| ProviderError::Upstream(format!("xiaomi_mimo STT invalid JSON: {e}").into()))?;
     let text = payload
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .map(str::trim)
-        .unwrap_or("")
+        .ok_or_else(|| ProviderError::Upstream("MiMo STT response missing content".into()))?
         .to_string();
 
     let in_tok = payload

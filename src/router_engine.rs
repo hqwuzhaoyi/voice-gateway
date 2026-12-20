@@ -12,7 +12,7 @@ use crate::canonical::{
 };
 use crate::providers::{
     self, effective_tts_model, estimate_stt_cost_usd, estimate_tts_cost_usd, provider_label,
-    ProviderError,
+    ProviderError, UpstreamError,
 };
 use crate::quota::utc_year_month;
 use crate::store::{
@@ -235,16 +235,21 @@ fn resolve_route_plan(
         };
     }
 
-    if let Some(alias) = store.resolve_model_alias(requested_model) {
-        if let Some(tp) = ProtocolKind::from_str_loose(&alias.target_protocol) {
-            let mut protocols = vec![tp];
-            if cfg.fallback_enabled {
-                for p in &order {
-                    if !protocols.contains(p) {
-                        protocols.push(*p);
-                    }
+    let protocols_for = |primary| {
+        let mut protocols = vec![primary];
+        if cfg.fallback_enabled {
+            for p in &order {
+                if !protocols.contains(p) {
+                    protocols.push(*p);
                 }
             }
+        }
+        protocols
+    };
+
+    if let Some(alias) = store.resolve_model_alias(requested_model) {
+        if let Some(tp) = ProtocolKind::from_str_loose(&alias.target_protocol) {
+            let protocols = protocols_for(tp);
             return RoutePlan {
                 protocols,
                 alias_protocol: Some(tp),
@@ -264,47 +269,20 @@ fn resolve_route_plan(
         return plan_from_route_group(store, group, requested_model, capability, current_month);
     }
 
-    if is_explicit_mimo_model(requested_model) {
+    let primary = if is_explicit_mimo_model(requested_model) {
+        Some(ProtocolKind::XiaomiMimo)
+    } else if is_explicit_minimax_model(requested_model) {
+        Some(ProtocolKind::MiniMax)
+    } else if is_explicit_openai_model(requested_model) {
+        Some(ProtocolKind::OpenAi)
+    } else if is_explicit_gemini_model(requested_model) {
+        Some(ProtocolKind::Gemini)
+    } else {
+        None
+    };
+    if let Some(primary) = primary {
         return RoutePlan {
-            protocols: vec![ProtocolKind::XiaomiMimo],
-            alias_protocol: None,
-            alias_model: None,
-            alias_voice: None,
-            group: None,
-            apply_group_model_default: false,
-        };
-    }
-    if is_explicit_minimax_model(requested_model) {
-        return RoutePlan {
-            protocols: vec![ProtocolKind::MiniMax],
-            alias_protocol: None,
-            alias_model: None,
-            alias_voice: None,
-            group: None,
-            apply_group_model_default: false,
-        };
-    }
-    if is_explicit_openai_model(requested_model) {
-        return RoutePlan {
-            protocols: vec![ProtocolKind::OpenAi],
-            alias_protocol: None,
-            alias_model: None,
-            alias_voice: None,
-            group: None,
-            apply_group_model_default: false,
-        };
-    }
-    if is_explicit_gemini_model(requested_model) {
-        let mut protocols = vec![ProtocolKind::Gemini];
-        if cfg.fallback_enabled {
-            for p in &order {
-                if !protocols.contains(p) {
-                    protocols.push(*p);
-                }
-            }
-        }
-        return RoutePlan {
-            protocols,
+            protocols: protocols_for(primary),
             alias_protocol: None,
             alias_model: None,
             alias_voice: None,
@@ -382,11 +360,14 @@ fn candidates_for_step(
     Some(store.eligible_channels(proto, capability, est_usd, month))
 }
 
-fn failure_status(all_exhausted: bool, any_key_attempted: bool, last_status: Option<StatusCode>) -> StatusCode {
-    if all_exhausted && (!any_key_attempted || last_status != Some(StatusCode::BAD_GATEWAY)) {
-        StatusCode::TOO_MANY_REQUESTS
-    } else {
-        last_status.unwrap_or(StatusCode::BAD_GATEWAY)
+fn failure_status(all_exhausted: bool, last_error: Option<&UpstreamError>) -> StatusCode {
+    match last_error {
+        Some(err) => err
+            .status
+            .filter(StatusCode::is_client_error)
+            .unwrap_or(StatusCode::BAD_GATEWAY),
+        None if all_exhausted => StatusCode::TOO_MANY_REQUESTS,
+        None => StatusCode::BAD_GATEWAY,
     }
 }
 
@@ -395,14 +376,14 @@ pub(crate) async fn execute_canonical_tts(
     req: CanonicalTtsRequest,
     force_protocol: Option<ProtocolKind>,
     force_channel_id: Option<i64>,
-) -> Result<CanonicalTtsResponse, (StatusCode, String)> {
+) -> Result<CanonicalTtsResponse, (StatusCode, UpstreamError)> {
     let started = Instant::now();
     let cfg = state.store.runtime_config();
     let (utc_year, current_month) = utc_year_month(SystemTime::now());
 
     let plan = if let Some(cid) = force_channel_id {
         let Some(ch) = state.store.get_channel_by_id(cid) else {
-            return Err((StatusCode::NOT_FOUND, format!("channel id {cid} not found")));
+            return Err((StatusCode::NOT_FOUND, format!("channel id {cid} not found").into()));
         };
         RoutePlan {
             protocols: vec![ch.protocol],
@@ -443,9 +424,8 @@ pub(crate) async fn execute_canonical_tts(
     )];
     let mut rate_limited = false;
     let mut all_exhausted = false;
-    let mut any_attempted = false;
-    let mut last_err: Option<String> = None;
-    let mut last_status: Option<StatusCode> = None;
+    let mut last_err: Option<UpstreamError> = None;
+    let mut quota_error = None;
     let explicit_force = force_protocol.is_some() || force_channel_id.is_some();
 
     for (proto_idx, proto) in plan.protocols.iter().enumerate() {
@@ -502,7 +482,6 @@ pub(crate) async fn execute_canonical_tts(
             let mut step_req = req.clone();
             step_req.instructions = step_instructions;
             attempt_in_proto = true;
-            any_attempted = true;
             let step_start = Instant::now();
             match providers::synthesize_sync(
                 &state.http,
@@ -578,10 +557,10 @@ pub(crate) async fn execute_canonical_tts(
                         &msg,
                         step_start.elapsed().as_millis() as u64,
                     ));
-                    last_err = Some(msg);
+                    quota_error = Some(msg.into());
                 }
                 Err(ProviderError::TooLarge(msg)) | Err(ProviderError::Upstream(msg)) => {
-                    if msg.contains("HTTP 429") {
+                    if msg.status == Some(StatusCode::TOO_MANY_REQUESTS) {
                         rate_limited = true;
                     }
                     tracing::warn!(channel = %ch.name, protocol = %proto, error = %msg, "TTS upstream failed");
@@ -589,16 +568,15 @@ pub(crate) async fn execute_canonical_tts(
                         "tts",
                         proto.as_str(),
                         Some(&ch.name),
-                        if msg.contains("HTTP 429") {
+                        if msg.status == Some(StatusCode::TOO_MANY_REQUESTS) {
                             "rate_limited"
                         } else {
                             "error"
                         },
-                        &msg,
+                        &msg.message,
                         step_start.elapsed().as_millis() as u64,
                     ));
                     last_err = Some(msg);
-                    last_status = Some(StatusCode::BAD_GATEWAY);
                 }
             }
         }
@@ -612,8 +590,8 @@ pub(crate) async fn execute_canonical_tts(
         }
     }
 
-    let status = failure_status(all_exhausted, any_attempted, last_status);
-    let msg = last_err.unwrap_or_else(|| "no configured TTS provider succeeded".to_string());
+    let status = failure_status(all_exhausted, last_err.as_ref());
+    let msg = last_err.or(quota_error).unwrap_or_else(|| "no configured TTS provider succeeded".into());
     state.store.record_request(NewRequestLog {
         kind: "tts".into(),
         status_code: status.as_u16(),
@@ -629,7 +607,7 @@ pub(crate) async fn execute_canonical_tts(
         cost_usd: 0.0,
         fallback_used: false,
         rate_limited,
-        error_msg: Some(msg.clone()),
+        error_msg: Some(msg.to_string()),
         trace_json: Some(json!(trace).to_string()),
     });
     Err((status, msg))
@@ -642,14 +620,14 @@ pub(crate) async fn execute_canonical_tts_stream(
     req: CanonicalTtsRequest,
     force_protocol: Option<ProtocolKind>,
     force_channel_id: Option<i64>,
-) -> Result<TtsStreamSession, (StatusCode, String)> {
+) -> Result<TtsStreamSession, (StatusCode, UpstreamError)> {
     let started = Instant::now();
     let cfg = state.store.runtime_config();
     let (utc_year, current_month) = utc_year_month(SystemTime::now());
 
     let plan = if let Some(cid) = force_channel_id {
         let Some(ch) = state.store.get_channel_by_id(cid) else {
-            return Err((StatusCode::NOT_FOUND, format!("channel id {cid} not found")));
+            return Err((StatusCode::NOT_FOUND, format!("channel id {cid} not found").into()));
         };
         RoutePlan {
             protocols: vec![ch.protocol],
@@ -680,9 +658,8 @@ pub(crate) async fn execute_canonical_tts_stream(
     )];
     let mut rate_limited = false;
     let mut all_exhausted = false;
-    let mut any_attempted = false;
-    let mut last_err: Option<String> = None;
-    let mut last_status: Option<StatusCode> = None;
+    let mut last_err: Option<UpstreamError> = None;
+    let mut quota_error = None;
     let explicit_force = force_protocol.is_some() || force_channel_id.is_some();
 
     for (proto_idx, proto) in plan.protocols.iter().enumerate() {
@@ -739,7 +716,6 @@ pub(crate) async fn execute_canonical_tts_stream(
             let override_model = ov_m_ref.map(ToString::to_string);
             let override_voice = ov_v_ref.map(ToString::to_string);
             attempt_in_proto = true;
-            any_attempted = true;
             let step_start = Instant::now();
             let (tx_inner, mut rx_inner) = mpsc::channel::<TtsStreamEvent>(64);
             let http = state.http.clone();
@@ -826,7 +802,7 @@ pub(crate) async fn execute_canonical_tts_stream(
                                     break;
                                 }
                                 TtsStreamEvent::Error { message, .. } => {
-                                    err_msg = Some(message.clone());
+                                    err_msg = Some(message.to_string());
                                     let _ = tx_pub.send(ev).await;
                                     break;
                                 }
@@ -892,7 +868,7 @@ pub(crate) async fn execute_canonical_tts_stream(
                     if is_quota {
                         state.store.mark_channel_exhausted(&current_month, ch.id);
                     }
-                    if message.contains("HTTP 429") {
+                    if message.status == Some(StatusCode::TOO_MANY_REQUESTS) {
                         rate_limited = true;
                     }
                     trace.push(trace_step(
@@ -900,17 +876,17 @@ pub(crate) async fn execute_canonical_tts_stream(
                         proto.as_str(),
                         Some(&ch.name),
                         if is_quota { "quota_depleted" } else { "error" },
-                        &message,
+                        &message.message,
                         step_start.elapsed().as_millis() as u64,
                     ));
-                    last_err = Some(message);
-                    if !is_quota {
-                        last_status = Some(StatusCode::BAD_GATEWAY);
+                    if is_quota {
+                        quota_error = Some(message);
+                    } else {
+                        last_err = Some(message);
                     }
                 }
                 _ => {
                     last_err = Some("stream closed unexpectedly before first chunk".into());
-                    last_status = Some(StatusCode::BAD_GATEWAY);
                 }
             }
         }
@@ -925,8 +901,8 @@ pub(crate) async fn execute_canonical_tts_stream(
         }
     }
 
-    let status = failure_status(all_exhausted, any_attempted, last_status);
-    let msg = last_err.unwrap_or_else(|| "no configured streaming TTS provider succeeded".into());
+    let status = failure_status(all_exhausted, last_err.as_ref());
+    let msg = last_err.or(quota_error).unwrap_or_else(|| "no configured streaming TTS provider succeeded".into());
     state.store.record_request(NewRequestLog {
         kind: "tts".into(),
         status_code: status.as_u16(),
@@ -942,7 +918,7 @@ pub(crate) async fn execute_canonical_tts_stream(
         cost_usd: 0.0,
         fallback_used: false,
         rate_limited,
-        error_msg: Some(msg.clone()),
+        error_msg: Some(msg.to_string()),
         trace_json: Some(json!(trace).to_string()),
     });
     Err((status, msg))
@@ -953,14 +929,14 @@ pub(crate) async fn execute_canonical_stt(
     req: CanonicalSttRequest,
     force_protocol: Option<ProtocolKind>,
     force_channel_id: Option<i64>,
-) -> Result<CanonicalSttResponse, (StatusCode, String)> {
+) -> Result<CanonicalSttResponse, (StatusCode, UpstreamError)> {
     let started = Instant::now();
     let cfg = state.store.runtime_config();
     let (utc_year, current_month) = utc_year_month(SystemTime::now());
 
     let plan = if let Some(cid) = force_channel_id {
         let Some(ch) = state.store.get_channel_by_id(cid) else {
-            return Err((StatusCode::NOT_FOUND, format!("channel id {cid} not found")));
+            return Err((StatusCode::NOT_FOUND, format!("channel id {cid} not found").into()));
         };
         RoutePlan {
             protocols: vec![ch.protocol],
@@ -1000,9 +976,8 @@ pub(crate) async fn execute_canonical_stt(
     )];
     let mut rate_limited = false;
     let mut all_exhausted = false;
-    let mut any_attempted = false;
-    let mut last_err: Option<String> = None;
-    let mut last_status: Option<StatusCode> = None;
+    let mut last_err: Option<UpstreamError> = None;
+    let mut quota_error = None;
     let explicit_force = force_protocol.is_some() || force_channel_id.is_some();
 
     for (proto_idx, proto) in plan.protocols.iter().enumerate() {
@@ -1056,7 +1031,6 @@ pub(crate) async fn execute_canonical_stt(
         for ch in candidates {
             let override_model = stt_override_model_for_step(&plan, *proto, &ch);
             attempt_in_proto = true;
-            any_attempted = true;
             let step_start = Instant::now();
             match providers::transcribe_sync(
                 &state.http,
@@ -1127,7 +1101,7 @@ pub(crate) async fn execute_canonical_stt(
                         &msg,
                         step_start.elapsed().as_millis() as u64,
                     ));
-                    last_err = Some(msg);
+                    quota_error = Some(msg.into());
                 }
                 Err(ProviderError::TooLarge(msg)) => {
                     trace.push(trace_step(
@@ -1135,31 +1109,29 @@ pub(crate) async fn execute_canonical_stt(
                         proto.as_str(),
                         Some(&ch.name),
                         "too_large",
-                        &msg,
+                        &msg.message,
                         step_start.elapsed().as_millis() as u64,
                     ));
                     last_err = Some(msg);
-                    last_status = Some(StatusCode::BAD_GATEWAY);
                     break;
                 }
                 Err(ProviderError::Upstream(msg)) => {
-                    if msg.contains("HTTP 429") {
+                    if msg.status == Some(StatusCode::TOO_MANY_REQUESTS) {
                         rate_limited = true;
                     }
                     trace.push(trace_step(
                         "stt",
                         proto.as_str(),
                         Some(&ch.name),
-                        if msg.contains("HTTP 429") {
+                        if msg.status == Some(StatusCode::TOO_MANY_REQUESTS) {
                             "rate_limited"
                         } else {
                             "error"
                         },
-                        &msg,
+                        &msg.message,
                         step_start.elapsed().as_millis() as u64,
                     ));
                     last_err = Some(msg);
-                    last_status = Some(StatusCode::BAD_GATEWAY);
                 }
             }
         }
@@ -1173,8 +1145,8 @@ pub(crate) async fn execute_canonical_stt(
         }
     }
 
-    let status = failure_status(all_exhausted, any_attempted, last_status);
-    let msg = last_err.unwrap_or_else(|| "no configured STT provider succeeded".to_string());
+    let status = failure_status(all_exhausted, last_err.as_ref());
+    let msg = last_err.or(quota_error).unwrap_or_else(|| "no configured STT provider succeeded".into());
     state.store.record_request(NewRequestLog {
         kind: "stt".into(),
         status_code: status.as_u16(),
@@ -1190,7 +1162,7 @@ pub(crate) async fn execute_canonical_stt(
         cost_usd: 0.0,
         fallback_used: false,
         rate_limited,
-        error_msg: Some(msg.clone()),
+        error_msg: Some(msg.to_string()),
         trace_json: Some(json!(trace).to_string()),
     });
     Err((status, msg))

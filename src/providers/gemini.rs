@@ -52,7 +52,7 @@ pub async fn synthesize_sync(
 
     let (out_bytes, ct) = gemini::transcode_audio(&audio.bytes, &audio.mime_type, &req.format)
         .await
-        .map_err(|e| ProviderError::Upstream(format!("audio transcode failed: {e}")))?;
+        .map_err(|e| ProviderError::Upstream(format!("audio transcode failed: {e}").into()))?;
 
     let charge = audio.charge;
     Ok((
@@ -118,7 +118,7 @@ pub async fn synthesize_stream(
             let _ = tx
                 .send(TtsStreamEvent::Error {
                     is_quota: false,
-                    message: format!("gemini stream request failed: {e}"),
+                    message: format!("gemini stream request failed: {e}").into(),
                 })
                 .await;
             return (model.to_string(), voice_name);
@@ -134,11 +134,7 @@ pub async fn synthesize_stream(
         let _ = tx
             .send(TtsStreamEvent::Error {
                 is_quota,
-                message: format!(
-                    "gemini HTTP {}: {}",
-                    status.as_u16(),
-                    err_body.chars().take(240).collect::<String>()
-                ),
+                message: super::UpstreamError::http(status, &err_body),
             })
             .await;
         return (model.to_string(), voice_name);
@@ -155,7 +151,7 @@ pub async fn synthesize_stream(
         let val = match ev {
             Ok(v) => v,
             Err(err) => {
-                let _ = tx.send(TtsStreamEvent::Error { is_quota: false, message: err }).await;
+                let _ = tx.send(TtsStreamEvent::Error { is_quota: false, message: err.into() }).await;
                 return (model.to_string(), voice_name);
             }
         };
@@ -230,7 +226,7 @@ pub async fn synthesize_stream(
                 let _ = tx
                     .send(TtsStreamEvent::Error {
                         is_quota: false,
-                        message: format!("audio transcode failed: {e}"),
+                        message: format!("audio transcode failed: {e}").into(),
                     })
                     .await;
                 return (model.to_string(), voice_name);

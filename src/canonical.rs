@@ -182,6 +182,6 @@ pub enum TtsStreamEvent {
     },
     Error {
         is_quota: bool,
-        message: String,
+        message: crate::providers::UpstreamError,
     },
 }

@@ -2724,7 +2724,7 @@ fn load_settings_map(conn: &Connection) -> anyhow::Result<BTreeMap<String, Strin
 }
 
 fn strip_group_prefix(raw: &str) -> Option<&str> {
-    if raw.len() > 6 && raw[..6].eq_ignore_ascii_case("group/") {
+    if raw.len() > 6 && raw.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("group/")) {
         Some(raw[6..].trim())
     } else {
         None
