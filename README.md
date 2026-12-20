@@ -134,6 +134,13 @@ HTTP TTS & STT requests (`CanonicalTtsRequest` / `CanonicalSttRequest`) resolve 
 
 > **Realtime WebSocket (`GET /v1/realtime`)**: Bypasses HTTP protocol translation and connects directly across active `openai` pool channels in priority order (defaulting to `model=gpt-realtime-2.1-mini` when neither `model` nor `intent` such as `intent=transcription` is supplied), failing over across channels before sending `101 Switching Protocols` if an upstream rejects the handshake.
 
+**Voxt voice channels** use the same pre-upgrade failover within each provider pool. Supply a gateway credential to the client. The gateway replaces it with the channel key upstream.
+
+- Gemini Live uses `GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` and the existing Gemini pool. The client selects the model in its setup frame.
+- Bailian uses `GET /api-ws/v1/realtime?model=qwen3-asr-flash-realtime`. The model defaults to this value when omitted. Create a channel through authenticated `POST /api/admin/channels` with `{"name":"bailian","protocol":"dashscope","api_key":"<channel-key>","enabled":true}`. Optional `api_base` defaults to `https://dashscope.aliyuncs.com`. Manage these realtime-only channels via the admin API. HTTP routing groups and the console's HTTP probe exclude them.
+- To retain client model names on a compatible OpenAI channel, set its `extra_json` string to `{"passthrough_models":true}`. This leaves provider selection unchanged.
+
+
 ---
 
 ## Companion Client

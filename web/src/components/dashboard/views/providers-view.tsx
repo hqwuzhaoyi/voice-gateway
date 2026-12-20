@@ -729,6 +729,9 @@ export function ProvidersView({
                                   {hostBadge}
                                 </span>
                               ) : null}
+                              {raw.capabilities === "realtime" ? (
+                                <span className="mono text-xs">Realtime WS</span>
+                              ) : null}
                               {caps.tts ? (
                                 <span className="mono text-[10px] px-1.5 py-0.5 rounded border border-border text-muted-foreground">
                                   TTS
@@ -799,7 +802,7 @@ export function ProvidersView({
                                 variant="outline"
                                 size="sm"
                                 sound={false}
-                                disabled={probingId === raw.id}
+                                disabled={!meta || probingId === raw.id}
                                 onClick={() => void handleProbeChannel(raw)}
                                 className="h-7 px-2 rounded-[6px] text-xs"
                               >
@@ -824,6 +827,7 @@ export function ProvidersView({
                                 variant="ghost"
                                 size="sm"
                                 sound={false}
+                                disabled={!meta}
                                 onClick={() => openEditDrawer(raw)}
                                 className="h-7 px-2 rounded-[6px] text-xs"
                               >

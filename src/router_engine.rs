@@ -102,7 +102,7 @@ fn plan_from_route_group(
         .iter()
         .enumerate()
         .filter(|(_, m)| m.enabled)
-        .filter_map(|(idx, m)| ProtocolKind::from_str_loose(&m.protocol).map(|pk| (idx, pk)))
+        .filter_map(|(idx, m)| ProtocolKind::from_http(&m.protocol).map(|pk| (idx, pk)))
         .collect();
 
     if group.strategy == "quota_first" && enabled_members.len() > 1 {
@@ -139,7 +139,7 @@ fn group_member_for(
     plan.group.as_ref().and_then(|g| {
         g.members
             .iter()
-            .find(|m| m.enabled && ProtocolKind::from_str_loose(&m.protocol) == Some(proto))
+            .find(|m| m.enabled && ProtocolKind::from_http(&m.protocol) == Some(proto))
     })
 }
 
@@ -194,9 +194,16 @@ fn stt_override_model_for_step<'a>(
     plan: &'a RoutePlan,
     proto: ProtocolKind,
     ch: &ChannelRecord,
+    requested_model: Option<&str>,
 ) -> Option<&'a str> {
     if plan.alias_protocol == Some(proto) {
         return plan.alias_model.as_deref();
+    }
+    // Whisper selects the default group but is also a valid upstream model.
+    if requested_model.is_some_and(|m| m.trim().eq_ignore_ascii_case("whisper-1"))
+        && ch.passthrough_models()
+    {
+        return None;
     }
     let member = group_member_for(plan, proto)?;
     let is_default_group = plan.group.as_ref().is_some_and(|g| g.is_default);
@@ -221,7 +228,7 @@ fn resolve_route_plan(
     let order: Vec<ProtocolKind> = cfg
         .routing_order
         .iter()
-        .filter_map(|s| ProtocolKind::from_str_loose(s))
+        .filter_map(|s| ProtocolKind::from_http(s))
         .collect();
 
     if let Some(fp) = force_protocol {
@@ -248,7 +255,7 @@ fn resolve_route_plan(
     };
 
     if let Some(alias) = store.resolve_model_alias(requested_model) {
-        if let Some(tp) = ProtocolKind::from_str_loose(&alias.target_protocol) {
+        if let Some(tp) = ProtocolKind::from_http(&alias.target_protocol) {
             let protocols = protocols_for(tp);
             return RoutePlan {
                 protocols,
@@ -1029,7 +1036,8 @@ pub(crate) async fn execute_canonical_stt(
 
         let mut attempt_in_proto = false;
         for ch in candidates {
-            let override_model = stt_override_model_for_step(&plan, *proto, &ch);
+            let override_model =
+                stt_override_model_for_step(&plan, *proto, &ch, req.requested_model.as_deref());
             attempt_in_proto = true;
             let step_start = Instant::now();
             match providers::transcribe_sync(

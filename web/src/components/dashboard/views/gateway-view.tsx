@@ -448,8 +448,8 @@ ${wsBase}/v1/realtime?intent=transcription
               </div>
               <p className="text-xs text-muted-foreground">
                 {tr(
-                  `${data.models.length} 个模型 · 4 种协议，一个地址 · ${data.active_channels}/${data.total_channels} 上游通道活跃`,
-                  `${data.models.length} models · 4 protocols, one gateway · ${data.active_channels}/${data.total_channels} upstream channels active`,
+                  `${data.models.length} 个模型 · ${data.protocols.length} 种协议，一个地址 · ${data.active_channels}/${data.total_channels} 上游通道活跃`,
+                  `${data.models.length} models · ${data.protocols.length} protocols, one gateway · ${data.active_channels}/${data.total_channels} upstream channels active`,
                 )}
               </p>
             </div>

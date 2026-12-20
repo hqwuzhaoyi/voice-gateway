@@ -98,6 +98,7 @@ pub fn effective_base<'a>(ch: &'a ChannelRecord, cfg: &'a RuntimeConfig) -> &'a 
         ProtocolKind::Gemini => cfg.gemini_api_base.as_str(),
         ProtocolKind::OpenAi => cfg.openai_api_base.as_str(),
         ProtocolKind::MiniMax => cfg.minimax_api_base.as_str(),
+        ProtocolKind::DashScope => ch.protocol.default_base_url(),
         ProtocolKind::XiaomiMimo => cfg.xiaomi_mimo_api_base.as_str(),
     }
 }
@@ -112,12 +113,13 @@ pub fn effective_tts_model(
             ProtocolKind::Gemini => cfg.gemini_tts_model.as_str(),
             ProtocolKind::OpenAi => cfg.openai_tts_model.as_str(),
             ProtocolKind::MiniMax => cfg.minimax_tts_model.as_str(),
+            ProtocolKind::DashScope => "",
             ProtocolKind::XiaomiMimo => cfg.xiaomi_mimo_tts_model.as_str(),
         }
     } else {
         ch.tts_model.trim()
     };
-    select_model_for_protocol(ch.protocol, requested_model, channel_default)
+    select_model_for_protocol(ch, requested_model, channel_default)
 }
 
 pub fn effective_stt_model(
@@ -130,12 +132,13 @@ pub fn effective_stt_model(
             ProtocolKind::Gemini => cfg.gemini_stt_model.as_str(),
             ProtocolKind::OpenAi => cfg.openai_stt_model.as_str(),
             ProtocolKind::MiniMax => cfg.minimax_stt_model.as_str(),
+            ProtocolKind::DashScope => "",
             ProtocolKind::XiaomiMimo => cfg.xiaomi_mimo_stt_model.as_str(),
         }
     } else {
         ch.stt_model.trim()
     };
-    select_model_for_protocol(ch.protocol, requested_model, channel_default)
+    select_model_for_protocol(ch, requested_model, channel_default)
 }
 
 pub fn effective_default_voice<'a>(ch: &'a ChannelRecord, cfg: &'a RuntimeConfig) -> &'a str {
@@ -147,12 +150,13 @@ pub fn effective_default_voice<'a>(ch: &'a ChannelRecord, cfg: &'a RuntimeConfig
         ProtocolKind::Gemini => cfg.gemini_default_voice.as_str(),
         ProtocolKind::OpenAi => cfg.openai_default_voice.as_str(),
         ProtocolKind::MiniMax => cfg.minimax_default_voice.as_str(),
+        ProtocolKind::DashScope => "",
         ProtocolKind::XiaomiMimo => cfg.xiaomi_mimo_default_voice.as_str(),
     }
 }
 
-pub fn select_model_for_protocol(
-    protocol: ProtocolKind,
+fn select_model_for_protocol(
+    ch: &ChannelRecord,
     requested: Option<&str>,
     default_model: &str,
 ) -> String {
@@ -160,7 +164,7 @@ pub fn select_model_for_protocol(
         return default_model.to_string();
     };
     let lower = raw.to_ascii_lowercase();
-    match protocol {
+    match ch.protocol {
         ProtocolKind::Gemini => {
             if lower.starts_with("gemini-") {
                 raw.to_string()
@@ -171,7 +175,8 @@ pub fn select_model_for_protocol(
         ProtocolKind::OpenAi => {
             if lower.starts_with("openai/") {
                 raw[7..].trim().to_string()
-            } else if lower.starts_with("gpt-transcribe")
+            } else if ch.passthrough_models()
+                || lower.starts_with("gpt-transcribe")
                 || (lower.starts_with("gpt-4o") && lower.contains("transcribe"))
             {
                 raw.to_string()
@@ -186,6 +191,7 @@ pub fn select_model_for_protocol(
                 default_model.to_string()
             }
         }
+        ProtocolKind::DashScope => String::new(),
         ProtocolKind::XiaomiMimo => {
             if lower.starts_with("xiaomi/") {
                 raw[7..].trim().to_string()
@@ -218,7 +224,7 @@ pub fn estimate_tts_cost_usd(
         ProtocolKind::Gemini => crate::gemini::estimate_tts_cost_usd(chars, &model, utc_year),
         ProtocolKind::OpenAi => crate::openai_upstream::estimate_tts_cost_usd(chars, &model),
         ProtocolKind::XiaomiMimo => (chars as f64 / 1000.0) * 0.002,
-        ProtocolKind::MiniMax => 0.0,
+        ProtocolKind::MiniMax | ProtocolKind::DashScope => 0.0,
     }
 }
 
@@ -234,7 +240,7 @@ pub fn estimate_stt_cost_usd(
         ProtocolKind::Gemini => crate::gemini::estimate_stt_cost_usd(bytes, &model, utc_year),
         ProtocolKind::OpenAi => crate::openai_upstream::estimate_stt_cost_usd(bytes, &model),
         ProtocolKind::XiaomiMimo => ((bytes as f64 / 24_000.0).max(1.0) / 60.0) * 0.002,
-        ProtocolKind::MiniMax => 0.0,
+        ProtocolKind::MiniMax | ProtocolKind::DashScope => 0.0,
     }
 }
 
@@ -266,6 +272,7 @@ pub async fn synthesize_sync(
         ProtocolKind::MiniMax => {
             minimax::synthesize_sync(http, ch, cfg, &model, requested_voice, req).await
         }
+        ProtocolKind::DashScope => Err(ProviderError::Upstream("DashScope requires realtime WebSocket".into())),
         ProtocolKind::XiaomiMimo => {
             xiaomi_mimo::synthesize_sync(http, ch, cfg, &model, requested_voice, req).await
         }
@@ -303,6 +310,13 @@ pub async fn synthesize_stream(
         ProtocolKind::MiniMax => {
             minimax::synthesize_stream(http, ch, cfg, &model, requested_voice, req, tx).await
         }
+        ProtocolKind::DashScope => {
+            let _ = tx.send(TtsStreamEvent::Error {
+                is_quota: false,
+                message: "DashScope requires realtime WebSocket".into(),
+            }).await;
+            (String::new(), String::new())
+        }
         ProtocolKind::XiaomiMimo => {
             xiaomi_mimo::synthesize_stream(http, ch, cfg, &model, requested_voice, req, tx).await
         }
@@ -327,6 +341,7 @@ pub async fn transcribe_sync(
         ProtocolKind::Gemini => gemini::transcribe_sync(http, ch, cfg, &model, req, utc_year).await,
         ProtocolKind::OpenAi => openai::transcribe_sync(http, ch, cfg, &model, req).await,
         ProtocolKind::MiniMax => minimax::transcribe_sync(http, ch, cfg, &model, req).await,
+        ProtocolKind::DashScope => Err(ProviderError::Upstream("DashScope requires realtime WebSocket".into())),
         ProtocolKind::XiaomiMimo => {
             xiaomi_mimo::transcribe_sync(http, ch, cfg, &model, req).await
         }
@@ -354,6 +369,7 @@ pub async fn probe_channel(
             let ms = minimax::probe(http, base, &ch.api_key, &model, effective_default_voice(ch, cfg)).await?;
             Ok((model, ms))
         }
+        ProtocolKind::DashScope => Err("DashScope requires realtime WebSocket".into()),
         ProtocolKind::XiaomiMimo => {
             let ms = xiaomi_mimo::probe(http, base, &ch.api_key).await?;
             Ok((base.to_string(), ms))

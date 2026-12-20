@@ -183,6 +183,7 @@ async fn main() -> anyhow::Result<()> {
         && !store.has_enabled_keys()
         && !store.has_enabled_openai_keys()
         && !store.has_enabled_protocol(ProtocolKind::XiaomiMimo)
+        && !store.has_enabled_protocol(ProtocolKind::DashScope)
         && store.key_summaries().is_empty()
     {
         tracing::warn!(
@@ -299,6 +300,8 @@ fn router(state: AppState) -> Router {
         .route("/v1/audio/speech/voices", get(ingress::openai_list_voices))
         .route("/v1/models", get(ingress::openai_list_models))
         .route("/v1/realtime", get(realtime::openai_realtime_ws))
+        .route(realtime::DASHSCOPE_PATH, get(realtime::dashscope_ws))
+        .route(realtime::GEMINI_LIVE_PATH, get(realtime::gemini_live_ws))
         // Gemini native (:generateContent / :streamGenerateContent)
         .route("/v1beta/models/{model_action}", post(ingress::gemini_models_action))
         // MiniMax native (t2a_v2 + speech_to_text)
@@ -346,7 +349,7 @@ async fn index(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "service": "voice-gateway",
         "version": env!("CARGO_PKG_VERSION"),
-        "protocols": ["openai", "gemini", "minimax", "xiaomi_mimo"],
+        "protocols": ["openai", "gemini", "minimax", "xiaomi_mimo", "dashscope"],
         "endpoints": [
             "/v1/audio/transcriptions",
             "/v1/audio/translations",
@@ -355,6 +358,8 @@ async fn index(State(state): State<AppState>) -> Json<Value> {
             "/v1/audio/speech/voices",
             "/v1/models",
             "/v1/realtime",
+            realtime::GEMINI_LIVE_PATH,
+            realtime::DASHSCOPE_PATH,
             "/v1beta/models/{model}:generateContent",
             "/v1beta/models/{model}:streamGenerateContent",
             "/v1/t2a_v2",
@@ -365,7 +370,11 @@ async fn index(State(state): State<AppState>) -> Json<Value> {
         "routing_order": cfg.routing_order,
         "gemini_tts_model": cfg.gemini_tts_model,
         "gemini_stt_model": cfg.gemini_stt_model,
-        "openai_tts_model": cfg.openai_tts_model,
+        "openai_tts_model": if canonical::is_deprecated_openai_tts_model(&cfg.openai_tts_model) {
+            ""
+        } else {
+            &cfg.openai_tts_model
+        },
         "openai_stt_model": cfg.openai_stt_model,
         "xiaomi_mimo_tts_model": cfg.xiaomi_mimo_tts_model,
         "xiaomi_mimo_stt_model": cfg.xiaomi_mimo_stt_model,
@@ -407,6 +416,7 @@ pub(crate) fn build_gateway_models_catalog(store: &Store) -> Vec<Value> {
         entry("gpt-transcribe", "openai", "openai", &["stt"], "OpenAI 语音转写"),
         entry("gpt-4o-mini-transcribe", "openai", "openai", &["stt"], "OpenAI 轻量语音转写"),
         entry("gpt-4o-transcribe", "openai", "openai", &["stt"], "OpenAI 高精度语音转写"),
+        entry(realtime::DASHSCOPE_MODEL, "aliyun", "dashscope", &["realtime"], "阿里云百炼实时语音识别"),
         entry("gpt-realtime-2.1-mini", "openai", "openai", &["realtime", "ws", "tts", "stt"], "OpenAI Realtime WebSocket 默认实时语音/转写模型"),
         entry("gpt-realtime", "openai", "openai", &["realtime", "ws", "tts", "stt"], "OpenAI Realtime 全双工实时语音模型"),
         entry(&cfg.gemini_tts_model, "google", "gemini", &["tts", "sse"], "Gemini 默认语音合成"),
@@ -511,6 +521,7 @@ fn protocol_prebuilt_voices(proto: ProtocolKind) -> &'static [&'static str] {
     match proto {
         ProtocolKind::Gemini => crate::gemini::GEMINI_PREBUILT_VOICES,
         ProtocolKind::MiniMax => crate::providers::minimax::MINIMAX_PREBUILT_VOICES,
+        ProtocolKind::DashScope => &[],
         ProtocolKind::XiaomiMimo => crate::providers::xiaomi_mimo::MIMO_VOICES,
         ProtocolKind::OpenAi => crate::openai_upstream::OPENAI_PREBUILT_VOICES,
     }
@@ -530,6 +541,7 @@ fn protocol_global_default_voice(proto: ProtocolKind, cfg: &store::RuntimeConfig
         ProtocolKind::Gemini => cfg.gemini_default_voice.trim(),
         ProtocolKind::OpenAi => cfg.openai_default_voice.trim(),
         ProtocolKind::MiniMax => cfg.minimax_default_voice.trim(),
+        ProtocolKind::DashScope => "",
         ProtocolKind::XiaomiMimo => cfg.xiaomi_mimo_default_voice.trim(),
     };
     if configured.is_empty() {
@@ -550,7 +562,7 @@ fn ordered_enabled_group_members(
         .enumerate()
         .filter(|(_, m)| m.enabled)
         .filter_map(|(idx, m)| {
-            let pk = ProtocolKind::from_str_loose(&m.protocol)?;
+            let pk = ProtocolKind::from_http(&m.protocol)?;
             let voice = {
                 let trimmed = m.voice.trim();
                 if trimmed.is_empty() {
@@ -688,7 +700,7 @@ pub(crate) fn build_gateway_voices_catalog(
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    if let Some(proto) = provider.and_then(ProtocolKind::from_str_loose) {
+    if let Some(proto) = provider.and_then(ProtocolKind::from_http) {
         append_protocol_voices(
             &mut out,
             &mut seen,
@@ -704,7 +716,7 @@ pub(crate) fn build_gateway_voices_catalog(
 
     if let Some(raw_model) = model.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(alias) = store.resolve_model_alias(Some(raw_model)) {
-            if let Some(tp) = ProtocolKind::from_str_loose(&alias.target_protocol) {
+            if let Some(tp) = ProtocolKind::from_http(&alias.target_protocol) {
                 let target_voice = {
                     let trimmed = alias.target_voice.trim();
                     if trimmed.is_empty() {
@@ -787,7 +799,7 @@ pub(crate) fn build_gateway_voices_catalog(
             if group_members.is_empty() {
                 cfg.routing_order
                     .iter()
-                    .filter_map(|s| ProtocolKind::from_str_loose(s))
+                    .filter_map(|s| ProtocolKind::from_http(s))
                     .map(|p| (p, None))
                     .collect()
             } else {
@@ -796,7 +808,7 @@ pub(crate) fn build_gateway_voices_catalog(
         } else {
             cfg.routing_order
                 .iter()
-                .filter_map(|s| ProtocolKind::from_str_loose(s))
+                .filter_map(|s| ProtocolKind::from_http(s))
                 .map(|p| (p, None))
                 .collect()
         };
@@ -815,8 +827,8 @@ pub(crate) fn build_gateway_voices_catalog(
     }
 
     if active_protos.is_empty() && enabled_exhausted_protos.is_empty() {
-        for proto_str in crate::canonical::ALL_PROTOCOLS {
-            if let Some(proto) = ProtocolKind::from_str_loose(proto_str) {
+        for proto_str in crate::canonical::HTTP_PROTOCOLS {
+            if let Some(proto) = ProtocolKind::from_http(proto_str) {
                 if ordered_members.iter().any(|(p, _)| *p == proto) {
                     continue;
                 }
@@ -4983,6 +4995,101 @@ mod tests {
                     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn index_hides_retired_tts() {
+        let state = test_state();
+        state
+            .store
+            .update_settings(crate::store::SettingsPatch {
+                openai_tts_model: Some("gpt-4o-mini-tts".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(index(State(state)).await.0["openai_tts_model"], "");
+    }
+
+    #[test]
+    fn channel_model_passthrough_is_opt_in() {
+        let state = test_state();
+        add_stt_channel(&state, "openai", "http://localhost");
+        let cfg = state.store.runtime_config();
+        let mut ch = state
+            .store
+            .active_channels_for_protocol(ProtocolKind::OpenAi, "2026-12")
+            .remove(0);
+        ch.stt_model = "gpt-transcribe".into();
+        for model in ["glm-asr-2512", "step-asr", "whisper-1"] {
+            ch.extra_json = r#"{"passthrough_models":false}"#.into();
+            assert_eq!(
+                providers::effective_stt_model(&ch, &cfg, Some(model)),
+                "gpt-transcribe"
+            );
+            ch.extra_json = r#"{"passthrough_models":true}"#.into();
+            assert_eq!(
+                providers::effective_stt_model(&ch, &cfg, Some(model)),
+                model
+            );
+        }
+        assert_eq!(
+            providers::effective_stt_model(&ch, &cfg, Some(" ")),
+            "gpt-transcribe"
+        );
+        assert_eq!(
+            providers::effective_tts_model(&ch, &cfg, Some("custom-voice")),
+            "custom-voice"
+        );
+    }
+
+    #[tokio::test]
+    async fn passthrough_models_survive_default_group_routing() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let base = mock_base(Router::new().route(
+            "/v1/audio/transcriptions",
+            post(move |mut fields: Multipart| {
+                let tx = tx.clone();
+                async move {
+                    while let Some(field) = fields.next_field().await.unwrap() {
+                        if field.name() == Some("model") {
+                            tx.send(field.text().await.unwrap()).unwrap();
+                        }
+                    }
+                    Json(json!({"text":"ok"}))
+                }
+            }),
+        ))
+        .await;
+        let state = test_state();
+        state
+            .store
+            .update_settings(SettingsPatch {
+                routing_order: Some(vec!["openai".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .store
+            .create_channel(crate::store::ChannelInput {
+                name: "relay".into(),
+                protocol: "openai".into(),
+                api_key: "secret".into(),
+                api_base: base,
+                extra_json: r#"{"passthrough_models":true}"#.into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let app = router(state);
+        for model in ["glm-asr-2512", "step-asr", "whisper-1"] {
+            let resp = app
+                .clone()
+                .oneshot(transcription_request(model))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(rx.try_recv().unwrap(), model);
         }
     }
 

@@ -6,7 +6,8 @@ use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const ALL_PROTOCOLS: [&str; 4] = ["gemini", "minimax", "openai", "xiaomi_mimo"];
+/// HTTP routing order only. WebSocket-only channels use dedicated routes.
+pub const HTTP_PROTOCOLS: [&str; 4] = ["gemini", "minimax", "openai", "xiaomi_mimo"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -15,11 +16,14 @@ pub enum ProtocolKind {
     OpenAi,
     MiniMax,
     XiaomiMimo,
+    #[serde(rename = "dashscope")]
+    DashScope,
 }
 
 impl ProtocolKind {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::DashScope => "dashscope",
             ProtocolKind::Gemini => "gemini",
             ProtocolKind::OpenAi => "openai",
             ProtocolKind::MiniMax => "minimax",
@@ -27,8 +31,13 @@ impl ProtocolKind {
         }
     }
 
+    pub fn from_http(raw: &str) -> Option<Self> {
+        Self::from_str_loose(raw).filter(|p| HTTP_PROTOCOLS.contains(&p.as_str()))
+    }
+
     pub fn from_str_loose(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "dashscope" => Some(Self::DashScope),
             "gemini" | "google" => Some(ProtocolKind::Gemini),
             "openai" | "oai" => Some(ProtocolKind::OpenAi),
             "minimax" | "mm" => Some(ProtocolKind::MiniMax),
@@ -39,6 +48,7 @@ impl ProtocolKind {
 
     pub const fn default_base_url(self) -> &'static str {
         match self {
+            Self::DashScope => "https://dashscope.aliyuncs.com",
             ProtocolKind::Gemini => "https://generativelanguage.googleapis.com",
             ProtocolKind::OpenAi => "https://api.openai.com/v1",
             ProtocolKind::MiniMax => "https://api.minimaxi.com",
@@ -48,6 +58,7 @@ impl ProtocolKind {
 
     pub const fn default_tts_model(self) -> &'static str {
         match self {
+            Self::DashScope => "",
             ProtocolKind::Gemini => "gemini-3.8-flash-tts",
             ProtocolKind::OpenAi => "",
             ProtocolKind::MiniMax => "speech-2.8-turbo",
@@ -57,6 +68,7 @@ impl ProtocolKind {
 
     pub const fn default_capabilities(self) -> &'static str {
         match self {
+            Self::DashScope => "realtime",
             ProtocolKind::OpenAi => "stt",
             ProtocolKind::Gemini | ProtocolKind::MiniMax | ProtocolKind::XiaomiMimo => "tts,stt",
         }
@@ -64,6 +76,7 @@ impl ProtocolKind {
 
     pub const fn default_stt_model(self) -> &'static str {
         match self {
+            Self::DashScope => "",
             ProtocolKind::Gemini => "gemini-3.8-flash",
             ProtocolKind::OpenAi => "gpt-transcribe",
             ProtocolKind::MiniMax => "asr-1.0",
@@ -73,6 +86,7 @@ impl ProtocolKind {
 
     pub const fn default_voice(self) -> &'static str {
         match self {
+            Self::DashScope => "",
             ProtocolKind::Gemini => "Aoede",
             ProtocolKind::OpenAi => "coral",
             ProtocolKind::MiniMax => "female-shaonv",

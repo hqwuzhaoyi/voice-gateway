@@ -1,8 +1,8 @@
-//! OpenAI Realtime WebSocket proxy (`GET /v1/realtime`).
+//! Realtime WebSocket proxies for OpenAI, Gemini Live and DashScope.
 //!
 //! Authenticates inbound WebSocket clients (via standard `Authorization` / `x-goog-api-key` /
 //! `api-key` / `?key=` or `Sec-WebSocket-Protocol: openai-insecure-api-key.<key>` fallback),
-//! resolves active `openai` provider channels in priority order, connects to the upstream
+//! resolves active provider channels in priority order, connects to the upstream
 //! Realtime WebSocket BEFORE upgrading the client connection (supporting channel failover on
 //! connect / HTTP 401 / 429 / 5xx errors), and bidirectionally forwards all WebSocket frames.
 
@@ -53,6 +53,45 @@ pub async fn openai_realtime_ws(
     connect_and_upgrade_realtime(state, headers, raw_query, ws_res, client_token_id, None).await
 }
 
+pub const GEMINI_LIVE_PATH: &str =
+    "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
+pub const DASHSCOPE_PATH: &str = "/api-ws/v1/realtime";
+pub const DASHSCOPE_MODEL: &str = "qwen3-asr-flash-realtime";
+
+pub async fn gemini_live_ws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<Vec<(String, String)>>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    live_ws(state, headers, query, ws, ProtocolKind::Gemini).await
+}
+
+pub async fn dashscope_ws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<Vec<(String, String)>>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    live_ws(state, headers, query, ws, ProtocolKind::DashScope).await
+}
+
+async fn live_ws(
+    state: AppState,
+    headers: HeaderMap,
+    query: Vec<(String, String)>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    protocol: ProtocolKind,
+) -> Response {
+    let params = query.iter().cloned().collect();
+    let token = match check_inbound_auth_multi(&state, &headers, Some(&params)) {
+        Ok(token) => token,
+        Err(resp) => return resp,
+    };
+    connect_and_upgrade(state, headers, query, ws, token, None, protocol).await
+}
+
 /// Shared upstream connect-before-upgrade Realtime WebSocket handler used by both `:8091 /v1/realtime`
 /// and `:8092 /api/admin/test/realtime`.
 pub async fn connect_and_upgrade_realtime(
@@ -63,6 +102,27 @@ pub async fn connect_and_upgrade_realtime(
     client_token_id: Option<i64>,
     force_channel_id: Option<i64>,
 ) -> Response {
+    connect_and_upgrade(
+        state,
+        headers,
+        raw_query,
+        ws_res,
+        client_token_id,
+        force_channel_id,
+        ProtocolKind::OpenAi,
+    )
+    .await
+}
+
+async fn connect_and_upgrade(
+    state: AppState,
+    headers: HeaderMap,
+    mut raw_query: Vec<(String, String)>,
+    ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    client_token_id: Option<i64>,
+    force_channel_id: Option<i64>,
+    protocol: ProtocolKind,
+) -> Response {
     let started = Instant::now();
 
     // 2. Ensure this is a valid WebSocket upgrade request after auth succeeds.
@@ -71,15 +131,33 @@ pub async fn connect_and_upgrade_realtime(
         Err(rejection) => return rejection.into_response(),
     };
 
-    // 3. Resolve query parameters (default to model=gpt-realtime-2.1-mini if neither model nor intent).
-    let (resolved_query, requested_model) = resolve_realtime_query(&raw_query);
+    if protocol != ProtocolKind::OpenAi {
+        raw_query.retain(|(k, _)| !matches!(k.as_str(), "key" | "channel_id"));
+    }
+    let (resolved_query, requested_model) = match protocol {
+        ProtocolKind::DashScope => {
+            let model = raw_query
+                .iter()
+                .find(|(k, _)| k == "model")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| {
+                    raw_query.push(("model".into(), DASHSCOPE_MODEL.into()));
+                    DASHSCOPE_MODEL.into()
+                });
+            (raw_query, model)
+        }
+        ProtocolKind::Gemini => {
+            // The model is carried in the setup frame, not the handshake.
+            (raw_query, "gemini-live".into())
+        }
+        _ => resolve_realtime_query(&raw_query),
+    };
 
-    // 4. Look up active OpenAI channels ordered by priority/availability.
     let (_, current_month) = utc_year_month(SystemTime::now());
     let cfg = state.store.runtime_config();
     let mut channels = state
         .store
-        .active_channels_for_protocol(ProtocolKind::OpenAi, &current_month);
+        .active_channels_for_protocol(protocol, &current_month);
     if let Some(cid) = force_channel_id {
         channels.retain(|ch| ch.id == cid);
     }
@@ -87,13 +165,17 @@ pub async fn connect_and_upgrade_realtime(
     if channels.is_empty() {
         let msg = if force_channel_id.is_some() {
             "requested OpenAI channel is not active"
+        } else if protocol == ProtocolKind::DashScope {
+            "no active DashScope channel configured for realtime"
+        } else if protocol == ProtocolKind::Gemini {
+            "no active Gemini channel configured for realtime"
         } else {
             "no active OpenAI channel configured for realtime"
         };
         tracing::warn!(model = %requested_model, force_channel_id = ?force_channel_id, "realtime rejected: {msg}");
         let trace_json = serde_json::json!([{
             "step": "realtime_ws",
-            "provider": "openai",
+            "provider": protocol.as_str(),
             "key": Value::Null,
             "status": "error",
             "detail": msg,
@@ -103,7 +185,7 @@ pub async fn connect_and_upgrade_realtime(
         state.store.record_request(NewRequestLog {
             kind: "realtime".into(),
             status_code: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-            provider: "openai".into(),
+            provider: protocol.as_str().into(),
             key_name: None,
             requested_model: Some(requested_model),
             resolved_model: None,
@@ -121,8 +203,12 @@ pub async fn connect_and_upgrade_realtime(
         return openai_error(StatusCode::SERVICE_UNAVAILABLE, msg);
     }
 
-    // 5. Try candidate OpenAI channels in priority order BEFORE upgrading inbound WS.
-    let client_beta = headers.get("openai-beta").cloned();
+    // 5. Try candidate channels in priority order BEFORE upgrading inbound WS.
+    let client_beta = match protocol {
+        ProtocolKind::DashScope => Some(HeaderValue::from_static("realtime=v1")),
+        ProtocolKind::OpenAi => headers.get("openai-beta").cloned(),
+        _ => None,
+    };
     let client_wants_realtime_proto = headers
         .get_all(header::SEC_WEBSOCKET_PROTOCOL)
         .iter()
@@ -130,37 +216,37 @@ pub async fn connect_and_upgrade_realtime(
         .flat_map(|s| s.split(','))
         .any(|p| p.trim() == "realtime");
 
-    let mut last_err = String::from("no OpenAI realtime upstream succeeded");
+    let mut last_err = format!("no {protocol} realtime upstream succeeded");
     let mut rate_limited = false;
     let mut connected: Option<(ChannelRecord, UpstreamWsStream, bool)> = None;
 
     for (idx, ch) in channels.iter().enumerate() {
         let base_url = effective_base(ch, &cfg);
-        let ws_url = match build_upstream_realtime_ws_url(base_url, &resolved_query) {
+        let ws_url = match build_ws_url(protocol, base_url, &resolved_query) {
             Ok(u) => u,
             Err(err) => {
-                tracing::warn!(channel = %ch.name, base = %base_url, error = %err, "invalid OpenAI realtime base_url");
+                tracing::warn!(channel = %ch.name, error = %err, "invalid realtime base_url");
                 last_err = format!("channel {} invalid base_url: {err}", ch.name);
                 continue;
             }
         };
 
-        let upstream_req =
-            match build_upstream_handshake_request(&ws_url, &ch.api_key, client_beta.as_ref()) {
-                Ok(req) => req,
-                Err(err) => {
-                    tracing::warn!(channel = %ch.name, error = %err, "failed to build upstream realtime request");
-                    last_err = format!("channel {} request error: {err}", ch.name);
-                    continue;
-                }
-            };
+        let upstream_req = match build_upstream_handshake_request(&ws_url, ch, client_beta.as_ref())
+        {
+            Ok(req) => req,
+            Err(err) => {
+                tracing::warn!(channel = %ch.name, error = %err, "failed to build upstream realtime request");
+                last_err = format!("channel {} request error: {err}", ch.name);
+                continue;
+            }
+        };
 
         tracing::debug!(
             channel = %ch.name,
             priority = ch.priority,
-            url = %ws_url,
+            protocol = %protocol,
             has_beta = client_beta.is_some(),
-            "connecting to OpenAI realtime upstream"
+            "connecting to realtime upstream"
         );
 
         match tokio::time::timeout(
@@ -178,14 +264,21 @@ pub async fn connect_and_upgrade_realtime(
                 let body_snippet = resp
                     .body()
                     .as_deref()
-                    .map(|b| String::from_utf8_lossy(b).chars().take(240).collect::<String>())
+                    .filter(|_| protocol == ProtocolKind::OpenAi)
+                    .map(|b| {
+                        String::from_utf8_lossy(b)
+                            .chars()
+                            .take(240)
+                            .collect::<String>()
+                    })
                     .unwrap_or_default();
                 let lower = body_snippet.to_lowercase();
-                let depleted = status == StatusCode::PAYMENT_REQUIRED
-                    || lower.contains("insufficient_quota")
-                    || lower.contains("billing_hard_limit_reached")
-                    || lower.contains("account_deactivated")
-                    || lower.contains("hard_limit_reached");
+                let depleted = protocol == ProtocolKind::OpenAi
+                    && (status == StatusCode::PAYMENT_REQUIRED
+                        || lower.contains("insufficient_quota")
+                        || lower.contains("billing_hard_limit_reached")
+                        || lower.contains("account_deactivated")
+                        || lower.contains("hard_limit_reached"));
                 if depleted {
                     tracing::warn!(channel = %ch.name, status = %status, detail = %body_snippet, "OpenAI realtime channel depleted, marking exhausted");
                     state.store.mark_channel_exhausted(&current_month, ch.id);
@@ -193,21 +286,24 @@ pub async fn connect_and_upgrade_realtime(
                     if status == StatusCode::TOO_MANY_REQUESTS {
                         rate_limited = true;
                     }
-                    tracing::warn!(channel = %ch.name, status = %status, detail = %body_snippet, "OpenAI realtime upstream HTTP failure");
+                    tracing::warn!(channel = %ch.name, status = %status, detail = %body_snippet, "realtime upstream HTTP failure");
                 }
                 last_err = if body_snippet.is_empty() {
-                    format!("openai realtime HTTP {}", status.as_u16())
+                    format!("{protocol} realtime HTTP {}", status.as_u16())
                 } else {
-                    format!("openai realtime HTTP {}: {body_snippet}", status.as_u16())
+                    format!(
+                        "{protocol} realtime HTTP {}: {body_snippet}",
+                        status.as_u16()
+                    )
                 };
             }
             Ok(Err(err)) => {
-                tracing::warn!(channel = %ch.name, error = %err, "OpenAI realtime upstream connect error");
-                last_err = format!("openai realtime connect error: {err}");
+                tracing::warn!(channel = %ch.name, error = %err, "realtime upstream connect error");
+                last_err = format!("{protocol} realtime connect error: {err}");
             }
             Err(_) => {
-                tracing::warn!(channel = %ch.name, "OpenAI realtime upstream connect timed out");
-                last_err = "openai realtime upstream connect timed out".to_string();
+                tracing::warn!(channel = %ch.name, "realtime upstream connect timed out");
+                last_err = format!("{protocol} realtime upstream connect timed out");
             }
         }
     }
@@ -216,7 +312,7 @@ pub async fn connect_and_upgrade_realtime(
         let status = StatusCode::BAD_GATEWAY;
         let trace_json = serde_json::json!([{
             "step": "realtime_ws",
-            "provider": "openai",
+            "provider": protocol.as_str(),
             "key": Value::Null,
             "status": "error",
             "detail": &last_err,
@@ -226,7 +322,7 @@ pub async fn connect_and_upgrade_realtime(
         state.store.record_request(NewRequestLog {
             kind: "realtime".into(),
             status_code: status.as_u16(),
-            provider: "openai".into(),
+            provider: protocol.as_str().into(),
             key_name: None,
             requested_model: Some(requested_model),
             resolved_model: None,
@@ -249,7 +345,7 @@ pub async fn connect_and_upgrade_realtime(
         model = %requested_model,
         fallback_used,
         connect_ms = started.elapsed().as_millis() as u64,
-        "OpenAI realtime upstream connected, upgrading client"
+        "realtime upstream connected, upgrading client"
     );
 
     let ws = if client_wants_realtime_proto {
@@ -362,6 +458,46 @@ pub fn resolve_realtime_query(raw_query: &[(String, String)]) -> (Vec<(String, S
     (filtered, display_model)
 }
 
+fn websocket_base(raw: &str) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse(raw).map_err(|e| format!("invalid URL: {e}"))?;
+    let ws_scheme = match url.scheme().to_ascii_lowercase().as_str() {
+        "https" | "wss" => "wss",
+        "http" | "ws" => "ws",
+        other => return Err(format!("unsupported scheme '{other}'")),
+    };
+    url.set_scheme(ws_scheme)
+        .map_err(|_| format!("failed to set scheme '{ws_scheme}'"))?;
+
+    Ok(url)
+}
+
+fn build_ws_url(
+    protocol: ProtocolKind,
+    base: &str,
+    query: &[(String, String)],
+) -> Result<String, String> {
+    let path = match protocol {
+        ProtocolKind::OpenAi => return build_upstream_realtime_ws_url(base, query),
+        ProtocolKind::DashScope => DASHSCOPE_PATH,
+        ProtocolKind::Gemini => GEMINI_LIVE_PATH,
+        _ => return Err("unsupported realtime protocol".into()),
+    };
+    let mut url = websocket_base(base)?;
+    let prefix = url.path().trim_end_matches('/').trim_end_matches(path);
+    url.set_path(&format!("{prefix}{path}"));
+    let params: Vec<_> = url
+        .query_pairs()
+        .into_owned()
+        .filter(|(k, _)| k != "key" && !(protocol == ProtocolKind::DashScope && k == "model"))
+        .collect();
+    url.set_query(None);
+    if !params.is_empty() || !query.is_empty() {
+        url.query_pairs_mut()
+            .extend_pairs(params.iter().chain(query));
+    }
+    Ok(url.to_string())
+}
+
 /// Build the upstream WebSocket URL from a channel's `base_url` and query pairs:
 /// - `https://` -> `wss://`, `http://` -> `ws://` (`wss://`/`ws://` preserved)
 /// - Normalizes trailing slashes and `/v1` suffix so both `https://api.openai.com`
@@ -378,15 +514,7 @@ pub fn build_upstream_realtime_ws_url(
         trimmed
     };
 
-    let mut url = reqwest::Url::parse(raw).map_err(|e| format!("invalid URL '{raw}': {e}"))?;
-    let ws_scheme = match url.scheme().to_ascii_lowercase().as_str() {
-        "https" | "wss" => "wss",
-        "http" | "ws" => "ws",
-        other => return Err(format!("unsupported scheme '{other}'")),
-    };
-    url.set_scheme(ws_scheme)
-        .map_err(|_| format!("failed to set scheme '{ws_scheme}'"))?;
-
+    let mut url = websocket_base(raw)?;
     let clean_path = url.path().trim_end_matches('/');
     let target_path = if clean_path.ends_with("/v1/realtime") {
         clean_path.to_string()
@@ -408,14 +536,21 @@ pub fn build_upstream_realtime_ws_url(
 
 fn build_upstream_handshake_request(
     ws_url: &str,
-    api_key: &str,
+    channel: &ChannelRecord,
     openai_beta: Option<&HeaderValue>,
 ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, String> {
     let mut req = ws_url
         .into_client_request()
         .map_err(|e| format!("into_client_request failed: {e}"))?;
 
-    let auth_val = HeaderValue::from_str(&format!("Bearer {}", api_key.trim()))
+    let api_key = channel.api_key.trim();
+    if channel.protocol == ProtocolKind::Gemini {
+        let value =
+            HeaderValue::from_str(api_key).map_err(|e| format!("invalid api_key header: {e}"))?;
+        req.headers_mut().insert("x-goog-api-key", value);
+        return Ok(req);
+    }
+    let auth_val = HeaderValue::from_str(&format!("Bearer {api_key}"))
         .map_err(|e| format!("invalid api_key header: {e}"))?;
     req.headers_mut().insert(header::AUTHORIZATION, auth_val);
 
@@ -528,7 +663,7 @@ async fn proxy_realtime_ws(
         input_tokens,
         output_tokens,
         error = ?session_err,
-        "OpenAI realtime session ended"
+        "realtime session ended"
     );
 
     state.store.record_channel_spend(
@@ -545,7 +680,7 @@ async fn proxy_realtime_ws(
     }
     let trace_json = serde_json::json!([{
         "step": "realtime_ws",
-        "provider": "openai",
+        "provider": channel.protocol.as_str(),
         "key": &channel.name,
         "status": if session_err.is_some() { "error" } else { "ok" },
         "detail": format!("model={requested_model} frames_c2u={frames_c2u} frames_u2c={frames_u2c}"),
@@ -555,7 +690,7 @@ async fn proxy_realtime_ws(
     state.store.record_request(NewRequestLog {
         kind: "realtime".into(),
         status_code: 101,
-        provider: format!("openai:{}", channel.name),
+        provider: format!("{}:{}", channel.protocol, channel.name),
         key_name: Some(channel.name),
         requested_model: Some(requested_model.clone()),
         resolved_model: Some(requested_model),
@@ -1131,5 +1266,245 @@ mod tests {
         assert_eq!(items[0].provider, "openai:oai-second");
 
         admin_srv.abort();
+    }
+
+    async fn live_gateway(protocol: &str, path: &str, query: &str) -> UpstreamWsStream {
+        let state = test_state_for_realtime();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}{path}", listener.local_addr().unwrap());
+        let app = router(state.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (key, status) in [("wrong", 401), ("bridge-secret", 503)] {
+            let mut request = url.as_str().into_client_request().unwrap();
+            if protocol == "dashscope" {
+                request.headers_mut().insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
+                );
+            } else {
+                request
+                    .headers_mut()
+                    .insert("x-goog-api-key", HeaderValue::from_str(key).unwrap());
+            }
+            let err = connect_async(request).await.unwrap_err();
+            assert!(
+                matches!(err,TungError::Http(ref r) if r.status()==status),
+                "{err:?}"
+            );
+        }
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        for name in ["reject", "backup"] {
+            state
+                .store
+                .create_channel(ChannelInput {
+                    name: name.into(),
+                    protocol: protocol.into(),
+                    api_key: "channel-secret".into(),
+                    api_base: format!("http://{addr}/{name}/"),
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let dash = protocol == "dashscope";
+        let expected = if dash && query.is_empty() {
+            "lang=zh&model=qwen3-asr-flash-realtime".to_string()
+        } else {
+            format!("lang=zh{query}")
+        };
+        let path = path.to_owned();
+        let server = tokio::spawn(async move {
+            let (first, _) = mock.accept().await.unwrap();
+            #[allow(clippy::result_large_err)]
+            let _ = accept_hdr_async(first, |req: &ServerReq, _: ServerResp| {
+                assert_eq!(req.uri().path(), format!("/reject{path}"));
+                Err(axum::http::Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(None)
+                    .unwrap())
+            })
+            .await;
+            let (stream, _) = mock.accept().await.unwrap();
+            #[allow(clippy::result_large_err)]
+            let mut ws = accept_hdr_async(stream, |req: &ServerReq, resp: ServerResp| {
+                assert_eq!(req.uri().path(), format!("/backup{path}"));
+                assert_eq!(req.uri().query(), Some(expected.as_str()));
+                if dash {
+                    assert_eq!(
+                        req.headers()[header::AUTHORIZATION],
+                        "Bearer channel-secret"
+                    );
+                    assert_eq!(req.headers()["openai-beta"], "realtime=v1");
+                    assert!(!req.headers().contains_key("x-goog-api-key"));
+                } else {
+                    assert_eq!(req.headers()["x-goog-api-key"], "channel-secret");
+                    assert!(!req.headers().contains_key(header::AUTHORIZATION));
+                }
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if msg.is_close() {
+                    break;
+                }
+                ws.send(msg).await.unwrap();
+            }
+        });
+        let mut request = format!("{url}?lang=zh{query}&key=bridge-secret")
+            .into_client_request()
+            .unwrap();
+        if dash {
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer bridge-secret"),
+            );
+        } else {
+            request
+                .headers_mut()
+                .insert("x-goog-api-key", HeaderValue::from_static("bridge-secret"));
+        }
+        let (ws, _) = connect_async(request).await.unwrap();
+        assert!(!server.is_finished());
+        ws
+    }
+
+    async fn check_live_frames(mut ws: UpstreamWsStream, frames: &[&str]) {
+        for frame in frames
+            .iter()
+            .map(|s| TungMessage::text(*s))
+            .chain([TungMessage::binary(vec![0, 255, 1])])
+        {
+            ws.send(frame.clone()).await.unwrap();
+            assert_eq!(ws.next().await.unwrap().unwrap(), frame);
+        }
+        ws.close(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gemini_live_auth_failover_and_frames() {
+        let ws = live_gateway(
+            "gemini",
+            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+            "",
+        )
+        .await;
+        check_live_frames(
+            ws,
+            &[
+                r#"{"setup":{"model":"models/gemini-3.5-transcribe-live"}}"#,
+                r#"{"realtimeInput":{"audio":{"data":"AQI=","mimeType":"audio/pcm;rate=16000"}}}"#,
+                r#"{"realtimeInput":{"audioStreamEnd":true}}"#,
+                r#"{"serverContent":{"interimInputTranscription":{"text":"he"}}}"#,
+                r#"{"serverContent":{"inputTranscription":{"text":"hello"},"turnComplete":true}}"#,
+            ],
+        )
+        .await;
+    }
+
+    #[test]
+    fn gemini_live_url_preserves_relay_configuration() {
+        for base in [
+            "https://generativelanguage.googleapis.com/",
+            "wss://generativelanguage.googleapis.com",
+        ] {
+            assert_eq!(
+                build_ws_url(ProtocolKind::Gemini, base, &[]).unwrap(),
+                format!("wss://generativelanguage.googleapis.com{GEMINI_LIVE_PATH}")
+            );
+        }
+        assert_eq!(
+            build_ws_url(
+                ProtocolKind::Gemini,
+                "https://relay.example/prefix/?key=old&tenant=1",
+                &[("lang".into(), "zh".into())]
+            )
+            .unwrap(),
+            format!("wss://relay.example/prefix{GEMINI_LIVE_PATH}?tenant=1&lang=zh")
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_live_all_channels_fail_before_upgrade() {
+        let state = test_state_for_realtime();
+        state
+            .store
+            .create_channel(ChannelInput {
+                name: "invalid-base".into(),
+                protocol: "gemini".into(),
+                api_key: "channel-secret".into(),
+                api_base: "invalid".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+        let err = connect_async(format!("ws://{addr}{GEMINI_LIVE_PATH}?key=bridge-secret"))
+            .await
+            .unwrap_err();
+        let TungError::Http(resp) = err else {
+            panic!("{err}")
+        };
+        assert_eq!(resp.status(), 502);
+        let json: Value = serde_json::from_slice(resp.body().as_ref().unwrap()).unwrap();
+        assert!(json["error"]["message"].is_string());
+    }
+
+    #[tokio::test]
+    async fn dashscope_auth_failover_and_frames() {
+        for query in ["", "&model=qwen3-asr-flash-realtime", "&model=custom"] {
+            let ws = live_gateway("dashscope", "/api-ws/v1/realtime", query).await;
+            check_live_frames(ws,&[
+            r#"{"type":"session.update","session":{"modalities":["text"]}}"#,
+            r#"{"type":"input_audio_buffer.append","audio":"AQI="}"#,
+            r#"{"type":"conversation.item.input_audio_transcription.text","text":"hello","stash":" there"}"#,
+            r#"{"type":"session.finish"}"#,
+            r#"{"type":"session.finished"}"#,
+        ]).await;
+        }
+    }
+
+    #[test]
+    fn dashscope_channel_is_realtime_only() {
+        let state = test_state_for_realtime();
+        let store = &state.store;
+        let cfg = store.runtime_config();
+        let view = store
+            .create_channel(ChannelInput {
+                name: "bailian".into(),
+                protocol: "dashscope".into(),
+                api_key: "secret".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let ch = store.get_channel_secret(view.id).unwrap();
+        assert_eq!(ch.capabilities, "realtime");
+        assert_eq!(effective_base(&ch, &cfg), "https://dashscope.aliyuncs.com");
+        store
+            .update_channel(
+                view.id,
+                crate::store::ChannelPatch {
+                    capabilities: Some("tts,stt".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for cap in ["tts", "stt"] {
+            assert!(store
+                .eligible_channels(ch.protocol, cap, 0.0, "2026-12")
+                .is_empty());
+        }
+        assert_eq!(store.runtime_config().routing_order, cfg.routing_order);
+        assert!(!cfg.routing_order.iter().any(|p| p == "dashscope"));
+        assert!(crate::store::validate_routing_order(&["dashscope".into()]).is_err());
+        let model = crate::build_gateway_models_catalog(store)
+            .into_iter()
+            .find(|m| m["id"] == "qwen3-asr-flash-realtime")
+            .unwrap();
+        assert_eq!(model["capabilities"], serde_json::json!(["realtime"]));
     }
 }

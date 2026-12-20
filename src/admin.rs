@@ -769,7 +769,7 @@ async fn test_tts(
     let force_proto = req
         .force_provider
         .as_deref()
-        .and_then(ProtocolKind::from_str_loose);
+        .and_then(ProtocolKind::from_http);
     let canonical = CanonicalTtsRequest {
         text: req.input,
         instructions: req.instructions,
@@ -819,7 +819,7 @@ async fn test_stt(
     let force_proto = upload
         .force_provider
         .as_deref()
-        .and_then(ProtocolKind::from_str_loose);
+        .and_then(ProtocolKind::from_http);
     let req = CanonicalSttRequest {
         audio: upload.data,
         filename: upload.filename,
@@ -1256,7 +1256,7 @@ async fn get_gateway_info(State(state): State<AppState>, headers: HeaderMap) -> 
             "gateway_public_url": cfg.gateway_public_url,
             "env_key_configured": state.bridge_key.is_some(),
             "routing_order": cfg.routing_order,
-            "protocols": ["openai", "gemini", "minimax", "xiaomi_mimo"],
+            "protocols": ["openai", "gemini", "minimax", "xiaomi_mimo", "dashscope"],
             "active_channels": active_channels,
             "total_channels": channels.len(),
             "models": models,
