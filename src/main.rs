@@ -417,6 +417,7 @@ pub(crate) fn build_gateway_models_catalog(store: &Store) -> Vec<Value> {
         entry(&cfg.xiaomi_mimo_tts_model, "xiaomi_mimo", "xiaomi_mimo", &["tts", "sse"], "小米 MiMo 语音合成"),
         entry("mimo-v2.5-tts", "xiaomi_mimo", "xiaomi_mimo", &["tts", "sse"], "小米 MiMo v2.5 TTS（支持 SSE）"),
         entry("mimo-v2.5-tts-voicedesign", "xiaomi_mimo", "xiaomi_mimo", &["tts", "sse"], "小米 MiMo 音色风格控制"),
+        entry("mimo-v2.5-asr", "xiaomi_mimo", "xiaomi_mimo", &["stt"], "小米 MiMo ASR 识别"),
         entry(&cfg.xiaomi_mimo_stt_model, "xiaomi_mimo", "xiaomi_mimo", &["stt"], "小米 MiMo Multimodal STT"),
     ];
 
@@ -2214,6 +2215,7 @@ mod tests {
         assert!(ids.contains(&"tts-1"));
         assert!(ids.contains(&"whisper-1"));
         assert!(ids.contains(&"gpt-transcribe"));
+        assert!(ids.contains(&"mimo-v2.5-asr"));
         assert!(ids.contains(&"gpt-realtime-2.1-mini"));
         assert!(!ids.contains(&"tts-1-hd"));
         assert!(!ids.contains(&"gpt-4o-mini-tts"));
@@ -4137,6 +4139,7 @@ mod tests {
             .collect();
         assert!(ids.contains(&"tts-1"));
         assert!(ids.contains(&"gpt-transcribe"));
+        assert!(ids.contains(&"mimo-v2.5-asr"));
         assert!(ids.contains(&"gpt-realtime-2.1-mini"));
         assert!(!ids.contains(&"tts-1-hd"));
         assert!(!ids.contains(&"gpt-4o-mini-tts"));
@@ -4912,5 +4915,72 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    fn transcription_request(model: &str) -> axum::http::Request<Body> {
+        let body = format!("--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFxxxx\r\n--B--\r\n");
+        axum::http::Request::post("/v1/audio/transcriptions")
+            .header("authorization", "Bearer bridge-key")
+            .header("content-type", "multipart/form-data; boundary=B")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    fn audio_chat(model: &str) -> Value {
+        json!({"model":model,"messages":[{"role":"user","content":[
+            {"type":"input_audio","input_audio":{"data":format!("data:audio/wav;base64,{}",BASE64.encode(dummy_wav_bytes()))}}
+        ]}]})
+    }
+
+    async fn gemini_only(upstream: Router) -> AppState {
+        let state = test_state_with_keys(vec![GeminiKeyConfig {
+            name: "test".into(),
+            api_key: "mock".into(),
+            monthly_limit_usd: 10.0,
+        }]);
+        state
+            .store
+            .update_settings(SettingsPatch {
+                gemini_api_base: Some(mock_base(upstream).await),
+                minimax_api_key: Some(String::new()),
+                fallback_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn explicit_stt_respects_fallback_to_gemini() {
+        let state = gemini_only(Router::new().route(
+            "/v1beta/models/gemini-3.8-flash:generateContent",
+            post(|| async {
+                Json(json!({"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}))
+            }),
+        ))
+        .await;
+        let app = router(state.clone());
+        for enabled in [false, true] {
+            state
+                .store
+                .update_settings(SettingsPatch {
+                    fallback_enabled: Some(enabled),
+                    ..Default::default()
+                })
+                .unwrap();
+            for req in [
+                transcription_request("gpt-4o-mini-transcribe"),
+                chat_request(audio_chat("mimo-v2.5-asr")),
+                transcription_request("asr-1.0"),
+            ] {
+                let resp = app.clone().oneshot(req).await.unwrap();
+                if enabled {
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(resp.headers()[PROVIDER_HEADER], "gemini:test");
+                } else {
+                    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+                }
+            }
+        }
     }
 }

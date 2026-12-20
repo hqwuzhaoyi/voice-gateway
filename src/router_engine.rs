@@ -235,16 +235,21 @@ fn resolve_route_plan(
         };
     }
 
-    if let Some(alias) = store.resolve_model_alias(requested_model) {
-        if let Some(tp) = ProtocolKind::from_str_loose(&alias.target_protocol) {
-            let mut protocols = vec![tp];
-            if cfg.fallback_enabled {
-                for p in &order {
-                    if !protocols.contains(p) {
-                        protocols.push(*p);
-                    }
+    let protocols_for = |primary| {
+        let mut protocols = vec![primary];
+        if cfg.fallback_enabled {
+            for p in &order {
+                if !protocols.contains(p) {
+                    protocols.push(*p);
                 }
             }
+        }
+        protocols
+    };
+
+    if let Some(alias) = store.resolve_model_alias(requested_model) {
+        if let Some(tp) = ProtocolKind::from_str_loose(&alias.target_protocol) {
+            let protocols = protocols_for(tp);
             return RoutePlan {
                 protocols,
                 alias_protocol: Some(tp),
@@ -264,47 +269,20 @@ fn resolve_route_plan(
         return plan_from_route_group(store, group, requested_model, capability, current_month);
     }
 
-    if is_explicit_mimo_model(requested_model) {
+    let primary = if is_explicit_mimo_model(requested_model) {
+        Some(ProtocolKind::XiaomiMimo)
+    } else if is_explicit_minimax_model(requested_model) {
+        Some(ProtocolKind::MiniMax)
+    } else if is_explicit_openai_model(requested_model) {
+        Some(ProtocolKind::OpenAi)
+    } else if is_explicit_gemini_model(requested_model) {
+        Some(ProtocolKind::Gemini)
+    } else {
+        None
+    };
+    if let Some(primary) = primary {
         return RoutePlan {
-            protocols: vec![ProtocolKind::XiaomiMimo],
-            alias_protocol: None,
-            alias_model: None,
-            alias_voice: None,
-            group: None,
-            apply_group_model_default: false,
-        };
-    }
-    if is_explicit_minimax_model(requested_model) {
-        return RoutePlan {
-            protocols: vec![ProtocolKind::MiniMax],
-            alias_protocol: None,
-            alias_model: None,
-            alias_voice: None,
-            group: None,
-            apply_group_model_default: false,
-        };
-    }
-    if is_explicit_openai_model(requested_model) {
-        return RoutePlan {
-            protocols: vec![ProtocolKind::OpenAi],
-            alias_protocol: None,
-            alias_model: None,
-            alias_voice: None,
-            group: None,
-            apply_group_model_default: false,
-        };
-    }
-    if is_explicit_gemini_model(requested_model) {
-        let mut protocols = vec![ProtocolKind::Gemini];
-        if cfg.fallback_enabled {
-            for p in &order {
-                if !protocols.contains(p) {
-                    protocols.push(*p);
-                }
-            }
-        }
-        return RoutePlan {
-            protocols,
+            protocols: protocols_for(primary),
             alias_protocol: None,
             alias_model: None,
             alias_voice: None,
